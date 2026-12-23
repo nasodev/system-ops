@@ -1,0 +1,85 @@
+@import "tailwindcss";
+
+/*
+  디자인 토큰 (색)
+  - 밝은 화면 값은 :root, 어두운 화면 값은 prefers-color-scheme: dark 안에 있습니다.
+    (Tailwind의 dark: 변형도 같은 미디어 조건이라, 한두 곳만 다르게 할 때는 dark:를 써도 됩니다)
+  - 아래 @theme inline이 이 변수를 Tailwind 색 이름으로 만듭니다.
+    예: bg-background, bg-surface, text-muted-foreground, border-border, bg-accent, text-sev-urgent, bg-company/10
+  - 색을 새로 쓰려면 여기에 토큰을 더하세요. 컴포넌트에 #색값을 바로 쓰지 않습니다.
+*/
+:root {
+  color-scheme: light dark;
+
+  --background: #f6f6f7; /* 페이지 바탕 */
+  --foreground: #18181b; /* 본문 글 */
+  --surface: #ffffff; /* 카드·표·대화상자 바탕 */
+  --muted: #eeeef1; /* 왼쪽 메뉴·표 머리·옅은 칸 */
+  --muted-foreground: #5f5f68; /* 보조 글 */
+  --border: #e0e0e5;
+  --accent: #2563eb; /* 하나뿐인 강조색: 주 버튼·선택된 메뉴·초점 */
+  --accent-foreground: #ffffff;
+
+  /* 등급: 긴급=빨강, 높음=주황, 보통=호박, 낮음=회청 */
+  --sev-urgent: #b91c1c;
+  --sev-high: #c2410c;
+  --sev-medium: #b45309;
+  --sev-low: #64748b;
+  --ok: #15803d; /* 문제 없음·최신 */
+  --company: #7c3aed; /* 회사 범위 표시(보라 테두리 + 🔒) */
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #0f0f11;
+    --foreground: #ececef;
+    --surface: #18181b;
+    --muted: #232328;
+    --muted-foreground: #a3a3ad;
+    --border: #303037;
+    --accent: #60a5fa;
+    --accent-foreground: #0b1220;
+
+    --sev-urgent: #f87171;
+    --sev-high: #fb923c;
+    --sev-medium: #fbbf24;
+    --sev-low: #94a3b8;
+    --ok: #4ade80;
+    --company: #a78bfa;
+  }
+}
+
+/* inline: class가 색 값을 복사하지 않고 var(--…)를 가리켜, 다크 모드에서 변수만 바뀌면 됩니다. */
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-surface: var(--surface);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-sev-urgent: var(--sev-urgent);
+  --color-sev-high: var(--sev-high);
+  --color-sev-medium: var(--sev-medium);
+  --color-sev-low: var(--sev-low);
+  --color-ok: var(--ok);
+  --color-company: var(--company);
+}
+
+@theme {
+  /* 글꼴은 이 맥에 있는 것만 씁니다. 바깥(웹 글꼴·CDN)에서 받지 않습니다. */
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Noto Sans KR",
+    system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* sm: 은 "641px 이상"입니다. 640px 이하는 좁은 화면으로 보고 왼쪽 메뉴를 위쪽 가로 메뉴로 바꿉니다. */
+  --breakpoint-sm: 40.0625rem;
+}
+
+@layer base {
+  body {
+    @apply bg-background text-foreground font-sans text-sm antialiased;
+  }
+}

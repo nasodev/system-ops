@@ -1,0 +1,5 @@
+dist
+node_modules
+package-lock.json
+# ts-rs가 만든 파일은 손대지 않습니다.
+src/types

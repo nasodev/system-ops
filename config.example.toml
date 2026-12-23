@@ -1,0 +1,200 @@
+# system-ops 예시 설정 (가짜 값만 들어 있습니다)
+# 실제 설정은 ~/.config/system-ops/config.toml (권한 600)에 둡니다.
+# 프로젝트는 `system-ops project add` 나 화면의 "등록"에서 더하는 것이 보통입니다. 손으로 적어도 됩니다.
+
+# 이 파일의 모양 번호입니다. system-ops가 적습니다. 고치거나 지우지 않습니다.
+config_version = 1
+
+# --- 기본값: 프로젝트에 적지 않았을 때 쓰는 값 ---
+# auto_fix: 개인 프로젝트의 봇이 고치는 데까지입니다. 쓸 수 있는 값은 pr 하나이고(merge 와 deploy 는 뒤 단계), 바꾸는 명령은 없습니다.
+[defaults]
+auto_fix = "pr"
+
+# --- 등록한 프로젝트: 점검은 여기 적힌 것만 합니다 ---
+# name: 결과와 화면에 쓰는 이름 (프로젝트마다 하나뿐, `/`와 `:`는 쓸 수 없음)
+# scope: personal(개인) 또는 company(회사)
+# remote: git 원격 주소. 폴더가 있으면 폴더에서 읽은 값이 들어갑니다.
+# subdir: 저장소 안의 하위 폴더. 저장소 전체가 프로젝트면 적지 않습니다.
+# path: 이 컴퓨터의 폴더 (절대 경로 또는 ~/…)
+# kind: service 또는 internal. 적지 않아도 됩니다.
+# deployed: 프로젝트가 떠 있는 곳. 적지 않으면 어디에도 떠 있지 않다는 뜻입니다.
+#   container 는 장비로 등록하지 않은 클라우드 컨테이너, 그 밖에는 아래 [[devices]]에 등록한 서버의 이름입니다.
+#   프로젝트와 구분이 같은 서버만 고를 수 있습니다. 등록한 서버 안에서 도커로 도는 프로젝트는 그 서버를 적습니다.
+# base: 점검이 읽을 기준 가지의 이름. 원격 이름은 붙이지 않고 가지 이름만 적습니다. (release/2026 같은 이름도 됩니다)
+#   점검은 폴더가 아니라, 이 저장소에 받아 둔 그 가지(origin/release)를 읽습니다. 폴더를 적은 프로젝트는 system-ops 가 받아 오지(fetch) 않으니 먼저 `git fetch`를 해 두세요.
+#   적지 않으면 원격의 기본 가지를 읽습니다. 적은 가지를 읽을 수 없으면 폴더로 물러나지 않고 점검하지 못한 줄이 됩니다.
+#   `system-ops project add --base release`나 `project edit --base release`(지우기는 --no-base)로도 적습니다. HEAD나 -로 시작하는 이름은 쓸 수 없습니다.
+# auto_fix: (개인 프로젝트만) 적지 않으면 [defaults]의 값, 그것도 없으면 pr 입니다.
+# handoff: (회사 프로젝트만) 넘길 곳의 이름. 아래 [[handoffs]]에 등록한 이름이어야 합니다.
+#   구분을 바꾸면(project edit --scope, 화면의 저장) 다른 구분의 칸은 지워집니다.
+# key: (폴더 없이 원격 주소로 등록한 개인 프로젝트의 ssh 주소만) 그 저장소만 읽는 열쇠 파일. / 나 ~/ 로 시작하고 영문자, 숫자, . _ - / 만 씁니다.
+#   기본 이름(id_ed25519 등)은 적을 수 없습니다. project add --key, project edit --key | --no-key 로 적고, 구분을 회사로 바꾸거나 폴더를 적으면 지워집니다.
+# 개인(personal) 프로젝트는 원격 주소의 주인(아래 예의 demo)이 [identity]의 목록에 있어야 합니다.
+
+[[projects]]
+name = "demo-blog"
+scope = "personal"
+remote = "git@example.com:demo/demo-blog.git"
+path = "~/code/demo-blog"
+base = "release"
+deployed = "demo-home"
+auto_fix = "pr"
+
+[[projects]]
+name = "demo-api"
+scope = "company"
+path = "~/work/demo-api"
+kind = "service"
+deployed = "container"
+handoff = "demo-service"
+
+# 폴더 없이 원격 주소로 등록한 개인 프로젝트는 system-ops project sync 가 받아 온 깨끗한 복사본으로 점검합니다.
+# 공개 저장소는 https 주소(열쇠 없음), 비공개 저장소는 ssh 주소와 위의 key 를 적습니다.
+[[projects]]
+name = "demo-site"
+scope = "personal"
+remote = "https://example.com/demo/demo-site.git"
+
+# --- 넘길 곳: 회사 프로젝트의 취약점을 넘길 곳의 이름입니다 (넣는 방법은 뒤 단계) ---
+# system-ops handoff add <이름> 으로 더합니다. 쓰는 프로젝트가 있는 이름은 뺄 수 없습니다.
+[[handoffs]]
+name = "demo-service"
+
+# --- 등록한 장비: 점검 결과가 어느 장비의 것인지 알려 줍니다 ---
+# 주의: [[devices]](복수)는 장비 등록입니다. 장비마다 점검할 프로그램 등은 아래 [[items]]에 적습니다.
+# name: 결과와 화면에 쓰는 이름 (장비마다 하나뿐, `/`와 `:`는 쓸 수 없고 `.`, `..`, container, server 도 안 됨)
+# kind: pc(개발 PC) 또는 server(서버)
+# scope: personal(개인) 또는 company(회사)
+# ssh: (다른 장비만) ssh 별칭입니다. 터미널에서 `ssh <별칭>`으로 들어가지는 이름
+#   (~/.ssh/config 의 Host 이름이나 사용자@주소)을 적습니다. 영문·숫자와 . _ @ - 만 쓸 수 있습니다.
+#   적지 않으면 그 장비는 읽지 않습니다. 이 장비는 ssh 없이 바로 읽으므로 적어도 쓰지 않습니다.
+# "이 장비" 표시는 여기에 적지 않습니다. 설정 파일 옆의 this-device 파일에 있고, `system-ops device add --this`나 `device this`가 씁니다.
+
+[[devices]]
+name = "demo-mac"
+kind = "pc"
+scope = "company"
+
+[[devices]]
+name = "demo-home"
+kind = "server"
+scope = "personal"
+ssh = "demo-home"
+
+# 회사 서버(demo-legacy)에는 ssh 를 적지 않았습니다. 회사 서버를 읽는 일은 아직 정하지 않았으므로, 정해질 때까지는 적지 않기를 권합니다.
+[[devices]]
+name = "demo-legacy"
+kind = "server"
+scope = "company"
+
+# --- 장비 항목: 장비마다 점검할 것. 점검은 여기 등록한 것만 합니다 ---
+# 항목은 `system-ops item add …`나 화면의 "등록 > 항목 추천"에서 더하는 것이 보통입니다. 손으로 적어도 됩니다.
+# device: 이 항목이 있는 장비의 이름입니다. 적지 않으면 이 장비의 것으로 보고, 다음에 저장할 때 적습니다.
+#   다른 장비에는 아직 프로그램(program)만 등록할 수 있습니다.
+# kind: 다섯 가운데 하나입니다.
+#   program(프로그램), tool(도구: git으로 받은 저장소 폴더), claude-plugin(Claude 플러그인),
+#   marketplace(Claude 마켓플레이스), skill(스킬 설치 도구로 깐 스킬)
+# name: 같은 장비의 같은 종류 안에서 하나뿐입니다. claude-plugin 은 `이름@마켓플레이스` 모양입니다.
+# scope: personal 또는 company. 적지 않으면 company 입니다.
+#   `system-ops item add`는 구분을 고르지 않으면 그때의 기본값을 정해 여기에 적습니다. 뒤에 목록을 바꿔도 적힌 값은 그대로입니다.
+#   프로그램에는 scope 를 적지 않습니다. 그 장비(device)의 구분을 따릅니다.
+#   Claude 플러그인과 마켓플레이스는 아래 [claude]의 회사 마켓플레이스 목록이 먼저입니다. 그 목록에 있는 마켓플레이스와
+#   거기서 받은 플러그인은 personal 로 적어도 회사로 봅니다.
+# path: (도구만) 폴더. 절대 경로 또는 ~/… 입니다. 한 폴더는 프로젝트나 도구 가운데 하나로만 등록할 수 있습니다.
+# remote: (도구만) 견줄 원격의 이름. 적지 않으면 origin 입니다. 도구는 이 원격 하나에만 접속합니다. (마켓플레이스는 origin)
+# command: (프로그램만) 실행할 명령. 적지 않으면 name 으로 실행합니다.
+#   프로그램 이름이나 / 나 ~/ 로 시작하는 경로 하나만 적고, 인자는 적지 않습니다. 경로는 그 장비에 있는 경로입니다.
+# source: (프로그램만) 최신 버전을 읽는 곳. 아래 셋 가운데 하나입니다. 적지 않으면 이름으로 정해진 곳에서 읽고
+#   (claude 는 설치 방법도 봅니다. 이름마다의 곳은 README 의 "장비 항목" 표에 있습니다), 그런 곳이 없으면 깔린 버전만 보입니다.
+#     npm:<패키지>  /  github:<주인>/<저장소>  /  endoflife:<제품>
+#   npm 패키지가 비공개 이름이면(설정의 [security] private_name_patterns 가운데 하나로 시작하거나,
+#   이 장비 홈의 ~/.npmrc 에 그 scope 의 registry 가 따로 적혀 있으면) 묻지 않고, 최신은 "최신 확인 안 함"으로 남습니다.
+#   대소문자는 가리지 않습니다. (@Demo/cli 는 패턴 "@demo/" 로도, ~/.npmrc 의 @demo 로도 비공개 이름입니다)
+# 스킬은 스킬 설치 도구(~/.agents/.skill-lock.json)로 깐 것만 skill 로 등록합니다.
+#   git 저장소에서 받아 링크해 쓰는 스킬은 그 저장소를 tool 로 등록합니다. 직접 만든 스킬은 등록하지 않습니다.
+
+[[items]]
+device = "demo-mac"
+kind = "program"
+name = "node"
+
+[[items]]
+device = "demo-mac"
+kind = "program"
+name = "demo-cli"
+command = "demo"
+source = "github:demo/demo-cli"
+#   update: (프로그램만) 의견입니다. "allow"면 올려도 됨이라 `system-ops update --allowed`와 화면의 `올리기` 단추가 이 항목을 올리고, 적지 않으면 알리기만입니다.
+#   켜는 것은 명령으로 합니다: system-ops item edit program demo-cli --device demo-mac --update allow
+#   손으로 적으면 켤 때 터미널에 찍히는 값(장비, 들어가는 길, 명령 낱말, 읽는 곳)을 보고 y를 치는 확인을 건너뜁니다.
+update = "allow"
+
+[[items]]
+device = "demo-home"
+kind = "program"
+name = "node"
+source = "endoflife:nodejs"
+
+[[items]]
+device = "demo-mac"
+kind = "tool"
+name = "demo-tools"
+scope = "personal"
+path = "~/tools/demo-tools"
+remote = "origin"
+
+[[items]]
+device = "demo-mac"
+kind = "claude-plugin"
+name = "demo-plugin@demo-market"
+scope = "company"
+
+[[items]]
+device = "demo-mac"
+kind = "marketplace"
+name = "demo-market"
+scope = "company"
+
+[[items]]
+device = "demo-mac"
+kind = "skill"
+name = "demo-skill"
+scope = "personal"
+
+# --- 항목 추천: 도구를 찾을 폴더와 숨긴 후보 ---
+# roots: 이 폴더들 바로 아래의 git 저장소를 도구 후보로 보여 줍니다. (프로젝트의 [suggest] roots 와 따로입니다)
+# hidden: 추천에서 숨긴 후보입니다. 도구는 폴더(~/… 꼴), 그 밖은 이름을 key 로 적습니다. (보통은 적지 않습니다)
+#   `system-ops item root add`, `item hide` 로도 적습니다.
+[item_suggest]
+roots = ["~/tools"]
+
+[[item_suggest.hidden]]
+kind = "tool"
+key = "~/tools/demo-scratch"
+
+# --- Claude: 마켓플레이스의 구분과 Claude 설정 폴더 (적지 않아도 됩니다) ---
+# enabled 가 false 이면 Claude 플러그인과 마켓플레이스 항목을 점검하지 않고 결과도 내지 않습니다.
+# 회사 목록에 있는 마켓플레이스와 거기서 받은 플러그인은 언제나 회사이고, 개인으로 등록할 수 없습니다.
+# 개인 목록과 "어느 목록에도 없으면 회사"는 등록할 때 구분을 고르지 않았을 때의 기본값만 정합니다.
+# 어느 목록에도 없는 마켓플레이스의 것도 개인을 고르면(--scope personal) 개인으로 등록됩니다.
+# [claude]
+# enabled = true
+# company_marketplaces = ["demo-market"]
+# personal_marketplaces = ["demo-personal-market"]
+
+# --- 추천: 이 폴더들 바로 아래에서 등록할 만한 프로젝트를 찾아 보여 줍니다 ---
+# hidden 에는 추천에서 숨긴 폴더가 들어갑니다. (보통은 적지 않습니다)
+[suggest]
+roots = ["~/code"]
+
+# --- 개인 계정: 개인으로 등록할 수 있는 원격 주소의 주인 이름 ---
+[identity]
+personal_github_logins = ["demo"]
+
+# --- 수용 목록: 알고 있고 당장 고치지 않을 finding 은 알리지 않습니다 ---
+# until 날짜까지(그 날 포함, 이 장비의 지역 날짜) 유효합니다. (날짜는 2026-12-31 또는 "2026-12-31")
+# 맞은 finding 은 세 목록(agent list, agent fixes, agent handoffs)에서 가리고 수만 셉니다. 화면과 report 에는 그대로 보입니다. vuln.package 는 끝의 @<버전> 을 빼고 적으면 모든 버전에 맞습니다.
+# [[accepted]]
+# id = "program.eol:demo-home/node"
+# reason = "다음 달에 올릴 예정"
+# until = 2026-12-31

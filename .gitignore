@@ -1,0 +1,6 @@
+/target
+.DS_Store
+*.local.toml
+/web/dist
+/web/node_modules
+/.superpowers/

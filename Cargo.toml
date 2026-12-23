@@ -1,0 +1,31 @@
+[package]
+name = "system-ops"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+chrono = { version = "0.4", features = ["serde"] }
+ts-rs = { version = "12", features = ["chrono-impl", "serde-compat"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+axum = "0.8"
+rust-embed = "8"
+mime_guess = "2"
+futures-util = { version = "0.3.34", default-features = false }
+getrandom = "0.4.3"
+sha2 = { version = "0.11.1", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+assert_cmd = "2"
+predicates = "3"
+mockito = "1"
+tower = { version = "0.5.3", features = ["util"] }
+http-body-util = "0.1.5"
