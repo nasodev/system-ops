@@ -3,6 +3,8 @@
 직접 등록한 프로젝트들의 스택 버전과 보안을 점검하고, 범위(scope)별 JSON 리포트로 남기는 개인용 Rust CLI입니다.
 점검은 점검 대상 저장소를 바꾸지 않습니다. 장비의 프로그램을 읽을 때는 그 계정의 셸 시작 파일과 등록한 프로그램의 `--version`이, 개인 서버에 떠 있는 것을 읽을 때는 그 셸 시작 파일과 docker 둘, git 넷이 돕니다. (아래 "다른 장비 읽기")
 
+https://github.com/user-attachments/assets/3ab08791-9274-4fea-964b-e989704cb741
+
 ## 설치
 
 GitHub에서 받아 그 기계에서 짓고 `~/.local/bin/system-ops`로 설치합니다.
