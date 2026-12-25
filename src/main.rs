@@ -190,11 +190,13 @@ fn cmd_update(
         let (home, cfg_path, data_dir) =
             (paths::home_dir(), paths::config_file(), paths::data_dir());
         let edge = check::edge_from_env(&home, std::env::var_os);
+        let token_file = net::token::beside(&cfg_path);
         let load = || Config::load_telling(&cfg_path);
         let env = update::Env {
             load: &load,
             edge: &edge,
             data_dir: &data_dir,
+            token_file: &token_file,
             now: Utc::now(),
         };
         match update::start(req, env) {

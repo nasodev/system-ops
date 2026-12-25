@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::ItemKind;
 use crate::model::Severity;
 
-// 알림의 종류입니다. (JSON에서는 "newer", "ended", "unfit", "unread", "failed", "plan", "device", "item", "lookup", "note")
+// 알림의 종류입니다. (JSON에서는 "newer", "ended", "unfit", "unread", "failed", "plan", "device", "item", "lookup", "note", "vuln")
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
@@ -25,6 +25,7 @@ pub enum Kind {
     Item,
     Lookup,
     Note,
+    Vuln,
 }
 
 // 쪽지의 낱말입니다.
@@ -423,9 +424,10 @@ mod tests {
                 K::Device,
                 K::Item,
                 K::Lookup,
-                K::Note
+                K::Note,
+                K::Vuln
             ])),
-            r#"["newer","ended","unfit","unread","failed","plan","device","item","lookup","note"]"#
+            r#"["newer","ended","unfit","unread","failed","plan","device","item","lookup","note","vuln"]"#
         );
         assert_eq!(
             text(serde_json::json!([

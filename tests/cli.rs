@@ -5813,6 +5813,102 @@ fn a_private_npm_program_source_is_never_requested() {
     assert!(!text.contains("\"npm\""), "{text}");
 }
 
+// 취약점이 있는 프로그램은 터미널과 보고서에 알리고, OSV만 닫힌 다음 점검에서도 지난 캐시로 같은 결과를 냅니다.
+// 그때 줄에는 확인하지 못했다는 표시(vulnMissed)가, 보고서에는 조회 실패가 있습니다. 보고서에 npm 꾸러미 이름은 없습니다.
+#[test]
+fn a_vulnerable_program_is_told_and_stays_from_the_cache_when_osv_is_closed() {
+    const LINE: &str =
+        "[high] demo-mac/demo-cli  demo-cli 1.2.3에 알려진 취약점 1개 (고친 버전 1.2.4)";
+    const ID: &str = "program.vuln:demo-mac/demo-cli";
+    let e = env();
+    e.fake_program("demo-cli", "1.2.3");
+    let mut server = mockito::Server::new();
+    server
+        .mock("GET", "/demo-pkg/latest")
+        .with_body(r#"{"version":"1.2.4"}"#)
+        .create();
+    let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = bodies.clone();
+    server
+        .mock("POST", "/v1/querybatch")
+        .with_body_from_request(move |request| {
+            let body = String::from_utf8_lossy(request.body().unwrap()).to_string();
+            seen.lock().unwrap().push(body);
+            br#"{"results":[{"vulns":[{"id":"GHSA-demo-0001"}]}]}"#.to_vec()
+        })
+        .create();
+    server
+        .mock("GET", "/v1/vulns/GHSA-demo-0001")
+        .with_body(
+            r#"{"id":"GHSA-demo-0001",
+                "database_specific":{"severity":"HIGH"},
+                "affected":[{"package":{"ecosystem":"npm","name":"demo-pkg"},
+                  "ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"1.2.4"}]}]}]}"#,
+        )
+        .create();
+    e.write_config(&lookup_config(
+        &server,
+        "[[items]]\nkind = \"program\"\nname = \"demo-cli\"\nsource = \"npm:demo-pkg\"\n",
+    ));
+    e.register_this_device("demo-mac", "pc", "company");
+    let check = || {
+        let mut cmd = e.item_cmd();
+        cmd.env_remove("SYSTEM_OPS_OFFLINE");
+        cmd.arg("check").assert().success()
+    };
+
+    let out = check();
+    let local = read_json(&e.data().join("reports/local.json"));
+    assert!(stdout_lines(&out).iter().any(|line| line == LINE), "{out}");
+    assert_eq!(bodies.lock().unwrap().len(), 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&bodies.lock().unwrap()[0]).unwrap(),
+        serde_json::json!({"queries": [{"package": {"name": "demo-pkg", "ecosystem": "npm"}, "version": "1.2.3"}]})
+    );
+    let vuln = finding(&local, ID).expect("program.vuln");
+    assert_eq!(vuln["severity"], "high");
+    assert_eq!(
+        vuln["title"],
+        "demo-cli 1.2.3에 알려진 취약점 1개 (고친 버전 1.2.4)"
+    );
+    assert_eq!(vuln["programVuln"]["count"], 1);
+    assert_eq!(vuln["programVuln"]["unfixed"], 0);
+    assert_eq!(vuln["programVuln"]["fixed"], "1.2.4");
+    assert_eq!(vuln["programVuln"]["malicious"], false);
+    assert!(
+        local["devices"][0]["programs"][0]
+            .get("vulnMissed")
+            .is_none()
+    );
+    assert_eq!(lookup_status(&local, "osv").unwrap()["ok"], true);
+    assert!(!e.report_text("local.json").contains("demo-pkg"));
+
+    // OSV의 주소만 닫힌 포트로 바꿉니다. 나머지 출처는 가짜 서버에 그대로 닿습니다.
+    let closed = "osv = \"http://127.0.0.1:9\"";
+    let config = e
+        .config_text()
+        .replace(&format!("osv = \"{}\"", server.url()), closed);
+    assert!(config.lines().any(|line| line == closed), "{config}");
+    e.write_config(&config);
+
+    let out = check();
+    assert!(stdout_lines(&out).iter().any(|line| line == LINE), "{out}");
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    assert!(
+        stderr.contains("경고: 공개 정보 조회 실패 (osv)"),
+        "{stderr}"
+    );
+    let again = read_json(&e.data().join("reports/local.json"));
+    let kept = finding(&again, ID).expect("program.vuln");
+    assert_eq!(kept["severity"], vuln["severity"]);
+    assert_eq!(kept["title"], vuln["title"]);
+    assert_eq!(again["devices"][0]["programs"][0]["vulnMissed"], true);
+    assert!(finding(&again, "lookup.failed:osv").is_some());
+    assert_eq!(lookup_status(&again, "osv").unwrap()["ok"], false);
+    assert_eq!(bodies.lock().unwrap().len(), 1);
+    assert!(!e.report_text("local.json").contains("demo-pkg"));
+}
+
 // 4단계 모양의 설정입니다. 장비 둘, 프로젝트 하나, git 플러그인 둘, 개인 실행 파일 플러그인 하나, [claude]의 목록이 있습니다.
 const STAGE4_CONFIG: &str = r#"[[devices]]
 name = "demo-mac"

@@ -18,12 +18,22 @@ pub const LOCK: &str = "agent-state.lock";
 // 이 파일의 판 번호입니다. 다른 값이면 깨진 것으로 읽습니다.
 const SCHEMA: u32 = 1;
 
-// 알린 키 하나의 줄입니다. 처음 알린 때와 이어서 안 보인 횟수입니다.
+// 알린 키 하나의 줄입니다. 처음 알린 때, 이어서 안 보인 횟수, 마지막으로 알린 목록을 만든 때입니다.
+// last는 새 것으로 내준 알림과 주간 요약에서만 옮깁니다. 칸이 없는 옛 파일도 그대로 읽습니다.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToldEntry {
     pub first: DateTime<Utc>,
     pub missed: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<DateTime<Utc>>,
+}
+
+impl ToldEntry {
+    // 마지막으로 알린 때입니다. last가 없으면 처음 알린 때입니다.
+    pub fn last_said(&self) -> DateTime<Utc> {
+        self.last.unwrap_or(self.first)
+    }
 }
 
 // 목록을 JSON 꼴로 내준 기록입니다. 알렸음으로 적는 명령(told)이 이 키만 적습니다.
@@ -119,6 +129,9 @@ pub fn read(data_dir: &Path, now: DateTime<Utc>) -> Read {
     state.run.ended = past(state.run.ended);
     state.guard_unseen = past(state.guard_unseen);
     state.told.retain(|_, entry| entry.first <= now);
+    for entry in state.told.values_mut() {
+        entry.last = past(entry.last);
+    }
     state.given = state.given.filter(|given| given.made_at <= now);
     Read::Found(Box::new(state))
 }
@@ -153,7 +166,7 @@ pub fn change<T>(
     }
 }
 
-// 때가 드는 열 자리를 초까지로 자른 사본을 한 줄로 씁니다.
+// 때가 드는 열한 자리를 초까지로 자른 사본을 한 줄로 씁니다.
 fn write(data_dir: &Path, state: &State) -> anyhow::Result<()> {
     let mut state = state.clone();
     if let Some(list) = state.list.as_mut() {
@@ -162,10 +175,11 @@ fn write(data_dir: &Path, state: &State) -> anyhow::Result<()> {
             notice.since = secs(notice.since);
         }
     }
+    let cut = |t: Option<DateTime<Utc>>| t.map(secs);
     for entry in state.told.values_mut() {
         entry.first = secs(entry.first);
+        entry.last = cut(entry.last);
     }
-    let cut = |t: Option<DateTime<Utc>>| t.map(secs);
     state.last_told = cut(state.last_told);
     state.last_good_check = cut(state.last_good_check);
     state.last_weekly = cut(state.last_weekly);
@@ -242,6 +256,7 @@ mod tests {
                 ToldEntry {
                     first: t,
                     missed: 2,
+                    last: None,
                 },
             )]),
             Given {
@@ -525,5 +540,57 @@ mod tests {
             std::fs::metadata(&data).unwrap().permissions().mode() & 0o777,
             0o700
         );
+    }
+
+    // L13: 옛 실행 파일이 쓴 꼴(줄에 last가 없음)을 그대로 읽고, 다시 써도 그 줄은 글자까지 같습니다.
+    #[test]
+    fn an_old_file_without_last_reads_as_it_is() {
+        let line = r#""told":{"vuln:demo-mini/codex:high:0a1b2c3d":{"first":"2026-12-18T07:00:00Z","missed":1}}"#;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE), format!("{{\"schema\":1,{line}}}")).unwrap();
+        let first = at("2026-12-18T07:00:00Z");
+        let entry = found(dir.path(), now()).told["vuln:demo-mini/codex:high:0a1b2c3d"].clone();
+        assert_eq!(
+            (&entry, entry.last_said()),
+            (
+                &ToldEntry {
+                    first,
+                    missed: 1,
+                    last: None
+                },
+                first
+            )
+        );
+        assert!(change(dir.path(), now(), ZERO, |_, was| was).saved.is_ok());
+        assert!(file(dir.path()).contains(line), "{}", file(dir.path()));
+    }
+
+    #[test]
+    fn last_is_written_after_missed_to_the_second_and_a_future_one_reads_as_none() {
+        let key = "ended:demo-mini/node";
+        let with = |last: DateTime<Utc>| {
+            let mut state = full();
+            state.told.get_mut(key).unwrap().last = Some(last);
+            seeded(&state)
+        };
+        let said = now() - chrono::Duration::minutes(5) + chrono::Duration::milliseconds(987);
+        let dir = with(said);
+        assert!(file(dir.path()).contains(
+            r#"{"first":"2026-12-21T06:03:10Z","missed":2,"last":"2026-12-21T06:58:10Z"}"#
+        ));
+        let entry = found(dir.path(), now()).told[key].clone();
+        assert_eq!(
+            (entry.last, entry.last_said()),
+            (Some(secs(said)), secs(said))
+        );
+        // 지금보다 뒤인 last는 없음으로 읽고 줄은 남깁니다. last_said는 first로 돌아갑니다.
+        let later = now() + chrono::Duration::seconds(1);
+        let dir = with(later);
+        let entry = found(dir.path(), now()).told[key].clone();
+        assert_eq!(
+            (entry.last, entry.last_said()),
+            (None, full().told[key].first)
+        );
+        assert_eq!(found(dir.path(), later).told[key].last, Some(later));
     }
 }

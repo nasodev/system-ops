@@ -23,6 +23,7 @@ pub fn prompt_text(exe: &str) -> String {
 사람이 볼 것
 - (kind 가 note 인 알림마다 한 줄, 맨 위에)
 - (fresh 가 참인 알림마다 한 줄. weekly 가 참이면 모든 알림)
+- (알림에 meaning 이 있으면 그 줄에 meaning 의 글을 그대로 옮겨 적는다. 없으면 kind 와 word 를 적는다)
 - (others 의 수가 0이 아니면 \"그 밖의 결과 N개는 화면에서 보세요\")
 - (withheld.company 가 0이 아니면 \"회사 쪽 항목의 알림 N개는 화면에서 보세요\")
 - (withheld.accepted 가 0이 아니면 \"수용해서 싣지 않은 알림 N개\")
@@ -66,7 +67,7 @@ mod tests {
 
     const EXE: &str = "/opt/demo-home/.local/bin/system-ops";
 
-    // 설계 6.11의 글입니다. 스물세 줄을 글자 그대로 옮기고(`<exe>`도 그대로) 끝에 줄바꿈 하나를 둡니다.
+    // 설계 6.11의 글입니다. 스물네 줄을 글자 그대로 옮기고(`<exe>`도 그대로) 끝에 줄바꿈 하나를 둡니다.
     const DESIGN: &str = r#"너는 system-ops가 돌보는 장비 항목을 맡은 에이전트다.
 아래 세 명령만, 적힌 글자 그대로 쓴다. 다른 명령과 도구는 쓰지 않는다.
 
@@ -80,6 +81,7 @@ mod tests {
 사람이 볼 것
 - (kind 가 note 인 알림마다 한 줄, 맨 위에)
 - (fresh 가 참인 알림마다 한 줄. weekly 가 참이면 모든 알림)
+- (알림에 meaning 이 있으면 그 줄에 meaning 의 글을 그대로 옮겨 적는다. 없으면 kind 와 word 를 적는다)
 - (others 의 수가 0이 아니면 "그 밖의 결과 N개는 화면에서 보세요")
 - (withheld.company 가 0이 아니면 "회사 쪽 항목의 알림 N개는 화면에서 보세요")
 - (withheld.accepted 가 0이 아니면 "수용해서 싣지 않은 알림 N개")
@@ -103,9 +105,22 @@ mod tests {
                 DESIGN.len(),
                 DESIGN.matches("<exe>").count()
             ),
-            (23, 798, 1494, 3)
+            (24, 872, 1626, 3)
         );
         assert!(DESIGN.contains("에이전트다.\n아래 세 명령만, 적힌 글자 그대로 쓴다. 다른 명령과 도구는 쓰지 않는다.\n\n1. `<exe> agent list --json` 을 돌려 목록을 읽는다.\n2. 목록의"));
+    }
+
+    #[test]
+    fn the_prompt_says_to_copy_meaning_right_after_the_fresh_line() {
+        let text = prompt_text(EXE);
+        let mut lines = text.lines().skip_while(|l| !l.contains("fresh 가 참인"));
+        assert!(lines.next().is_some());
+        assert_eq!(
+            lines.next(),
+            Some(
+                "- (알림에 meaning 이 있으면 그 줄에 meaning 의 글을 그대로 옮겨 적는다. 없으면 kind 와 word 를 적는다)"
+            )
+        );
     }
 
     #[test]

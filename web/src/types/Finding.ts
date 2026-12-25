@@ -2,7 +2,8 @@
 import type { Category } from "./Category";
 import type { Fix } from "./Fix";
 import type { Menu } from "./Menu";
+import type { ProgramVuln } from "./ProgramVuln";
 import type { Scope } from "./Scope";
 import type { Severity } from "./Severity";
 
-export type Finding = { id: string, scope: Scope, menu: Menu, severity: Severity, category: Category, project: string | null, host: string | null, title: string, detail: string, evidence: Array<string>, suggestion: string | null, firstSeen: string, lastSeen: string, fix?: Fix, };
+export type Finding = { id: string, scope: Scope, menu: Menu, severity: Severity, category: Category, project: string | null, host: string | null, title: string, detail: string, evidence: Array<string>, suggestion: string | null, firstSeen: string, lastSeen: string, fix?: Fix, programVuln?: ProgramVuln, };

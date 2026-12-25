@@ -3,6 +3,7 @@
 # 사용법: perl scripts/fake-server/fake-dates.pl <폴더> <포트를 적을 파일>
 # 127.0.0.1의 빈 포트에서 듣고 그 포트를 둘째 인자의 파일에 적습니다(임시 이름에 쓰고 rename).
 # GET /repos/anthropics/claude-code/releases(물음표 뒤는 버림)에는 <폴더>/releases.json을 200으로, 그 밖에는 404로 답합니다.
+# 답할 때마다 <폴더>/requests.log에 한 줄을 적습니다. Authorization 머리가 있었으면 authorization yes, 없었으면 authorization no입니다. 머리의 값은 적지 않습니다.
 # 끝내는 것은 e2e-fake-server.sh의 cleanup입니다(pid로).
 use strict;
 use warnings;
@@ -22,7 +23,11 @@ rename("$port_file.tmp", $port_file) or die "포트 파일을 옮기지 못했�
 while (my $client = $server->accept) {
   # 요청 줄과 머리를 빈 줄까지 읽습니다.
   my $request = <$client>;
-  while (my $header = <$client>) { last if $header =~ /^\r?\n\z/; }
+  my $authorization = 'no';
+  while (my $header = <$client>) {
+    last if $header =~ /^\r?\n\z/;
+    $authorization = 'yes' if $header =~ /^authorization:/i;
+  }
   my ($method, $path) = split ' ', (defined $request ? $request : '');
   $path = defined $path ? $path : '';
   $path =~ s/\?.*//s;
@@ -32,6 +37,12 @@ while (my $client = $server->accept) {
     local $/;
     ($status, $type, $body) = ('200 OK', 'application/json', scalar <$in>);
     close($in);
+  }
+  # 답보다 먼저 적어, 답을 받은 쪽이 읽을 때는 그 줄이 늘 있습니다. 적지 못하면 답하지 않고 끝냅니다. 요청 줄이 없는 연결은 요청이 아니라 적지 않습니다.
+  if (defined $request) {
+    open(my $log, '>>', "$dir/requests.log") or die "요청 기록을 쓰지 못했습니다: $!\n";
+    print {$log} "authorization $authorization\n";
+    close($log) or die "요청 기록을 쓰지 못했습니다: $!\n";
   }
   binmode($client);
   print {$client} "HTTP/1.1 $status\r\nContent-Type: $type\r\nContent-Length: " . length($body) . "\r\nConnection: close\r\n\r\n$body";

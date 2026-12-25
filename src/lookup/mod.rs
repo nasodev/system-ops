@@ -17,3 +17,4 @@ pub const NPM: &str = "npm";
 pub const PYPI: &str = "pypi";
 pub const PACKAGIST: &str = "packagist";
 pub const GITHUB: &str = "github";
+pub const GITHUB_TOKEN: &str = "github-token";

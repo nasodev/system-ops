@@ -2,6 +2,7 @@
 import { use, type ReactNode } from "react";
 import { CopyCommand } from "../components/CopyCommand";
 import { EmptyState } from "../components/EmptyState";
+import { SeverityBadge } from "../components/SeverityBadge";
 import { Badge } from "../components/ui/badge";
 import {
   Table,
@@ -17,6 +18,7 @@ import {
   PROGRAM_STATUS_VARIANT,
   REASON_TEXT,
   timeAgoAt,
+  VULN_MISSED_TEXT,
   type ProgramRow,
   type UpdateLogLook,
 } from "../lib/programs";
@@ -316,6 +318,14 @@ export function ProgramTable({
                 <ProgramNote row={row} />
                 {/* 둘째 글은 읽은 파일의 글(펼치는 상자면 상자 전체) 뒤에 따로 선 줄이라 접히지 않습니다. */}
                 {row.remark && <div className={REMARK_CLASS}>{row.remark}</div>}
+                {/* 취약점 줄은 지원 종료의 글과 함께 보이도록 둘째 글과 따로 선 줄입니다. 아래의 두 줄은 함께 보일 수 있습니다. */}
+                {row.vuln && (
+                  <div className={REMARK_CLASS}>
+                    <span className="wrap-anywhere">{row.vuln.text}</span>{" "}
+                    <SeverityBadge severity={row.vuln.severity} />
+                  </div>
+                )}
+                {row.vulnMissed && <div className={REMARK_CLASS}>{VULN_MISSED_TEXT}</div>}
               </TableCell>
               <TableCell className={last}>{row.version ?? "—"}</TableCell>
               <TableCell className={last}>{row.latest ?? "—"}</TableCell>

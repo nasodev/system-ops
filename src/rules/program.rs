@@ -1,28 +1,31 @@
-// 등록한 장비(이 장비와 ssh로 읽은 다른 장비)에 깔린 프로그램의 최신 버전을 채우고, 뒤처짐·지원 종료·버전을 읽지 못함을 안내하는 규칙입니다.
+// 등록한 장비(이 장비와 ssh로 읽은 다른 장비)에 깔린 프로그램의 최신 버전을 채우고, 뒤처짐·지원 종료·버전을 읽지 못함을 안내하고 깔린 버전의 알려진 취약점을 알리는 규칙입니다.
 // 안내만 하고 실행은 하지 않습니다. 결과는 그 장비의 구분(company/personal)을 따릅니다.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDate, Utc};
+use sha2::{Digest, Sha256};
 
 use crate::collect::device::{AheadOf, ProgramEnded, ProgramStatus, ProgramVersion, Updatable};
-use crate::collect::lockfile::matches_private_pattern;
+use crate::collect::lockfile::{Ecosystem, PackageKey, matches_private_pattern};
 use crate::config::{Config, DeviceEntry, ItemKind, SourceSpec, parse_source};
 use crate::guide::update_command;
 use crate::lookup::endoflife::{
     Cycle, EolDate, fetch_cycles, fetch_written_cycles, find_cycle, is_ended,
 };
+use crate::lookup::osv::{VulnAnswer, VulnGroup, VulnSeverity};
 use crate::lookup::registry::{
     Refetch, github_latest_release, github_latest_release_refetch, npm_latest, npm_latest_refetch,
 };
 use crate::lookup::{GITHUB, NPM};
-use crate::model::{Category, Finding, Menu, Scope, Severity};
+use crate::model::{Category, Finding, Menu, ProgramVuln, Scope, Severity};
 use crate::net::Net;
 use crate::report::{
     Install, InstallKind, ProgramProblem, UPDATE_FAILED, UpdateKind, UpdateLog, UpdateLogState,
     UpdateRecord, UpdateResult,
 };
+use crate::rules::vuln::{grade, highest_fixed, vuln_lines};
 use crate::update::line::shown_name;
 use crate::update::version::Exact3;
 use crate::versions::{Lag, compare_versions, lag, version_parts};
@@ -325,6 +328,8 @@ pub fn install_row(kind: InstallKind) -> &'static InstallRow {
 
 // Claude 설치 프로그램이 나온 날을 읽는 GitHub 저장소입니다.
 pub const CLAUDE_REPO: &str = "anthropics/claude-code";
+// 같은 프로그램의 npm 꾸러미 이름입니다. 위의 읽는 곳 표(KNOWN_SOURCES)에 적힌 이름과 같습니다.
+pub const CLAUDE_PACKAGE: &str = "@anthropic-ai/claude-code";
 
 // 데몬을 지닌 프로그램인지입니다. 이름이 그 줄의 이름이거나 고른 읽는 곳이 그 줄의 읽는 곳이면 참입니다.
 pub fn is_daemon(name: &str, picked: &ProgramSource) -> bool {
@@ -482,7 +487,7 @@ pub fn fill_program_latest(
 }
 
 // 설치 버전이 읽어 둔 최신보다 높은 줄이 있는 곳을 한 번씩 다시 묻습니다. 읽어 둔 값이 낡았는지 확인하는 일입니다.
-// 조회 단계의 맨 끝에서, 읽은 모든 장비의 줄에 최신을 채운 뒤(fill_program_latest)에 한 번 부릅니다.
+// 읽은 모든 장비의 줄에 최신을 채운 뒤(fill_program_latest), 프로그램의 취약점을 묻기 앞에 한 번 부릅니다.
 // devices는 장비마다 (그 장비의 줄, 그 장비의 표)입니다. 곳은 npm 패키지 하나나 GitHub 저장소 하나이고,
 // 지원 기간 정보(endoflife)에서 읽는 줄은 다시 묻지 않습니다. (refetch_place)
 //  1) 모든 장비의 줄에서 설치가 더 높은 줄(is_ahead)의 곳을 모읍니다. 같은 곳은 한 번만 들어가고, 다시 묻는 차례는
@@ -490,8 +495,11 @@ pub fn fill_program_latest(
 //  2) 그 차례대로 다시 묻습니다. 버전을 읽으면 모든 장비에서 그 곳을 읽는 줄의 latest를 그 버전으로 바꿉니다.
 //     다른 장비의 줄도, 설치가 더 높지 않던 줄도 바꾸고, 읽은 버전이 읽어 둔 것보다 높지 않아도 바꿉니다.
 //     버전을 읽지 못하면 줄을 그대로 두고 그 출처의 남은 곳은 건너뜁니다. 묻지 않은 곳도 그대로 둡니다.
-//     (묻지 않는 때: 오프라인, 이번 점검이 그곳에 이미 요청을 보냄, 그 출처가 이미 실패함, 시한이 지남,
-//      그 출처가 요청 한도로 막힘(이번 점검에서 걸렸거나 적어 둔 다시 찰 때가 아직 지나지 않음). Net::get_quiet)
+//     GitHub 토큰을 실은 물음이 거절되고(401, 한도 표시 없는 403) 토큰 없이 다시 묻지도 못한 때(로그인 없는 쪽의 한도, 시한)도 읽지 못한 것으로 칩니다.
+//     한도 표시 없는 403 한 번 뒤에는 토큰이 아직 살아 있지만, 이 점검에서는 그 출처의 남은 곳을 토큰으로도 다시 묻지 않습니다.
+//     (묻지 않는 때: 오프라인, 이번 점검이 그곳에 이미 요청을 보냄, 그 출처가 한도가 아닌 까닭으로 이미 실패했거나
+//      연결 오류로 막힘, 시한이 지남, 이 물음의 한도 열쇠가 요청 한도로 막힘(이번 점검에서 걸렸거나 적어 둔 다시 찰 때가
+//      아직 지나지 않음). Net::get_quiet_with)
 pub fn refetch_ahead(net: &mut Net, devices: &mut [(&mut [ProgramVersion], &ProgramSources)]) {
     // BTreeSet: 겹치지 않게, 정렬된 채로 모읍니다.
     let mut places = BTreeSet::new();
@@ -554,6 +562,75 @@ fn refetch_place(
     }
 }
 
+// 줄 하나의 깔린 버전을 취약점 조회(OSV)에 물을 때의 열쇠(생태계, 이름, 버전)입니다. 묻지 않는 줄은 None입니다.
+// 취약점을 물을 때는 이 함수의 답만 이 장비 밖으로 나갈 수 있습니다. 조회, 출처 기록, 결과(program_vuln_findings), 표시(fill_vuln_missed)가
+// 모두 이 함수를 불러 같은 줄을 봅니다. 여기서 걸린 줄은 묻지 못한 것이 아니라 묻지 않는 것이라 표시(vuln_missed)도 붙지 않습니다.
+//  1) 이번에 버전을 읽은 줄만 봅니다. (fill_program_latest와 같은 거르개)
+//  2) 읽는 곳(ProgramSources::pick)이 npm 꾸러미이거나 Claude의 GitHub 저장소일 때만 이름이 있습니다.
+//  3) 깔린 꾸러미의 이름을 아는 줄(npm 전역, Claude 설치 프로그램)은 2)의 이름과 글자까지 같아야 합니다.
+//     깔린 꾸러미의 이름을 읽지 못한 npm 전역 줄은 묻지 않습니다. 그 밖의 줄은 깔린 이름을 몰라 2)의 이름으로 묻습니다.
+//  4) 버전이 `숫자.숫자.숫자`여야 합니다.
+//     줄의 버전은 프로그램의 답에서 parse_version이 잘라 낸 수라, 꼬리가 붙은 답(2.0.0-rc.1)은 여기에 꼬리 없는 수로 와서
+//     그 수로 묻습니다. 그래도 숫자 셋이 아닌 줄의 버전은 묻지 않습니다.
+//  5) 맨 끝에 비공개 이름인지를 한 번 더 봅니다. 코드의 표에서 온 이름은 읽는 곳 표를 만들 때의 확인을 거치지 않기 때문입니다.
+pub fn vuln_key(
+    program: &ProgramVersion,
+    sources: &ProgramSources,
+    private_patterns: &[String],
+) -> Option<PackageKey> {
+    if matches!(
+        program.status,
+        ProgramStatus::Absent | ProgramStatus::Unread
+    ) {
+        return None;
+    }
+    let version = program.version.as_deref()?;
+    let name = match sources.pick(&program.name, program.install_kind()) {
+        ProgramSource::Npm(package) => package,
+        ProgramSource::GithubRelease(repo) if repo == CLAUDE_REPO => CLAUDE_PACKAGE.to_string(),
+        ProgramSource::GithubRelease(_) | ProgramSource::EndOfLife(_) | ProgramSource::Unknown => {
+            return None;
+        }
+    };
+    // 깔린 꾸러미의 이름입니다. None이면 모르는 줄입니다. (설치 방법이 늘면 여기서 컴파일이 멈춥니다)
+    let known = match &program.install {
+        None => None,
+        Some(install) => match install.kind {
+            InstallKind::NpmGlobal => {
+                Some(install.detail.as_deref().filter(|name| !name.is_empty())?)
+            }
+            // detail은 버전이라 읽지 않습니다.
+            InstallKind::ClaudeNative => Some(CLAUDE_PACKAGE),
+            InstallKind::BrewFormula
+            | InstallKind::BrewCask
+            | InstallKind::ClaudeNpmLocal
+            | InstallKind::CodexStandalone
+            | InstallKind::Nvm
+            | InstallKind::Pyenv
+            | InstallKind::Rustup
+            | InstallKind::Cargo
+            | InstallKind::App
+            | InstallKind::Snap
+            | InstallKind::System
+            | InstallKind::Package
+            | InstallKind::PlainFile
+            | InstallKind::Unknown => None,
+        },
+    };
+    if known.is_some_and(|known| known != name) {
+        return None;
+    }
+    Exact3::parse(version)?;
+    if matches_private_pattern(&name, private_patterns) {
+        return None;
+    }
+    Some(PackageKey {
+        ecosystem: Ecosystem::Npm,
+        name,
+        version: version.to_string(),
+    })
+}
+
 impl ProgramProblem {
     // 이름 아래에 쓰는 까닭의 글입니다. program.unread의 증거가 씁니다.
     pub fn text(self) -> &'static str {
@@ -613,7 +690,8 @@ pub fn program_findings(
             let title = format!("{} 프로그램 버전을 읽지 못함 (안내)", host.label());
             let evidence = format!("{}: {}{code}", program.name, problem.text());
             findings.push(
-                base_finding(host, id, Severity::Low, &title, now).with_evidence(vec![evidence]),
+                base_finding(host, id, Severity::Low, Category::Version, &title, now)
+                    .with_evidence(vec![evidence]),
             );
             continue;
         }
@@ -639,6 +717,7 @@ pub fn program_findings(
                 host,
                 format!("program.eol:{}/{}", host.name(), program.name),
                 Severity::Medium,
+                Category::Version,
                 &format!("{} 프로그램 지원이 끝남 (안내)", host.label()),
                 now,
             )
@@ -662,6 +741,7 @@ pub fn program_findings(
             host,
             format!("program.outdated:{}/{}", host.name(), program.name),
             severity,
+            Category::Version,
             &format!("{} 프로그램이 뒤처짐 (안내)", host.label()),
             now,
         )
@@ -670,6 +750,119 @@ pub fn program_findings(
     }
     findings.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| a.id.cmp(&b.id)));
     findings
+}
+
+// 프로그램의 취약점 조회가 얻은 것입니다. 프로그램 결과(program_vuln_findings)와 줄의 표시(fill_vuln_missed)가 함께 봅니다.
+#[derive(Default)]
+pub struct ProgramVulns {
+    // 물은 열쇠(vuln_key)마다의 답입니다.
+    pub answers: HashMap<PackageKey, VulnAnswer>,
+    // KEV에 있는 CVE입니다.
+    pub kev: HashSet<String>,
+    // CVE의 EPSS 점수입니다.
+    pub epss: HashMap<String, f64>,
+}
+
+// 알려진 취약점이 있는 프로그램마다 결과(program.vuln, 분류는 보안) 하나를 만듭니다. host는 프로그램이 깔린 장비입니다.
+// 묻지 않는 줄(vuln_key가 None), 답이 없는 줄, 아는 취약점이 없는 줄은 결과가 없습니다. 묻지 못한 것은 줄의 표시(fill_vuln_missed)가 말합니다.
+// 등급과 근거의 줄은 프로젝트의 취약점 결과와 같은 함수로 짓습니다(rules/vuln.rs). 근거에 npm 꾸러미 이름은 넣지 않습니다.
+// 안내 글은 악성일 때만 있습니다. 올리는 안내는 뒤처짐과 지원 종료 결과가 이미 합니다.
+// 이름과 고칠 버전은 바꿔 적은 글(shown_name)입니다. id에는 줄의 이름을 그대로 넣습니다.
+// 등급 내림차순, 같은 등급은 id 순으로 돌려줍니다.
+pub fn program_vuln_findings(
+    programs: &[ProgramVersion],
+    host: &ProgramHost,
+    sources: &ProgramSources,
+    private_patterns: &[String],
+    vulns: &ProgramVulns,
+    now: DateTime<Utc>,
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for program in programs {
+        let Some(key) = vuln_key(program, sources, private_patterns) else {
+            continue;
+        };
+        let Some(answer) = vulns.answers.get(&key) else {
+            continue;
+        };
+        let groups = answer.groups();
+        // 빈 묶음의 등급은 보통으로 나오므로 셈하기 전에 거릅니다.
+        if groups.is_empty() {
+            continue;
+        }
+        let grade = grade(groups, &vulns.kev, &vulns.epss);
+        let malicious = grade.is_malicious();
+        let installed = format!("{} {}", shown_name(&program.name), key.version);
+        let fixed = highest_fixed(groups).map(shown_name);
+        let count = groups.len();
+        let unfixed = groups.iter().filter(|g| g.fixed.is_none()).count();
+        let (topic, object) = particles(&key.version);
+        let title = match &fixed {
+            _ if malicious => {
+                format!("{installed}{topic} 악성으로 알려진 버전입니다 (알려진 취약점 {count}개)")
+            }
+            Some(fixed) if unfixed == 0 => {
+                format!("{installed}에 알려진 취약점 {count}개 (고친 버전 {fixed})")
+            }
+            Some(fixed) => format!(
+                "{installed}에 알려진 취약점 {count}개 (고친 버전 {fixed}, 고친 버전이 없는 것 {unfixed}개)"
+            ),
+            None => {
+                format!("{installed}에 알려진 취약점 {count}개 (고친 버전이 없는 것 {unfixed}개)")
+            }
+        };
+        let suggestion = malicious
+            .then(|| format!("{installed}{object} 지우고, 그 장비에서 쓰던 비밀값을 바꾸세요"));
+        let mut evidence = vec![installed];
+        evidence.extend(vuln_lines(groups, &grade));
+        // 악성 기록에는 본래 심각도가 없어 세지 않습니다.
+        let unread = groups
+            .iter()
+            .filter(|g| g.severity == VulnSeverity::Unknown && g.malicious.is_empty())
+            .count();
+        if unread > 0 {
+            evidence.push(format!("심각도를 읽지 못한 것: {unread}개"));
+        }
+        let mut finding = base_finding(
+            host,
+            format!("program.vuln:{}/{}", host.name(), program.name),
+            grade.severity,
+            Category::Security,
+            &title,
+            now,
+        )
+        .with_evidence(evidence);
+        finding.program_vuln = Some(ProgramVuln {
+            count: u32::try_from(count).unwrap_or(u32::MAX),
+            unfixed: u32::try_from(unfixed).unwrap_or(u32::MAX),
+            fixed,
+            mark: groups_mark(groups),
+            malicious,
+        });
+        findings.push(with_suggestion(finding, suggestion));
+    }
+    findings.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| a.id.cmp(&b.id)));
+    findings
+}
+
+// 버전의 끝 글자에 맞는 토씨 둘(은·는, 을·를)입니다.
+fn particles(version: &str) -> (&'static str, &'static str) {
+    match version.chars().last() {
+        Some('2' | '4' | '5' | '9') => ("는", "를"),
+        _ => ("은", "을"),
+    }
+}
+
+// 취약점 묶음들의 표시입니다. 대표 번호(display_id)를 정렬하고 겹침을 없앤 뒤 줄바꿈으로 이은 글의 SHA-256 앞 8자(소문자 16진)입니다.
+// 묶음의 차례가 바뀌어도 같고, 다른 취약점이 생기면 달라집니다.
+fn groups_mark(groups: &[VulnGroup]) -> String {
+    let ids: BTreeSet<&str> = groups.iter().map(|g| g.display_id.as_str()).collect();
+    let text = ids.into_iter().collect::<Vec<_>>().join("\n");
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 // 실패한 올리기마다 결과(program.update-failed, 높음) 하나를 만듭니다. 기록 칸을 이번에 읽었을 때(state가 read)만 냅니다.
@@ -722,6 +915,7 @@ pub fn update_failed_findings(
             host,
             format!("{UPDATE_FAILED}{}/{}", host.name(), row.name),
             Severity::High,
+            Category::Version,
             &format!("{} 프로그램 올리기가 실패함", host.label()),
             now,
         )
@@ -870,6 +1064,21 @@ pub fn fill_ended_and_ahead(
     }
 }
 
+// 줄마다 취약점을 다 확인하지 못했다는 표시(vuln_missed)를 새로 정합니다. 앞의 값은 보지 않고, 다른 칸은 건드리지 않습니다.
+// 묻는 줄(vuln_key)인데 답이 묻지 못함이나 일부만 읽음이면 참입니다. 열쇠가 답의 표에 없는 줄도 "없음"이 아니라 묻지 못한 것으로 봅니다.
+// 묻지 않는 줄은 거짓입니다.
+pub fn fill_vuln_missed(
+    programs: &mut [ProgramVersion],
+    sources: &ProgramSources,
+    private_patterns: &[String],
+    vulns: &ProgramVulns,
+) {
+    for program in programs.iter_mut() {
+        program.vuln_missed = vuln_key(program, sources, private_patterns)
+            .is_some_and(|key| vulns.answers.get(&key).is_none_or(VulnAnswer::missed));
+    }
+}
+
 // 줄의 깔린 버전이 든 계열을 찾습니다. 그 줄의 읽는 곳(ProgramSources::pick)이 지원 기간 정보(endoflife)일 때만 찾고,
 // 그 제품의 계열 목록과 그 가운데 깔린 버전이 든 계열을 함께 돌려줍니다. 읽는 곳이 다른 곳이거나, 줄에 버전이 없거나,
 // cycles에 그 제품이 없거나, 버전에 맞는 계열이 없으면 None입니다.
@@ -912,11 +1121,12 @@ fn is_ahead(program: &ProgramVersion) -> bool {
     compare_versions(version, latest) == Some(Ordering::Greater)
 }
 
-// 공통 값: 장비의 범위(그 장비의 구분), 프로그램 메뉴, 버전 분류, host는 장비 이름입니다.
+// 공통 값: 장비의 범위(그 장비의 구분), 프로그램 메뉴, host는 장비 이름입니다. 분류(category)는 부르는 쪽이 넘깁니다.
 fn base_finding(
     host: &ProgramHost,
     id: String,
     severity: Severity,
+    category: Category,
     title: &str,
     now: DateTime<Utc>,
 ) -> Finding {
@@ -925,7 +1135,7 @@ fn base_finding(
         host.scope(),
         Menu::Program,
         severity,
-        Category::Version,
+        category,
         title,
         now,
     );
@@ -2173,6 +2383,7 @@ mod tests {
                 &mac(),
                 format!("program.eol:demo-mac/{name}"),
                 Severity::Medium,
+                Category::Version,
                 "t",
                 now(),
             )
@@ -2182,6 +2393,7 @@ mod tests {
                 &mac(),
                 format!("program.outdated:demo-mac/{name}"),
                 severity,
+                Category::Version,
                 "t",
                 now(),
             )
@@ -2262,6 +2474,7 @@ mod tests {
                 &mac(),
                 "program.eol:demo-mac/demo-a".to_string(),
                 Severity::Medium,
+                Category::Version,
                 "t",
                 now(),
             ),
@@ -2269,6 +2482,7 @@ mod tests {
                 &mac(),
                 "program.outdated:demo-mac/demo-b".to_string(),
                 Severity::Medium,
+                Category::Version,
                 "t",
                 now(),
             ),
@@ -3734,5 +3948,617 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["pm2"]
         );
+    }
+
+    // 줄의 이름으로 항목 하나를 적은 표(source가 None이면 항목 없음)로 묻는 열쇠를 구합니다.
+    fn key_of(row: &ProgramVersion, source: Option<&str>, patterns: &[&str]) -> Option<PackageKey> {
+        let items: Vec<ItemConfig> = source
+            .map(|text| program_item(&row.name, Some(text)))
+            .into_iter()
+            .collect();
+        let patterns: Vec<String> = patterns.iter().map(|p| p.to_string()).collect();
+        vuln_key(row, &sources_of(&items, &patterns), &patterns)
+    }
+    fn key(name: &str, version: &str) -> PackageKey {
+        PackageKey {
+            ecosystem: Ecosystem::Npm,
+            name: name.into(),
+            version: version.into(),
+        }
+    }
+
+    #[test]
+    fn the_claude_package_is_the_one_in_the_table() {
+        let table = ProgramSources::default();
+        assert_eq!(table.pick("claude", None), npm(CLAUDE_PACKAGE));
+        assert_eq!(
+            table.pick("claude", Some(K::ClaudeNative)),
+            github(CLAUDE_REPO)
+        );
+    }
+
+    // 설계 5.1절의 표 세 줄입니다. 열은 읽는 곳 일곱입니다.
+    #[test]
+    fn the_asked_name_follows_what_is_installed() {
+        const CLAUDE: Option<&str> = Some("@anthropic-ai/claude-code");
+        let places = [
+            Some("npm:@demo/cli"),
+            Some("npm:demo-other"),
+            Some("npm:@anthropic-ai/claude-code"),
+            Some("github:anthropics/claude-code"),
+            Some("github:demo/cli"),
+            Some("endoflife:demo-cli"),
+            None, // demo-cli는 코드의 표에 없어 읽는 곳을 모름
+        ];
+        let asked = |kind: Option<K>, detail: Option<&str>| {
+            let row = program("demo-cli", Some("1.2.3"), None);
+            let row = match kind {
+                Some(kind) => installed(row, kind, detail),
+                None => row,
+            };
+            places.map(|source| key_of(&row, source, &[]).map(|key| key.name))
+        };
+        let names = |list: [Option<&str>; 7]| list.map(|name| name.map(String::from));
+        // npm 전역: 깔린 꾸러미 이름과 같을 때만. Claude의 두 배포처는 서로 바꿔 적혀 있어도 묻는다.
+        let same = names([Some("@demo/cli"), None, None, None, None, None, None]);
+        assert_eq!(asked(Some(K::NpmGlobal), Some("@demo/cli")), same);
+        let claude = names([None, None, CLAUDE, CLAUDE, None, None, None]);
+        assert_eq!(asked(Some(K::NpmGlobal), CLAUDE), claude);
+        // 깔린 꾸러미 이름이 없거나 비면 묻지 않는다.
+        assert_eq!(asked(Some(K::NpmGlobal), None), names([None; 7]));
+        assert_eq!(asked(Some(K::NpmGlobal), Some("")), names([None; 7]));
+        // Claude 설치 프로그램: detail은 버전이라 보지 않는다.
+        assert_eq!(asked(Some(K::ClaudeNative), Some("1.2.3")), claude);
+        // 그 밖의 열넷과 설치 방법을 모르는 줄: detail이 무엇이든 읽는 곳의 이름이다.
+        let rest = names([
+            Some("@demo/cli"),
+            Some("demo-other"),
+            CLAUDE,
+            CLAUDE,
+            None,
+            None,
+            None,
+        ]);
+        let others: Vec<K> = kinds()
+            .into_iter()
+            .filter(|k| !matches!(k, K::NpmGlobal | K::ClaudeNative))
+            .collect();
+        assert_eq!(others.len(), 14);
+        for kind in others {
+            assert_eq!(asked(Some(kind), Some("demo-detail")), rest, "{kind:?}");
+        }
+        assert_eq!(asked(None, None), rest);
+    }
+
+    #[test]
+    fn rows_that_must_not_leave_this_machine_have_no_key() {
+        let row = |name: &str, version: &str| program(name, Some(version), None);
+        let with =
+            |name: &str, kind: K, detail: &str| installed(row(name, "1.2.3"), kind, Some(detail));
+        let at = |status: ProgramStatus| ProgramVersion {
+            status,
+            ..row("codex", "1.2.3")
+        };
+        let written = Some("npm:@demo/cli");
+        let claude_repo = Some("github:anthropics/claude-code");
+        // (줄, 항목에 적은 읽는 곳, 비공개 이름 패턴)
+        let refused: &[(ProgramVersion, Option<&str>, &[&str])] = &[
+            // 비공개 이름 1: 항목에 적은 읽는 곳 (대소문자는 가리지 않음)
+            (row("demo-cli", "1.2.3"), written, &["@demo/"]),
+            (row("demo-cli", "1.2.3"), written, &["@DEMO/"]),
+            (
+                with("demo-cli", K::NpmGlobal, "@demo/cli"),
+                written,
+                &["@demo/"],
+            ),
+            // 비공개 이름 2: 코드의 표에서 온 이름
+            (row("codex", "1.2.3"), None, &["@openai/"]),
+            (row("pm2", "1.2.3"), None, &["pm2"]),
+            (row("claude", "1.2.3"), None, &["@Anthropic-AI/"]),
+            // 비공개 이름 3: 깔린 꾸러미 이름 (읽는 곳은 GitHub라 앞의 두 길에 걸리지 않음)
+            (
+                with("claude", K::ClaudeNative, "1.2.3"),
+                None,
+                &["@anthropic-ai/"],
+            ),
+            (
+                with("claude", K::NpmGlobal, CLAUDE_PACKAGE),
+                claude_repo,
+                &["@anthropic-ai/"],
+            ),
+            // 세 자리가 아닌 버전
+            (row("codex", "1.2"), None, &[]),
+            (row("codex", "1.2.3.4"), None, &[]),
+            (row("codex", "1.2.3-rc.1"), None, &[]),
+            (row("codex", "v1.2.3"), None, &[]),
+            (row("codex", "01.2.3"), None, &[]),
+            (row("codex", ""), None, &[]),
+            // 지원 기간 정보, 다른 GitHub 저장소, 읽는 곳을 모름
+            (row("node", "24.1.0"), None, &[]),
+            (row("codex", "1.2.3"), Some("endoflife:demo-cli"), &[]),
+            (row("gh", "2.89.0"), None, &[]),
+            (row("rustc", "1.90.0"), None, &[]),
+            (row("git", "2.43.0"), None, &[]),
+            // 대소문자만 다른 Claude의 저장소 (저장소 이름은 글자 그대로 견줌)
+            (
+                with("claude", K::ClaudeNative, "1.2.3"),
+                Some("github:Anthropics/Claude-Code"),
+                &[],
+            ),
+            // 읽는 곳과 깔린 것이 어긋남
+            (with("codex", K::NpmGlobal, "demo-other"), None, &[]),
+            (
+                with("codex", K::NpmGlobal, "@openai/codex"),
+                claude_repo,
+                &[],
+            ),
+            (
+                with("claude", K::ClaudeNative, "1.2.3"),
+                Some("npm:demo-other"),
+                &[],
+            ),
+            (
+                with("claude", K::NpmGlobal, CLAUDE_PACKAGE),
+                Some("npm:demo-other"),
+                &[],
+            ),
+            // 이번에 읽지 못한 줄 (지난 버전이 남아 있어도)
+            (at(ProgramStatus::Absent), None, &[]),
+            (at(ProgramStatus::Unread), None, &[]),
+            (program("codex", None, None), None, &[]),
+        ];
+        for (row, source, patterns) in refused {
+            assert_eq!(
+                key_of(row, *source, patterns),
+                None,
+                "{row:?} {source:?} {patterns:?}"
+            );
+        }
+        // 읽는 곳 표가 비공개 이름을 거르지 못했어도 나가기 직전에 다시 걸린다.
+        let leaky = sources_of(&[program_item("demo-cli", written)], &[]);
+        assert_eq!(
+            vuln_key(&row("demo-cli", "1.2.3"), &leaky, &["@demo/".to_string()]),
+            None
+        );
+        // 거울: 위의 줄에서 한 가지만 바꾸면 묻는다.
+        let other = &["@demo-corp/"];
+        assert_eq!(
+            key_of(&row("demo-cli", "1.2.3"), written, other),
+            Some(key("@demo/cli", "1.2.3"))
+        );
+        assert_eq!(
+            key_of(&row("pm2", "1.2.3"), None, other),
+            Some(key("pm2", "1.2.3"))
+        );
+        assert_eq!(
+            key_of(&with("codex", K::NpmGlobal, "@openai/codex"), None, other),
+            Some(key("@openai/codex", "1.2.3"))
+        );
+        for (kind, detail) in [(K::ClaudeNative, "1.2.3"), (K::NpmGlobal, CLAUDE_PACKAGE)] {
+            assert_eq!(
+                key_of(&with("claude", kind, detail), claude_repo, other),
+                Some(key(CLAUDE_PACKAGE, "1.2.3"))
+            );
+        }
+        // 프로그램이 꼬리를 붙여 답해도 줄의 버전은 꼬리를 뗀 수라 그 수로 묻는다.
+        let tailed = crate::collect::device::parse_version("codex 2.0.0-rc.1");
+        assert_eq!(
+            key_of(&program("codex", tailed.as_deref(), None), None, &[]),
+            Some(key("@openai/codex", "2.0.0"))
+        );
+        // 상태를 채운 뒤에 불러도 같은 답이다(조회 때와 규칙 때의 열쇠가 같아야 한다).
+        use ProgramStatus::{Behind, Eol, Latest, Major};
+        for status in [Latest, Behind, Major, Eol, ProgramStatus::Unknown] {
+            assert_eq!(
+                key_of(&at(status), None, &[]),
+                Some(key("@openai/codex", "1.2.3"))
+            );
+        }
+    }
+
+    // 번호 하나짜리 묶음입니다. CVE-로 시작하면 cves에, MAL-로 시작하면 malicious에도 넣습니다.
+    fn group(id: &str, severity: VulnSeverity, fixed: Option<&str>) -> VulnGroup {
+        let only = |head: &str| {
+            id.starts_with(head)
+                .then(|| id.to_string())
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        VulnGroup {
+            display_id: id.into(),
+            ids: vec![id.into()],
+            cves: only("CVE-"),
+            malicious: only("MAL-"),
+            severity,
+            fixed: fixed.map(String::from),
+        }
+    }
+    fn vulns_of(answers: Vec<(PackageKey, VulnAnswer)>) -> ProgramVulns {
+        ProgramVulns {
+            answers: answers.into_iter().collect(),
+            ..ProgramVulns::default()
+        }
+    }
+    fn codex_vulns(version: &str, groups: Vec<VulnGroup>) -> ProgramVulns {
+        vulns_of(vec![(
+            key("@openai/codex", version),
+            VulnAnswer::Found(groups),
+        )])
+    }
+
+    // mini()에 깔린 codex 한 줄의 결과입니다. 꼭 하나여야 합니다.
+    fn codex_finding(version: &str, vulns: &ProgramVulns) -> Finding {
+        let (rows, table) = (
+            [program("codex", Some(version), None)],
+            ProgramSources::default(),
+        );
+        let mut found = program_vuln_findings(&rows, &mini(), &table, &[], vulns, now());
+        assert_eq!(found.len(), 1, "{found:#?}");
+        found.remove(0)
+    }
+
+    #[test]
+    fn a_vulnerable_program_makes_one_security_finding() {
+        let groups = vec![
+            group("CVE-2099-0001", VulnSeverity::High, Some("0.180.0")),
+            group("GHSA-demo-0001", VulnSeverity::Moderate, Some("0.180.1")),
+        ];
+        let title = "codex 0.179.0에 알려진 취약점 2개 (고친 버전 0.180.1)";
+        let expected = Finding {
+            host: Some("demo-mini".into()),
+            // 근거에 npm 꾸러미 이름이 없다. 안내 글도 fix 칸도 없다.
+            evidence: vec![
+                "codex 0.179.0".into(),
+                "취약점 2건: CVE-2099-0001, GHSA-demo-0001".into(),
+                "고칠 버전: 0.180.1".into(),
+            ],
+            program_vuln: Some(ProgramVuln {
+                count: 2,
+                unfixed: 0,
+                fixed: Some("0.180.1".into()),
+                mark: "f48df505".into(),
+                malicious: false,
+            }),
+            ..Finding::new(
+                "program.vuln:demo-mini/codex",
+                Scope::Personal,
+                Menu::Program,
+                Severity::High,
+                Category::Security,
+                title,
+                now(),
+            )
+        };
+        assert_eq!(
+            codex_finding("0.179.0", &codex_vulns("0.179.0", groups)),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_malicious_version_says_remove_it_and_change_the_secrets() {
+        // 버전의 끝 글자 0~9에 붙는 토씨
+        let topics = ["은", "은", "는", "은", "는", "는", "은", "은", "은", "는"];
+        for (end, topic) in topics.into_iter().enumerate() {
+            let version = format!("0.179.{end}");
+            let object = if topic == "는" { "를" } else { "을" };
+            let bad = group("MAL-2099-0001", VulnSeverity::Unknown, None);
+            let f = codex_finding(&version, &codex_vulns(&version, vec![bad]));
+            assert_eq!(
+                f.title,
+                format!("codex {version}{topic} 악성으로 알려진 버전입니다 (알려진 취약점 1개)")
+            );
+            assert_eq!(
+                f.suggestion,
+                Some(format!(
+                    "codex {version}{object} 지우고, 그 장비에서 쓰던 비밀값을 바꾸세요"
+                ))
+            );
+            assert_eq!(f.severity, Severity::Urgent);
+            assert!(f.program_vuln.unwrap().malicious);
+            // 악성 기록은 심각도를 읽지 못한 것에 세지 않는다.
+            assert_eq!(
+                f.evidence,
+                [
+                    format!("codex {version}"),
+                    "취약점 1건: MAL-2099-0001".into(),
+                    "악성 패키지로 알려짐: MAL-2099-0001".into(),
+                    "고칠 버전: 아직 없음".into()
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn the_title_has_four_shapes() {
+        let first = group("CVE-2099-0001", VulnSeverity::High, Some("0.180.0"));
+        let second = group("GHSA-demo-0001", VulnSeverity::High, Some("0.180.1"));
+        let unfixed = group("GHSA-demo-0002", VulnSeverity::High, None);
+        let bad = group("MAL-2099-0001", VulnSeverity::Unknown, None);
+        let fixed = group("CVE-2099-0001", VulnSeverity::High, Some("0.180.1"));
+        for (groups, title, (count, none, version)) in [
+            (
+                vec![first.clone(), second.clone()],
+                "codex 0.179.0에 알려진 취약점 2개 (고친 버전 0.180.1)",
+                (2, 0, Some("0.180.1")),
+            ),
+            (
+                vec![first, second, unfixed.clone()],
+                "codex 0.179.0에 알려진 취약점 3개 (고친 버전 0.180.1, 고친 버전이 없는 것 1개)",
+                (3, 1, Some("0.180.1")),
+            ),
+            (
+                vec![unfixed],
+                "codex 0.179.0에 알려진 취약점 1개 (고친 버전이 없는 것 1개)",
+                (1, 1, None),
+            ),
+            (
+                vec![bad, fixed],
+                "codex 0.179.0은 악성으로 알려진 버전입니다 (알려진 취약점 2개)",
+                (2, 1, Some("0.180.1")),
+            ),
+        ] {
+            let malicious = title.contains("악성");
+            let f = codex_finding("0.179.0", &codex_vulns("0.179.0", groups));
+            assert_eq!(f.title, title);
+            assert_eq!(f.suggestion.is_some(), malicious, "{title}");
+            let vuln = f.program_vuln.unwrap();
+            assert_eq!(
+                (vuln.count, vuln.unfixed, vuln.fixed.as_deref()),
+                (count, none, version),
+                "{title}"
+            );
+            assert_eq!(vuln.malicious, malicious, "{title}");
+        }
+    }
+
+    #[test]
+    fn the_grade_is_the_same_as_for_projects() {
+        use VulnSeverity as V;
+        const CVE: &str = "CVE-2099-0001";
+        let of = |severities: &[V], kev: bool, epss: Option<f64>| {
+            let groups = severities.iter().map(|s| group(CVE, *s, None)).collect();
+            let vulns = ProgramVulns {
+                kev: kev.then(|| CVE.to_string()).into_iter().collect(),
+                epss: epss
+                    .map(|score| (CVE.to_string(), score))
+                    .into_iter()
+                    .collect(),
+                ..codex_vulns("0.179.0", groups)
+            };
+            codex_finding("0.179.0", &vulns)
+        };
+        for (severity, expected) in [
+            (V::Critical, Severity::High),
+            (V::High, Severity::High),
+            (V::Moderate, Severity::Medium),
+            (V::Unknown, Severity::Medium),
+            (V::Low, Severity::Low),
+        ] {
+            assert_eq!(
+                of(&[severity], false, None).severity,
+                expected,
+                "{severity:?}"
+            );
+        }
+        let has = |f: &Finding, line: &str| f.evidence.iter().any(|l| l == line);
+        let kev = of(&[V::Low], true, None);
+        assert_eq!(kev.severity, Severity::Urgent);
+        assert!(has(&kev, "실제 악용 확인(KEV): CVE-2099-0001"), "{kev:#?}");
+        let epss = of(&[V::Low], false, Some(0.5));
+        assert_eq!(epss.severity, Severity::Urgent);
+        assert!(
+            has(&epss, "악용 가능성 높음(EPSS): CVE-2099-0001 0.50"),
+            "{epss:#?}"
+        );
+        assert_eq!(of(&[V::Low], false, Some(0.49)).severity, Severity::Low);
+        assert_eq!(
+            of(&[V::Unknown, V::Low], false, None).severity,
+            Severity::Medium
+        );
+    }
+
+    #[test]
+    fn severities_that_could_not_be_read_are_counted_last() {
+        let high = || group("CVE-2099-0001", VulnSeverity::High, None);
+        let groups = vec![
+            group("GHSA-demo-0001", VulnSeverity::Unknown, None),
+            high(),
+            group("MAL-2099-0001", VulnSeverity::Unknown, None),
+            group("GHSA-demo-0002", VulnSeverity::Unknown, None),
+        ];
+        let f = codex_finding("0.179.0", &codex_vulns("0.179.0", groups));
+        assert_eq!(f.evidence.last().unwrap(), "심각도를 읽지 못한 것: 2개");
+        let f = codex_finding("0.179.0", &codex_vulns("0.179.0", vec![high()]));
+        assert!(
+            !f.evidence
+                .iter()
+                .any(|line| line.starts_with("심각도를 읽지 못한 것")),
+            "{f:#?}"
+        );
+    }
+
+    #[test]
+    fn the_sixth_number_is_only_counted() {
+        let groups = (1..=6)
+            .map(|n| {
+                group(
+                    &format!("CVE-2099-000{n}"),
+                    VulnSeverity::High,
+                    Some("0.180.1"),
+                )
+            })
+            .collect();
+        let f = codex_finding("0.179.0", &codex_vulns("0.179.0", groups));
+        assert_eq!(
+            f.evidence[1],
+            "취약점 6건: CVE-2099-0001, CVE-2099-0002, CVE-2099-0003, CVE-2099-0004, CVE-2099-0005 … 외 1건"
+        );
+        assert_eq!(f.program_vuln.unwrap().count, 6);
+    }
+
+    #[test]
+    fn control_characters_never_reach_the_title() {
+        // 고친 버전은 OSV가 준 글이다.
+        let odd = group(
+            "CVE-2099-0001",
+            VulnSeverity::High,
+            Some("0.180.1\u{1b}[31m"),
+        );
+        let f = codex_finding("0.179.0", &codex_vulns("0.179.0", vec![odd]));
+        assert_eq!(
+            f.title,
+            r"codex 0.179.0에 알려진 취약점 1개 (고친 버전 0.180.1\u{1b}[31m)"
+        );
+        assert!(!f.title.contains(char::is_control));
+        assert_eq!(
+            f.program_vuln.unwrap().fixed.as_deref(),
+            Some(r"0.180.1\u{1b}[31m")
+        );
+        // 이름은 설정에 적은 글이다.
+        let name = "de\u{1b}mo";
+        let table = sources_of(&[program_item(name, Some("npm:demo-cli"))], &[]);
+        let bad = group("MAL-2099-0001", VulnSeverity::Unknown, None);
+        let vulns = vulns_of(vec![(
+            key("demo-cli", "0.179.0"),
+            VulnAnswer::Found(vec![bad]),
+        )]);
+        let rows = [program(name, Some("0.179.0"), None)];
+        let found = program_vuln_findings(&rows, &mini(), &table, &[], &vulns, now());
+        assert_eq!(found.len(), 1, "{found:#?}");
+        // id는 바꿔 적지 않은 줄의 이름 그대로다. 봇의 목록이 등록된 이름으로 이 id를 찾는다.
+        assert_eq!(found[0].id, format!("program.vuln:demo-mini/{name}"));
+        let head = r"de\u{1b}mo 0.179.0";
+        assert!(found[0].title.starts_with(head), "{found:#?}");
+        assert!(!found[0].title.contains(char::is_control));
+        assert!(
+            found[0].suggestion.as_deref().unwrap().starts_with(head),
+            "{found:#?}"
+        );
+    }
+
+    #[test]
+    fn the_mark_ignores_order_and_repeats() {
+        let mark = |ids: &[&str]| {
+            let groups = ids
+                .iter()
+                .map(|id| group(id, VulnSeverity::High, None))
+                .collect();
+            codex_finding("0.179.0", &codex_vulns("0.179.0", groups))
+                .program_vuln
+                .unwrap()
+                .mark
+        };
+        let (a, b) = ("CVE-2099-0001", "GHSA-demo-0001");
+        for ids in [&[a, b][..], &[b, a], &[a, b, a]] {
+            assert_eq!(mark(ids), "f48df505", "{ids:?}");
+        }
+        assert_eq!(mark(&[a]), "ab07e685");
+    }
+
+    #[test]
+    fn findings_are_sorted_by_grade_then_id() {
+        let rows = ["codex", "pm2", "claude"].map(|name| program(name, Some("0.179.0"), None));
+        let answer = |package: &str, severity: VulnSeverity| {
+            let groups = vec![group("CVE-2099-0001", severity, None)];
+            (key(package, "0.179.0"), VulnAnswer::Found(groups))
+        };
+        let vulns = vulns_of(vec![
+            answer("@openai/codex", VulnSeverity::Low),
+            answer("pm2", VulnSeverity::High),
+            answer(CLAUDE_PACKAGE, VulnSeverity::High),
+        ]);
+        let table = ProgramSources::default();
+        let found = program_vuln_findings(&rows, &mini(), &table, &[], &vulns, now());
+        assert_eq!(
+            found.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+            [
+                "program.vuln:demo-mini/claude",
+                "program.vuln:demo-mini/pm2",
+                "program.vuln:demo-mini/codex"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_vuln_finding_leaves_the_row_status_alone() {
+        let groups = vec![group("CVE-2099-0001", VulnSeverity::High, Some("0.180.1"))];
+        let f = codex_finding("0.179.0", &codex_vulns("0.179.0", groups));
+        let mut rows = [program("codex", Some("0.179.0"), Some("0.179.0"))];
+        fill_program_status(&mut rows, &[f], &mini());
+        assert_eq!(rows[0].status, ProgramStatus::Latest);
+    }
+
+    #[test]
+    fn the_four_answers_decide_the_finding_and_the_mark() {
+        let some = || vec![group("CVE-2099-0001", VulnSeverity::High, Some("0.180.1"))];
+        let row = |vuln_missed| ProgramVersion {
+            vuln_missed,
+            ..program("codex", Some("0.179.0"), None)
+        };
+        let table = ProgramSources::default();
+        let (none, private): (&[String], &[String]) = (&[], &["@openai/".to_string()]);
+        // (답, 결과가 생기는가, 표시가 붙는가). None은 답의 표에 열쇠가 없는 것이다.
+        for (answer, made, missed) in [
+            (Some(VulnAnswer::Found(some())), true, false),
+            (Some(VulnAnswer::Clean), false, false),
+            (Some(VulnAnswer::NotAsked(some())), true, true),
+            (Some(VulnAnswer::NotAsked(vec![])), false, true),
+            (Some(VulnAnswer::Partial(some())), true, true),
+            (Some(VulnAnswer::Partial(vec![])), false, true),
+            (None, false, true),
+        ] {
+            let label = format!("{answer:?}");
+            let vulns = vulns_of(
+                answer
+                    .map(|a| (key("@openai/codex", "0.179.0"), a))
+                    .into_iter()
+                    .collect(),
+            );
+            // 묻지 않는 줄(둘째)은 답이 표에 있어도 결과도 표시도 없다.
+            for (patterns, made, missed) in [(none, made, missed), (private, false, false)] {
+                let found =
+                    program_vuln_findings(&[row(false)], &mini(), &table, patterns, &vulns, now());
+                assert_eq!(found.len(), usize::from(made), "{label}");
+                // 앞 점검의 표시가 어떻든 새로 정하고, 다른 칸은 그대로 둔다.
+                for before in [false, true] {
+                    let mut rows = vec![row(before)];
+                    fill_vuln_missed(&mut rows, &table, patterns, &vulns);
+                    assert_eq!(rows, [row(missed)], "{label}");
+                }
+            }
+        }
+        // 세 자리가 아닌 버전, endoflife, 다른 GitHub 저장소, 읽지 못한 줄에도 붙지 않는다.
+        let unread = ProgramVersion {
+            status: ProgramStatus::Unread,
+            ..row(true)
+        };
+        let old = |name, version| ProgramVersion {
+            vuln_missed: true,
+            ..program(name, Some(version), None)
+        };
+        let mut rows = vec![
+            old("pm2", "6.0"),
+            old("node", "24.1.0"),
+            old("gh", "2.89.0"),
+            unread,
+        ];
+        fill_vuln_missed(&mut rows, &table, none, &ProgramVulns::default());
+        assert!(rows.iter().all(|row| !row.vuln_missed), "{rows:#?}");
+        // 악성 번호의 상세를 받지 못한 줄: 번호만으로 악성으로 알리고, 표시도 함께 붙는다.
+        let bad = vec![group("MAL-2099-0001", VulnSeverity::Unknown, None)];
+        let vulns = vulns_of(vec![(
+            key("@openai/codex", "0.179.0"),
+            VulnAnswer::Partial(bad),
+        )]);
+        let f = codex_finding("0.179.0", &vulns);
+        assert_eq!(
+            f.title,
+            "codex 0.179.0은 악성으로 알려진 버전입니다 (알려진 취약점 1개)"
+        );
+        assert_eq!(f.severity, Severity::Urgent);
+        let mut rows = vec![row(false)];
+        fill_vuln_missed(&mut rows, &table, none, &vulns);
+        assert_eq!(rows, [row(true)]);
     }
 }

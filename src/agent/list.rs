@@ -1,6 +1,6 @@
 // 목록이 글자로 나가는 한 곳입니다(설계 6.3.5, 6.3.6, 6.4). 저장된 목록을 차례대로 세워 200개와 24,000바이트에서 자르고,
-// 고정된 꼴의 JSON 한 줄과 사람이 읽는 글 꼴로 찍습니다. 찍는 꼴은 상태 파일에 적는 꼴과 따로 지어 key를 싣지 않습니다.
-// 찍는 문자열은 Name, Ver, Word의 as_str이거나 이 파일에 박힌 낱말뿐이고, 때는 초까지의 UTC(JSON)나 넘겨받은 시간대의 시각(글 꼴)입니다.
+// 고정된 꼴의 JSON 한 줄과 사람이 읽는 글 꼴로 찍습니다. 찍는 꼴은 상태 파일에 적는 꼴과 따로 지어 key를 싣지 않고, 풀이(meaning)는 찍을 때만 짓고 상태 파일에 적지 않습니다.
+// 찍는 문자열은 Name, Ver, Word의 as_str이거나 이 파일과 meaning.rs에 박힌 글뿐이고, 때는 초까지의 UTC(JSON)나 넘겨받은 시간대의 시각(글 꼴)입니다.
 
 use std::cmp::Reverse;
 use std::fmt::Display;
@@ -8,6 +8,7 @@ use std::fmt::Display;
 use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 use serde::Serialize;
 
+use crate::agent::meaning::meaning;
 use crate::agent::model::{Kind, Notice, SavedList, Upgrade};
 use crate::agent::notice::Built;
 use crate::agent::state::secs;
@@ -80,7 +81,7 @@ pub struct Printed {
     pub weekly: bool,
 }
 
-// JSON 한 줄의 꼴입니다. 칸의 차례는 설계 6.3.6의 본보기 그대로입니다.
+// JSON 한 줄의 꼴입니다. 칸의 차례는 설계 6.3.6의 본보기 그대로이고, 알림의 맨 끝에 meaning이 붙습니다.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LineOut<'a> {
@@ -121,6 +122,8 @@ struct NoticeOut<'a> {
     since: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    meaning: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -206,6 +209,7 @@ fn notice_out(notice: &Notice) -> NoticeOut<'_> {
         latest: notice.latest.as_str(),
         since: utc(notice.since),
         count: notice.count,
+        meaning: meaning(notice.kind, notice.word.as_str()),
     }
 }
 
@@ -226,6 +230,7 @@ fn kind_word(kind: Kind) -> &'static str {
         Kind::Item => "item",
         Kind::Lookup => "lookup",
         Kind::Note => "note",
+        Kind::Vuln => "vuln",
     }
 }
 
@@ -343,7 +348,7 @@ mod tests {
     use crate::{config::ItemKind, model::Severity};
     use chrono::{DateTime, Utc};
     use std::collections::BTreeSet;
-    const EXAMPLE: &str = r#"{"schema":1,"madeAt":"2026-12-21T07:03:10Z","lastGoodCheck":"2026-12-21T07:02:55Z","weekly":false,"upgrades":[{"device":"demo-server","item":"demo-cli","from":"1.2.3","to":"1.2.5"}],"notices":[{"kind":"newer","fresh":true,"device":"demo-mini","item":"claude","itemKind":"program","word":"behind","severity":"low","version":"2.1.0","latest":"2.1.4","since":"2026-12-19T07:01:30Z"}],"withheld":{"company":2,"accepted":0},"others":{"project":3,"deploy":0},"cut":0}"#;
+    const EXAMPLE: &str = r#"{"schema":1,"madeAt":"2026-12-21T07:03:10Z","lastGoodCheck":"2026-12-21T07:02:55Z","weekly":false,"upgrades":[{"device":"demo-server","item":"demo-cli","from":"1.2.3","to":"1.2.5"}],"notices":[{"kind":"newer","fresh":true,"device":"demo-mini","item":"claude","itemKind":"program","word":"behind","severity":"low","version":"2.1.0","latest":"2.1.4","since":"2026-12-19T07:01:30Z","meaning":"깔린 버전이 뒤처졌고, 의견이 알리기만이라 올리지 않습니다"}],"withheld":{"company":2,"accepted":0},"others":{"project":3,"deploy":0},"cut":0}"#;
     const GUIDE: &str = "쪽지의 까닭은 그 장비에서 system-ops check 를 직접 돌려 보세요";
     fn at(text: &str) -> DateTime<Utc> {
         text.parse().unwrap()
@@ -484,12 +489,45 @@ mod tests {
 
     #[test]
     fn a_note_prints_an_empty_device_and_its_word() {
-        assert!(json_line(&with(vec![given_note(NoteWord::Guard, at("2026-12-21T07:03:10Z"))])).text.contains(r#""notices":[{"kind":"note","fresh":true,"device":"","word":"guard","version":"","latest":"","since":"2026-12-21T07:03:10Z"}]"#));
+        assert!(json_line(&with(vec![given_note(NoteWord::Guard, at("2026-12-21T07:03:10Z"))])).text.contains(r#""notices":[{"kind":"note","fresh":true,"device":"","word":"guard","version":"","latest":"","since":"2026-12-21T07:03:10Z","meaning":"봇의 실행 전 검사가 도는 것을 확인하지 못해 올릴 것을 싣지 않았습니다"}]"#));
     }
 
     #[test]
     fn items_unchecked_prints_its_count() {
-        assert!(json_line(&with(vec![unchecked()])).text.contains(r#""device":"demo-mini","word":"items-unchecked","version":"","latest":"","since":"2026-12-19T07:01:30Z","count":2}]"#));
+        assert!(json_line(&with(vec![unchecked()])).text.contains(r#""device":"demo-mini","word":"items-unchecked","version":"","latest":"","since":"2026-12-19T07:01:30Z","count":2,"meaning":"다른 장비에 등록해 점검하지 않는 도구나 플러그인이 있습니다"}]"#));
+    }
+
+    #[test]
+    fn the_meaning_is_the_last_field_and_is_left_out_for_an_unknown_word() {
+        let vuln = |word: Word| Notice {
+            word,
+            count: Some(2),
+            ..n(
+                "vuln:demo-mini/claude:urgent:0123abcd",
+                Kind::Vuln,
+                true,
+                Some(Severity::Urgent),
+            )
+        };
+        let line = json_line(&with(vec![vuln(Word::fixed("malicious"))])).text;
+        assert!(
+            line.contains(r#""count":2,"meaning":"깔린 버전이 악성으로 알려져, 지우고 그 장비에서 쓰던 비밀값을 바꿔야 합니다"}]"#),
+            "{line}"
+        );
+        let shown = with(vec![vuln(Word::fixed("demo-word"))]);
+        let line = json_line(&shown).text;
+        assert!(
+            line.contains(r#""count":2}]"#) && !line.contains("meaning"),
+            "{line}"
+        );
+        // 상태 파일에 적는 꼴과 사람이 읽는 글 꼴에는 없다
+        let shown = with(vec![vuln(Word::fixed("malicious"))]);
+        for out in [
+            serde_json::to_string(&shown.list).unwrap(),
+            text(&shown, None, &kst()),
+        ] {
+            assert!(!out.contains("meaning") && !out.contains("비밀값"), "{out}");
+        }
     }
 
     #[test]
@@ -618,9 +656,56 @@ mod tests {
             printed.text.len()
         );
         assert_eq!(value["cut"], serde_json::json!(7 + 200 - kept));
-        // 윗값은 24,000바이트이고, 이 알림들로는 31개가 남습니다(하나를 더 실으면 그 값을 넘습니다).
+        // 윗값은 24,000바이트이고, 이 알림들로는 27개가 남습니다(하나를 더 실으면 그 값을 넘습니다).
         assert_eq!(MAX_BYTES, 24_000);
-        assert_eq!(kept, 31);
+        assert_eq!(kept, 27);
+    }
+
+    #[test]
+    fn an_urgent_vuln_notice_survives_the_cut() {
+        let key = "vuln:demo-mini/claude:urgent:0123abcd";
+        // 새 것인 높음 200개와 긴급 vuln 하나: 200개 자르기와 24,000바이트 자르기를 모두 지난다
+        let given = |fresh: bool| {
+            let mut notices: Vec<Notice> = long(MAX_NOTICES)
+                .into_iter()
+                .map(|one| Notice {
+                    fresh: true,
+                    severity: Some(Severity::High),
+                    ..one
+                })
+                .collect();
+            notices.push(Notice {
+                word: Word::fixed("no-fix"),
+                count: Some(1),
+                ..n(key, Kind::Vuln, fresh, Some(Severity::Urgent))
+            });
+            let built = Built {
+                notices,
+                ..Built::default()
+            };
+            let list = saved(built, at("2026-12-21T07:03:10Z"), false);
+            assert_eq!((list.notices.len(), list.cut), (MAX_NOTICES, 1));
+            parsed(&Shown {
+                list,
+                last_good_check: None,
+            })
+        };
+        let (printed, value) = given(true);
+        let kept = printed.keys.len();
+        assert!(
+            printed.text.len() <= MAX_BYTES && kept > 1 && kept < MAX_NOTICES,
+            "{kept}"
+        );
+        assert_eq!(printed.keys[0], key);
+        assert_eq!(
+            (&value["notices"][0]["kind"], &value["cut"]),
+            (
+                &serde_json::json!("vuln"),
+                &serde_json::json!(1 + MAX_NOTICES - kept)
+            )
+        );
+        // 이미 알린 날(새 것이 아님)에는 새 알림들 뒤에 서서 잘린다
+        assert!(!given(false).0.keys.contains(&key.to_string()));
     }
 
     #[test]
@@ -780,16 +865,16 @@ mod tests {
 
     #[test]
     fn every_kind_item_kind_and_severity_word_is_spelled_as_designed() {
-        use Kind::{Device, Ended, Failed, Item, Lookup, Newer, Note, Plan, Unfit, Unread};
+        use Kind::{Device, Ended, Failed, Item, Lookup, Newer, Note, Plan, Unfit, Unread, Vuln};
         use Severity::{High, Low, Medium, Urgent};
         assert_eq!(
             [
-                Newer, Ended, Unfit, Unread, Failed, Plan, Device, Item, Lookup, Note
+                Newer, Ended, Unfit, Unread, Failed, Plan, Device, Item, Lookup, Note, Vuln
             ]
             .map(kind_word),
             [
                 "newer", "ended", "unfit", "unread", "failed", "plan", "device", "item", "lookup",
-                "note"
+                "note", "vuln"
             ]
         );
         assert_eq!(

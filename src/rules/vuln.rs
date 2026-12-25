@@ -86,15 +86,29 @@ fn base_finding(
     .with_project(project.name)
 }
 
-// 취약점이 있는 패키지 하나의 finding입니다. groups는 비어 있지 않습니다.
-fn package_finding(
-    project: &ProjectRef,
-    package: &Package,
-    groups: &[VulnGroup],
+// 취약점 묶음들의 등급과 그 까닭입니다. 프로젝트 결과와 프로그램 결과가 함께 씁니다.
+pub struct Grade<'a> {
+    pub severity: Severity,
+    // OSV 악성 패키지 목록(MAL-)의 이름입니다. 겹침 없이 정렬돼 있습니다.
+    malicious: Vec<&'a str>,
+    // KEV에 있는 CVE입니다. 겹침 없이 정렬돼 있습니다.
+    kev: Vec<&'a str>,
+    // KEV에 없고 EPSS 점수가 기준 이상인 CVE의 글("CVE-… 0.75")입니다.
+    epss: Vec<String>,
+}
+
+impl Grade<'_> {
+    pub fn is_malicious(&self) -> bool {
+        !self.malicious.is_empty()
+    }
+}
+
+// 묶음들의 등급을 셉니다. groups가 비어 있으면 보통을 답하므로, 부르는 쪽이 빈 목록을 먼저 거릅니다.
+pub fn grade<'a>(
+    groups: &'a [VulnGroup],
     kev: &HashSet<String>,
     epss: &HashMap<String, f64>,
-    now: DateTime<Utc>,
-) -> Finding {
+) -> Grade<'a> {
     // BTreeSet: 넣으면 중복이 없어지고 정렬된 채로 꺼낼 수 있습니다.
     let all_cves: BTreeSet<&str> = groups
         .iter()
@@ -121,6 +135,7 @@ fn package_finding(
         .iter()
         .flat_map(|g| g.malicious.iter().map(|m| m.as_str()))
         .collect();
+    let malicious: Vec<&str> = malicious.into_iter().collect();
 
     // 악성 패키지는 심각도와 상관없이 가장 급합니다.
     let severity = if !malicious.is_empty() || !kev_cves.is_empty() || !epss_cves.is_empty() {
@@ -139,30 +154,63 @@ fn package_finding(
             .unwrap_or(Severity::Medium)
     };
 
-    let fixed = highest_fixed(groups);
-    // 고칠 버전이 있는 묶음과 없는 묶음이 섞여 있으면 문구에 알립니다.
-    let partly_unfixed = fixed.is_some() && groups.iter().any(|g| g.fixed.is_none());
-    let fixed_line = match fixed {
-        Some(v) if partly_unfixed => format!("{v} (일부 취약점은 아직 고칠 버전 없음)"),
+    Grade {
+        severity,
+        malicious,
+        kev: kev_cves,
+        epss: epss_cves,
+    }
+}
+
+// 근거의 줄입니다. 차례: 취약점의 수와 번호, (있으면) 악성, 고칠 버전, (있으면) KEV, (있으면) EPSS.
+// 무엇의 취약점인지를 적는 첫 줄은 부르는 쪽이 붙입니다.
+pub fn vuln_lines(groups: &[VulnGroup], grade: &Grade) -> Vec<String> {
+    let fixed_line = match highest_fixed(groups) {
+        Some(v) if partly_unfixed(groups) => format!("{v} (일부 취약점은 아직 고칠 버전 없음)"),
         Some(v) => v.to_string(),
         None => "아직 없음".to_string(),
     };
-    let mut evidence = vec![
-        format!("{} {} ({})", package.name, package.version, package.source),
-        format!("취약점 {}건: {}", groups.len(), listed_ids(groups)),
-    ];
+    let mut lines = vec![format!("취약점 {}건: {}", groups.len(), listed_ids(groups))];
     // 악성 줄은 고칠 버전 줄보다 앞에 둡니다.
-    if !malicious.is_empty() {
-        let list: Vec<&str> = malicious.iter().copied().collect();
-        evidence.push(format!("악성 패키지로 알려짐: {}", list.join(", ")));
+    if grade.is_malicious() {
+        lines.push(format!(
+            "악성 패키지로 알려짐: {}",
+            grade.malicious.join(", ")
+        ));
     }
-    evidence.push(format!("고칠 버전: {fixed_line}"));
-    if !kev_cves.is_empty() {
-        evidence.push(format!("실제 악용 확인(KEV): {}", kev_cves.join(", ")));
+    lines.push(format!("고칠 버전: {fixed_line}"));
+    if !grade.kev.is_empty() {
+        lines.push(format!("실제 악용 확인(KEV): {}", grade.kev.join(", ")));
     }
-    if !epss_cves.is_empty() {
-        evidence.push(format!("악용 가능성 높음(EPSS): {}", epss_cves.join(", ")));
+    if !grade.epss.is_empty() {
+        lines.push(format!("악용 가능성 높음(EPSS): {}", grade.epss.join(", ")));
     }
+    lines
+}
+
+// 고칠 버전이 있는 묶음과 없는 묶음이 섞여 있는지입니다.
+fn partly_unfixed(groups: &[VulnGroup]) -> bool {
+    highest_fixed(groups).is_some() && groups.iter().any(|g| g.fixed.is_none())
+}
+
+// 취약점이 있는 패키지 하나의 finding입니다. groups는 비어 있지 않습니다.
+fn package_finding(
+    project: &ProjectRef,
+    package: &Package,
+    groups: &[VulnGroup],
+    kev: &HashSet<String>,
+    epss: &HashMap<String, f64>,
+    now: DateTime<Utc>,
+) -> Finding {
+    let grade = grade(groups, kev, epss);
+    let fixed = highest_fixed(groups);
+    // 고칠 버전이 있는 묶음과 없는 묶음이 섞여 있으면 문구에 알립니다.
+    let partly_unfixed = partly_unfixed(groups);
+    let mut evidence = vec![format!(
+        "{} {} ({})",
+        package.name, package.version, package.source
+    )];
+    evidence.extend(vuln_lines(groups, &grade));
 
     let id = format!(
         "vuln.package:{}/{}/{}@{}",
@@ -171,9 +219,15 @@ fn package_finding(
         package.name,
         package.version
     );
-    let mut finding = base_finding(project, id, severity, "의존성에 알려진 취약점이 있음", now)
-        .with_evidence(evidence);
-    if !malicious.is_empty() {
+    let mut finding = base_finding(
+        project,
+        id,
+        grade.severity,
+        "의존성에 알려진 취약점이 있음",
+        now,
+    )
+    .with_evidence(evidence);
+    if grade.is_malicious() {
         // 악성 패키지는 버전을 올려서 해결되지 않습니다. 이미 설치한 장비의 비밀값이 새었을 수 있습니다.
         finding = finding.with_suggestion(&format!(
             "{} 을(를) 즉시 제거하고 설치된 장비의 비밀값을 교체하세요",
@@ -212,7 +266,7 @@ fn package_finding(
         source: package.source.clone(),
         fixed: fixed.map(str::to_string),
         partial: partly_unfixed,
-        malicious: !malicious.is_empty(),
+        malicious: grade.is_malicious(),
         ids,
         more_ids,
         size,
@@ -221,7 +275,7 @@ fn package_finding(
 
 // 묶음마다 이미 "현재보다 높은 가장 작은 고친 버전"이라서, 그중 가장 높은 것이 모두를 고칩니다.
 // 비교할 수 없는 버전은 같은 것으로 봅니다.
-fn highest_fixed(groups: &[VulnGroup]) -> Option<&str> {
+pub fn highest_fixed(groups: &[VulnGroup]) -> Option<&str> {
     groups
         .iter()
         .filter_map(|g| g.fixed.as_deref())
@@ -874,5 +928,230 @@ mod tests {
                 ("vuln.unverifiable:app", false)
             ]
         );
+    }
+
+    // 악성, 일부만 고친 버전, KEV, EPSS가 한 패키지에 함께 있는 묶음 여섯입니다.
+    fn mixed() -> Vec<VulnGroup> {
+        vec![
+            group(
+                "GHSA-demo-0003",
+                &["CVE-2099-0002", "CVE-2099-0001"],
+                VulnSeverity::High,
+                Some("1.9.5"),
+            ),
+            group(
+                "GHSA-demo-0001",
+                &["CVE-2099-0001", "CVE-2099-0004"],
+                VulnSeverity::Moderate,
+                Some("1.10.0"),
+            ),
+            VulnGroup {
+                malicious: vec!["MAL-2099-0002".to_string(), "MAL-2099-0001".to_string()],
+                ..group("MAL-2099-0001", &[], VulnSeverity::Unknown, None)
+            },
+            group(
+                "GHSA-demo-0002",
+                &["CVE-2099-0003"],
+                VulnSeverity::Low,
+                None,
+            ),
+            group("GHSA-demo-0005", &[], VulnSeverity::Low, Some("1.2.0")),
+            group("GHSA-demo-0004", &[], VulnSeverity::Critical, Some("1.3.0")),
+        ]
+    }
+
+    // 0002는 KEV에 있어 EPSS 줄에서 빠지고, 0003은 기준(0.5)에 못 미칩니다. 0009는 이 패키지의 것이 아닙니다.
+    const MIXED_KEV: [&str; 2] = ["CVE-2099-0002", "CVE-2099-0009"];
+    const MIXED_EPSS: [(&str, f64); 4] = [
+        ("CVE-2099-0001", 0.5),
+        ("CVE-2099-0002", 0.99),
+        ("CVE-2099-0003", 0.49),
+        ("CVE-2099-0004", 0.75),
+    ];
+
+    // 등급 셈과 근거의 줄을 함수로 떼기 전의 출력입니다. 프로젝트 결과는 이 글자 그대로여야 합니다.
+    #[test]
+    fn a_package_finding_is_written_letter_for_letter_as_before() {
+        let written = |groups: Vec<VulnGroup>| {
+            let found = run_one(&pkg("demo-pkg", "1.0.0"), groups, &MIXED_KEV, &MIXED_EPSS);
+            assert_eq!(found.len(), 1);
+            serde_json::to_string(&found[0]).unwrap()
+        };
+        assert_eq!(
+            written(mixed()),
+            concat!(
+                r#"{"id":"vuln.package:app/npm/demo-pkg@1.0.0","scope":"personal","menu":"project","#,
+                r#""severity":"urgent","category":"security","project":"app","host":null,"#,
+                r#""title":"의존성에 알려진 취약점이 있음","detail":"","evidence":["#,
+                r#""demo-pkg 1.0.0 (package-lock.json)","#,
+                r#""취약점 6건: GHSA-demo-0003, GHSA-demo-0001, MAL-2099-0001, GHSA-demo-0002, GHSA-demo-0005 … 외 1건","#,
+                r#""악성 패키지로 알려짐: MAL-2099-0001, MAL-2099-0002","#,
+                r#""고칠 버전: 1.10.0 (일부 취약점은 아직 고칠 버전 없음)","#,
+                r#""실제 악용 확인(KEV): CVE-2099-0002","#,
+                r#""악용 가능성 높음(EPSS): CVE-2099-0001 0.50, CVE-2099-0004 0.75"],"#,
+                r#""suggestion":"demo-pkg 을(를) 즉시 제거하고 설치된 장비의 비밀값을 교체하세요","#,
+                r#""firstSeen":"2026-11-03T00:00:00Z","lastSeen":"2026-11-03T00:00:00Z","#,
+                r#""fix":{"ecosystem":"npm","package":"demo-pkg","version":"1.0.0","source":"package-lock.json","#,
+                r#""fixed":"1.10.0","partial":true,"malicious":true,"#,
+                r#""ids":["GHSA-demo-0001","GHSA-demo-0002","GHSA-demo-0003","GHSA-demo-0004","GHSA-demo-0005","MAL-2099-0001"],"#,
+                r#""moreIds":0,"size":"minor"}}"#,
+            )
+        );
+        // 악성 묶음만 뺀 것입니다. 안내 글이 올리라는 말이 됩니다.
+        let mut plain = mixed();
+        plain.remove(2);
+        assert_eq!(
+            written(plain),
+            concat!(
+                r#"{"id":"vuln.package:app/npm/demo-pkg@1.0.0","scope":"personal","menu":"project","#,
+                r#""severity":"urgent","category":"security","project":"app","host":null,"#,
+                r#""title":"의존성에 알려진 취약점이 있음","detail":"","evidence":["#,
+                r#""demo-pkg 1.0.0 (package-lock.json)","#,
+                r#""취약점 5건: GHSA-demo-0003, GHSA-demo-0001, GHSA-demo-0002, GHSA-demo-0005, GHSA-demo-0004","#,
+                r#""고칠 버전: 1.10.0 (일부 취약점은 아직 고칠 버전 없음)","#,
+                r#""실제 악용 확인(KEV): CVE-2099-0002","#,
+                r#""악용 가능성 높음(EPSS): CVE-2099-0001 0.50, CVE-2099-0004 0.75"],"#,
+                r#""suggestion":"demo-pkg 을(를) 1.10.0 이상으로 올리세요 (일부 취약점은 아직 고칠 버전이 없습니다)","#,
+                r#""firstSeen":"2026-11-03T00:00:00Z","lastSeen":"2026-11-03T00:00:00Z","#,
+                r#""fix":{"ecosystem":"npm","package":"demo-pkg","version":"1.0.0","source":"package-lock.json","#,
+                r#""fixed":"1.10.0","partial":true,"malicious":false,"#,
+                r#""ids":["GHSA-demo-0001","GHSA-demo-0002","GHSA-demo-0003","GHSA-demo-0004","GHSA-demo-0005"],"#,
+                r#""moreIds":0,"size":"minor"}}"#,
+            )
+        );
+    }
+
+    // kev와 epss를 grade가 받는 꼴로 바꿔 셉니다.
+    fn graded<'a>(groups: &'a [VulnGroup], kev: &[&str], epss: &[(&str, f64)]) -> Grade<'a> {
+        let kev: HashSet<String> = kev.iter().map(|c| c.to_string()).collect();
+        let epss: HashMap<String, f64> = epss.iter().map(|(c, s)| (c.to_string(), *s)).collect();
+        grade(groups, &kev, &epss)
+    }
+
+    #[test]
+    fn grade_holds_every_boundary() {
+        use VulnSeverity::{Critical, High, Low, Moderate, Unknown};
+        const CVE: &str = "CVE-2099-0001";
+        type Case<'a> = (
+            &'a str,
+            Vec<VulnGroup>,
+            &'a [&'a str],
+            &'a [(&'a str, f64)],
+            Severity,
+            bool,
+        );
+        let of = |severity| group("GHSA-demo-0001", &[CVE], severity, None);
+        let marked = |severity| VulnGroup {
+            malicious: vec!["MAL-2099-0001".to_string()],
+            ..of(severity)
+        };
+        let cases: [Case; 14] = [
+            ("심각", vec![of(Critical)], &[], &[], Severity::High, false),
+            ("높음", vec![of(High)], &[], &[], Severity::High, false),
+            (
+                "보통",
+                vec![of(Moderate)],
+                &[],
+                &[],
+                Severity::Medium,
+                false,
+            ),
+            ("모름", vec![of(Unknown)], &[], &[], Severity::Medium, false),
+            ("낮음", vec![of(Low)], &[], &[], Severity::Low, false),
+            (
+                "낮음과 모름",
+                vec![of(Low), of(Unknown)],
+                &[],
+                &[],
+                Severity::Medium,
+                false,
+            ),
+            (
+                "낮음과 심각",
+                vec![of(Low), of(Critical)],
+                &[],
+                &[],
+                Severity::High,
+                false,
+            ),
+            ("KEV", vec![of(Low)], &[CVE], &[], Severity::Urgent, false),
+            (
+                "EPSS 0.5",
+                vec![of(Low)],
+                &[],
+                &[(CVE, 0.5)],
+                Severity::Urgent,
+                false,
+            ),
+            (
+                "EPSS 0.4999",
+                vec![of(Low)],
+                &[],
+                &[(CVE, 0.4999)],
+                Severity::Low,
+                false,
+            ),
+            (
+                "다른 것의 KEV와 EPSS",
+                vec![of(Low)],
+                &["CVE-2099-0009"],
+                &[("CVE-2099-0008", 0.9)],
+                Severity::Low,
+                false,
+            ),
+            (
+                "악성",
+                vec![marked(Unknown)],
+                &[],
+                &[],
+                Severity::Urgent,
+                true,
+            ),
+            (
+                "악성이 별칭",
+                vec![of(High), marked(Low)],
+                &[],
+                &[],
+                Severity::Urgent,
+                true,
+            ),
+            // 빈 목록은 보통입니다. 부르는 쪽이 비어 있지 않은 것만 넘깁니다.
+            ("빈 목록", vec![], &[], &[], Severity::Medium, false),
+        ];
+        for (why, groups, kev, epss, severity, malicious) in cases {
+            let got = graded(&groups, kev, epss);
+            assert_eq!(
+                (got.severity, got.is_malicious()),
+                (severity, malicious),
+                "{why}"
+            );
+        }
+    }
+
+    // 프로젝트 결과의 근거는 첫 줄(패키지)과 vuln_lines의 줄들입니다.
+    #[test]
+    fn vuln_lines_are_the_evidence_after_the_first_line() {
+        let inputs = [
+            ("모두 섞임", mixed()),
+            ("모두 고침", vec![high("GHSA-demo-0001", Some("1.2.0"))]),
+            ("고친 버전 없음", vec![high("GHSA-demo-0001", None)]),
+        ];
+        for (why, groups) in inputs {
+            let lines = vuln_lines(&groups, &graded(&groups, &MIXED_KEV, &MIXED_EPSS));
+            let found = run_one(&pkg("demo-pkg", "1.0.0"), groups, &MIXED_KEV, &MIXED_EPSS);
+            assert_eq!(lines.as_slice(), &found[0].evidence[1..], "{why}");
+        }
+        let none = [high("GHSA-demo-0001", None)];
+        assert_eq!(
+            vuln_lines(&none, &graded(&none, &[], &[])),
+            ["취약점 1건: GHSA-demo-0001", "고칠 버전: 아직 없음"]
+        );
+    }
+
+    #[test]
+    fn highest_fixed_compares_numbers_and_skips_groups_without_a_fix() {
+        assert_eq!(highest_fixed(&mixed()), Some("1.10.0"));
+        assert_eq!(highest_fixed(&[high("GHSA-demo-0001", None)]), None);
+        assert_eq!(highest_fixed(&[]), None);
     }
 }

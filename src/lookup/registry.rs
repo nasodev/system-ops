@@ -1,6 +1,7 @@
 // 공개 레지스트리(npm·PyPI·Packagist·GitHub 릴리스)에서 최신 정식 버전을 읽습니다.
 // 보내는 것은 공개 패키지 이름뿐이며, 비공개 패키지 이름은 부르는 쪽이 걸러서 넘기지 않습니다.
 // 레지스트리가 404로 답하면 "그 레지스트리에 없는 패키지"라는 뜻이라 실패로 남기지 않고 None입니다.
+// GitHub 토큰은 프로그램의 릴리스 물음에만 붙을 수 있습니다(release_login). 스킬의 트리와 다른 레지스트리에는 붙이지 않습니다.
 
 use anyhow::{Context, bail};
 use serde_json::Value;
@@ -8,29 +9,29 @@ use serde_json::Value;
 use crate::collect::lockfile::Ecosystem;
 use crate::config::is_github_repo;
 use crate::lookup::{GITHUB, NPM, PACKAGIST, PARSE_FAILED, PYPI};
-use crate::net::http::NetError;
+use crate::net::http::{Login, NetError};
 use crate::net::{DAY, Net, QuietGet};
 use crate::versions::{is_prerelease, version_parts};
 
 pub fn npm_latest(net: &mut Net, name: &str) -> Option<String> {
     let url = npm_latest_url(net, name);
-    lookup(net, NPM, name, &url, parse_npm)
+    lookup(net, Login::Never, NPM, name, &url, parse_npm)
 }
 
 pub fn pypi_latest(net: &mut Net, name: &str) -> Option<String> {
     let url = format!("{}/pypi/{name}/json", net.sources.pypi);
-    lookup(net, PYPI, name, &url, parse_pypi)
+    lookup(net, Login::Never, PYPI, name, &url, parse_pypi)
 }
 
 pub fn packagist_latest(net: &mut Net, name: &str) -> Option<String> {
     let url = format!("{}/p2/{name}.json", net.sources.packagist);
-    lookup(net, PACKAGIST, name, &url, parse_packagist)
+    lookup(net, Login::Never, PACKAGIST, name, &url, parse_packagist)
 }
 
 // repo는 `owner/name`입니다. releases/latest는 사전 출시를 이미 빼 줍니다.
 pub fn github_latest_release(net: &mut Net, repo: &str) -> Option<String> {
     let url = github_release_url(net, repo);
-    lookup(net, GITHUB, repo, &url, parse_github)
+    lookup(net, release_login(repo), GITHUB, repo, &url, parse_github)
 }
 
 // 최신 버전을 한 번 다시 물은 결과입니다.
@@ -39,9 +40,9 @@ pub enum Refetch {
     // 버전을 읽었습니다. 값은 읽은 버전입니다. 캐시를 받은 답으로 바꾸고, 쓰지 못하면 경고만 남깁니다.
     Read(String),
     // 물었지만 버전을 읽지 못했습니다(요청 실패, 시간 초과, 404, 읽을 수 없는 답, 정식 버전이 없는 답).
-    // 캐시와 조회 기록은 그대로입니다.
+    // 캐시와 조회 기록은 그대로입니다. 다만 토큰을 실은 물음이 응답을 받으면 github-token의 기록은 남습니다.
     Failed,
-    // 묻지 않았습니다. 안전하지 않은 이름이거나, Net::get_quiet가 묻지 않는 때입니다.
+    // 묻지 않았습니다. 안전하지 않은 이름이거나, Net::get_quiet_with가 묻지 않는 때입니다.
     NotAsked,
 }
 
@@ -49,13 +50,13 @@ pub enum Refetch {
 // 캐시가 낡았다고 볼 까닭이 있을 때 씁니다. 처음 묻는 길과 달리 받은 답에서 버전을 읽은 뒤에만 캐시를 바꿉니다. (refetch)
 pub fn npm_latest_refetch(net: &mut Net, name: &str) -> Refetch {
     let url = npm_latest_url(net, name);
-    refetch(net, NPM, name, &url, parse_npm)
+    refetch(net, Login::Never, NPM, name, &url, parse_npm)
 }
 
 // github_latest_release와 같은 곳을 한 번 다시 묻습니다. 규칙은 npm_latest_refetch와 같습니다.
 pub fn github_latest_release_refetch(net: &mut Net, repo: &str) -> Refetch {
     let url = github_release_url(net, repo);
-    refetch(net, GITHUB, repo, &url, parse_github)
+    refetch(net, release_login(repo), GITHUB, repo, &url, parse_github)
 }
 
 // npm 패키지의 latest 꼬리표를 묻는 주소입니다. 처음 묻는 함수와 다시 묻는 함수가 함께 씁니다.
@@ -70,6 +71,16 @@ fn github_release_url(net: &Net, repo: &str) -> String {
     format!("{}/repos/{repo}/releases/latest", net.sources.github_api)
 }
 
+// 프로그램의 릴리스 물음(최신 릴리스, 그 다시 묻기, 나온 날의 목록)에 GitHub 토큰을 붙여도 되는지입니다. 토막이 "."이나 ".."면 주소를 풀 때 다른 경로가 되므로 붙이지 않습니다. 물을지 말지는 여기서 정하지 않습니다.
+pub fn release_login(repo: &str) -> Login {
+    let dotted = repo.split('/').any(|part| matches!(part, "." | ".."));
+    if is_github_repo(repo) && !dotted {
+        Login::Allowed
+    } else {
+        Login::Never
+    }
+}
+
 // repo는 `owner/name`, folder는 저장소 안의 폴더 경로("": 저장소 뿌리)입니다. 그 폴더의 지금 트리 해시를 돌려줍니다.
 // 주소로 나가는 것은 repo뿐이고 폴더 경로는 받은 응답과 여기서만 견줍니다. 폴더가 응답에 없으면(없어졌거나 응답이 잘렸음) None입니다.
 // 캐시 키는 `github/trees/{repo}`입니다. 같은 저장소의 스킬은 한 번만 묻습니다.
@@ -80,7 +91,7 @@ pub fn github_folder_sha(net: &mut Net, repo: &str, folder: &str) -> Option<Stri
     let url = tree_url(net, repo);
     let name = format!("trees/{repo}");
     let parse = |body: &str, _: &str| parse_github_tree(body, folder);
-    lookup(net, GITHUB, &name, &url, parse)
+    lookup(net, Login::Never, GITHUB, &name, &url, parse)
 }
 
 // 트리를 다시 물은 결과입니다.
@@ -155,10 +166,12 @@ fn cache_key(source: &str, name: &str) -> String {
 }
 
 // 네 조회가 함께 쓰는 흐름입니다. 캐시 키는 cache_key가 만듭니다.
+// login은 이 물음에 GitHub 토큰을 붙여도 되는지입니다. 부르는 함수가 정합니다.
 // parse는 본문을 읽는 함수나 클로저입니다. (impl Fn(..) -> ..: 부를 수 있는 값을 받는 타입입니다)
 // parse 결과: Err는 읽을 수 없는 응답, Ok(None)은 읽었지만 정식 버전이 없음입니다.
 fn lookup(
     net: &mut Net,
+    login: Login,
     source: &str,
     name: &str,
     url: &str,
@@ -170,7 +183,7 @@ fn lookup(
     }
     let key = cache_key(source, name);
     // 404면 None입니다. 그 레지스트리에 없는 패키지(예: 비공개)라는 뜻이라 실패로 남기지 않습니다.
-    let body = net.fetch(source, &key, url)?;
+    let body = net.fetch_with(login, source, &key, url)?;
     match parse(&body, name) {
         Ok(version) => version,
         Err(e) => {
@@ -184,11 +197,12 @@ fn lookup(
 }
 
 // 두 다시 묻기가 함께 쓰는 흐름입니다. 캐시 키와 parse는 lookup이 쓰는 것과 같습니다.
-// 요청은 조용히 한 번 보냅니다(Net::get_quiet). 받은 본문에서 버전을 읽었을 때만(Ok(Some)) 캐시를 그 본문으로 바꾸고
+// 요청은 조용히 한 번 보냅니다(Net::get_quiet_with). 받은 본문에서 버전을 읽었을 때만(Ok(Some)) 캐시를 그 본문으로 바꾸고
 // 그 출처에 네트워크 성공을 적습니다. 버전을 읽지 못한 답(Err, Ok(None))에는 lookup과 달리 아무것도 하지 않습니다.
-// 경고도 실패 기록도 남기지 않고 캐시도 지우지 않습니다.
+// 경고도 실패 기록도 남기지 않고 캐시도 지우지 않습니다. 다만 토큰을 실은 물음이 응답을 받으면 github-token의 기록은 남고(Net::get_quiet_with), 그것이 거절이면 점검이 경고와 조회 실패로 알립니다.
 fn refetch(
     net: &mut Net,
+    login: Login,
     source: &str,
     name: &str,
     url: &str,
@@ -199,7 +213,7 @@ fn refetch(
         return Refetch::NotAsked;
     }
     let key = cache_key(source, name);
-    let body = match net.get_quiet(source, &key, url) {
+    let body = match net.get_quiet_with(login, source, &key, url) {
         QuietGet::Body(body) => body,
         QuietGet::Failed => return Refetch::Failed,
         QuietGet::NotAsked => return Refetch::NotAsked,
@@ -315,9 +329,12 @@ pub fn is_sha1(text: &str) -> bool {
 mod tests {
     use super::*;
     use crate::config::Sources;
+    use crate::lookup::GITHUB_TOKEN;
     use crate::net::cache::Cache;
     use crate::net::http::Http;
+    use crate::net::token::demo_token;
     use chrono::{TimeZone, Utc};
+    use mockito::Matcher;
 
     fn now() -> chrono::DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 3, 0, 0, 0).unwrap()
@@ -825,5 +842,198 @@ mod tests {
             Refetch::NotAsked
         );
         any.assert();
+    }
+
+    // 토큰을 붙여도 되는 이름은 `owner/name` 꼴이고 두 토막이 `.`이나 `..`가 아닌 것뿐입니다.
+    #[test]
+    fn release_login_allows_only_names_that_stay_in_their_path() {
+        for repo in [
+            "demo/demo-cli",
+            "demo-org/demo.tool",
+            "demo/.demo-tool",
+            "demo/demo..tool",
+        ] {
+            assert_eq!(release_login(repo), Login::Allowed, "{repo}");
+        }
+        for repo in [
+            "demo/..",
+            "demo/.",
+            "../demo",
+            "./demo",
+            "../..",
+            "",
+            "demo",
+            "demo/",
+            "demo/demo-a/demo-b",
+            "demo/%2e%2e",
+            "demo/demo-cli?x=1",
+        ] {
+            assert_eq!(release_login(repo), Login::Never, "{repo}");
+        }
+    }
+
+    // 토큰을 실은 클라이언트입니다. 허용 주소는 이 모의 서버입니다.
+    fn http_with_token(origin: &str) -> Http {
+        Http::with_token_at(demo_token("demo-token-1"), origin).unwrap()
+    }
+
+    // Authorization 머리가 header에 맞는 요청에만 답합니다. 맞는 자리가 없는 요청은 501입니다.
+    fn answer(
+        server: &mut mockito::ServerGuard,
+        header: Matcher,
+        path: &str,
+        body: &str,
+        hits: usize,
+    ) -> mockito::Mock {
+        server
+            .mock("GET", path)
+            .match_header("authorization", header)
+            .with_body(body)
+            .expect(hits)
+            .create()
+    }
+
+    #[test]
+    fn the_release_questions_carry_the_token_and_the_others_do_not() {
+        let mut server = mockito::Server::new();
+        let bearer = || Matcher::Exact("Bearer demo-token-1".into());
+        let tree = "/repos/demo/demo-skills/git/trees/HEAD?recursive=1";
+        let packagist = r#"{"packages":{"demo/lib":[{"version":"1.0.3"}]}}"#;
+        let mocks = [
+            answer(
+                &mut server,
+                Matcher::Missing,
+                "/demo-pkg/latest",
+                r#"{"version":"1.0.0"}"#,
+                1,
+            ),
+            answer(
+                &mut server,
+                Matcher::Missing,
+                "/demo-more/latest",
+                r#"{"version":"1.0.1"}"#,
+                1,
+            ),
+            answer(
+                &mut server,
+                Matcher::Missing,
+                "/pypi/demo-lib/json",
+                r#"{"info":{"version":"1.0.2"}}"#,
+                1,
+            ),
+            answer(
+                &mut server,
+                Matcher::Missing,
+                "/p2/demo/lib.json",
+                packagist,
+                1,
+            ),
+            answer(&mut server, Matcher::Missing, tree, &tree_body(), 2), // 처음 묻기와 다시 묻기
+            answer(
+                &mut server,
+                bearer(),
+                "/repos/demo/demo-cli/releases/latest",
+                r#"{"tag_name":"v2.0.0"}"#,
+                1,
+            ),
+            answer(
+                &mut server,
+                bearer(),
+                "/repos/demo/demo-tool/releases/latest",
+                r#"{"tag_name":"v2.0.1"}"#,
+                1,
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), now());
+        let http = http_with_token(&server.url());
+        let sources = sources(&server.url());
+        let mut net = Net::new(&http, &cache, &sources, false, now());
+
+        assert_eq!(npm_latest(&mut net, "demo-pkg").as_deref(), Some("1.0.0"));
+        assert_eq!(
+            npm_latest_refetch(&mut net, "demo-more"),
+            Refetch::Read("1.0.1".into())
+        );
+        assert_eq!(pypi_latest(&mut net, "demo-lib").as_deref(), Some("1.0.2"));
+        assert_eq!(
+            packagist_latest(&mut net, "demo/lib").as_deref(),
+            Some("1.0.3")
+        );
+        let (repo, folder) = ("demo/demo-skills", "skills/demo-skill");
+        assert_eq!(
+            github_folder_sha(&mut net, repo, folder).as_deref(),
+            Some(SHA_DIR)
+        );
+        let again = github_folder_sha_refresh(&mut net, repo, folder);
+        assert_eq!(again, FolderRefresh::Answered(Some(SHA_DIR.into())));
+        // 여기까지는 토큰을 실은 요청이 없어 github-token의 기록도 없습니다.
+        assert!(
+            net.statuses.iter().all(|s| s.source != GITHUB_TOKEN),
+            "{:?}",
+            net.statuses
+        );
+
+        assert_eq!(
+            github_latest_release(&mut net, "demo/demo-cli").as_deref(),
+            Some("2.0.0")
+        );
+        assert_eq!(
+            github_latest_release_refetch(&mut net, "demo/demo-tool"),
+            Refetch::Read("2.0.1".into())
+        );
+        assert!(
+            net.statuses.iter().any(|s| s.source == GITHUB_TOKEN),
+            "{:?}",
+            net.statuses
+        );
+        assert!(net.statuses.iter().all(|s| s.ok), "{:?}", net.statuses);
+        for mock in &mocks {
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn a_dotted_repo_name_never_carries_the_token() {
+        let mut server = mockito::Server::new();
+        // `demo/.`과 `./demo`는 지금처럼 묻습니다. 주소를 풀면 `.` 토막이 없어져 둘 다 이 경로가 됩니다.
+        let dot = answer(
+            &mut server,
+            Matcher::Missing,
+            "/repos/demo/releases/latest",
+            r#"{"tag_name":"v1.0.0"}"#,
+            2,
+        );
+        // `demo/..`는 is_safe_name이 막아 묻지 않습니다. 물었다면 이 경로입니다.
+        let up = server
+            .mock("GET", "/repos/releases/latest")
+            .expect(0)
+            .create();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), now());
+        let http = http_with_token(&server.url());
+        let sources = sources(&server.url());
+        let mut net = Net::new(&http, &cache, &sources, false, now());
+
+        assert_eq!(
+            github_latest_release(&mut net, "demo/.").as_deref(),
+            Some("1.0.0")
+        );
+        assert_eq!(
+            github_latest_release_refetch(&mut net, "./demo"),
+            Refetch::Read("1.0.0".into())
+        );
+        assert_eq!(github_latest_release(&mut net, "demo/.."), None);
+        assert_eq!(
+            github_latest_release_refetch(&mut net, "demo/.."),
+            Refetch::NotAsked
+        );
+        dot.assert();
+        up.assert();
+        assert!(
+            net.statuses.iter().all(|s| s.source != GITHUB_TOKEN),
+            "{:?}",
+            net.statuses
+        );
     }
 }

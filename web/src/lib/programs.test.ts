@@ -21,6 +21,7 @@ import type {
   ItemView,
   NoUpdateReason,
   ProgramVersion,
+  ProgramVuln,
   ProjectView,
   ReportsResponse,
   Severity,
@@ -47,6 +48,7 @@ import {
   updateLogLook,
   updateResultText,
   updateTime,
+  vulnLine,
   type ProgramRow,
 } from "./programs";
 
@@ -181,6 +183,8 @@ describe("programs", () => {
       note: null,
       details: [],
       remark: null,
+      vuln: null,
+      vulnMissed: false,
       opinionLine: null,
       lastUpdate: null,
       lastUpdateDimmed: false,
@@ -860,5 +864,155 @@ describe("update button condition", () => {
 
   it("the opinion of another device's item does not count", () => {
     expect(updateOf(claude(), [found("outdated")], [{ ...ALLOW, device: "demo-book" }])).toBeNull();
+  });
+});
+
+describe("vulnerability line", () => {
+  const MINI = deviceView({ name: "demo-mini", kind: "pc", scope: "company", ssh: "demo-mini" });
+  const CMD = "system-ops update program 'codex' --device 'demo-mini'";
+  const TITLE = "codex 0.179.0에 알려진 취약점 2개 (고친 버전 0.180.1)";
+  const MALICIOUS = "악성으로 알려진 버전 · 지우고 비밀값을 바꾸세요";
+  const result = (
+    rule: "eol" | "outdated" | "vuln",
+    overrides: Partial<Finding> = {},
+    name = "codex",
+    device = "demo-mini",
+  ) =>
+    finding({
+      id: `program.${rule}:${device}/${name}`,
+      menu: "program",
+      project: null,
+      host: device,
+      ...overrides,
+    });
+  const VULN: ProgramVuln = {
+    count: 2,
+    unfixed: 0,
+    fixed: "0.180.1",
+    mark: "0a1b2c3d",
+    malicious: false,
+  };
+  // 취약점 결과 하나입니다. 기본값은 고친 버전이 있는 취약점 둘, 등급은 높음입니다.
+  const vuln = (overrides: Partial<ProgramVuln> = {}, severity: Severity = "high") =>
+    result("vuln", { severity, title: TITLE, programVuln: { ...VULN, ...overrides } });
+  const codex = (overrides: Partial<ProgramVersion> = {}) =>
+    program({
+      name: "codex",
+      status: "behind",
+      version: "0.179.0",
+      latest: "0.180.1",
+      ...overrides,
+    });
+  // 회사 장비 demo-mini의 줄 하나입니다.
+  const rowOf = (p: ProgramVersion, findings: Finding[], items: ItemView[] = []) =>
+    programRows(
+      {
+        personal: null,
+        local: report("local", {
+          devices: [deviceSection({ name: "demo-mini", programs: [p] })],
+          findings,
+        }),
+        errors: [],
+      },
+      MINI,
+      items,
+      NOW,
+    )?.[0];
+
+  it("vulnLine writes the count, the fixed version and the finding's severity", () => {
+    const cases: [Partial<ProgramVuln>, Severity, string][] = [
+      [{}, "high", "취약점 2개 · 고친 버전 0.180.1"],
+      [{ count: 1, unfixed: 1, fixed: undefined }, "medium", "취약점 1개 · 고친 버전 없음"],
+      [{ count: 1, unfixed: 1, fixed: "" }, "medium", "취약점 1개 · 고친 버전 없음"],
+      [{ count: 3, unfixed: 1 }, "low", "취약점 3개 · 고친 버전 0.180.1 (없는 것 1개)"],
+    ];
+    for (const [overrides, severity, text] of cases) {
+      expect(vulnLine(vuln(overrides, severity)), text).toEqual({ text, severity });
+    }
+  });
+
+  it("vulnLine says to remove a malicious version whatever the counts are", () => {
+    for (const overrides of [{}, { count: 1, unfixed: 1, fixed: undefined }]) {
+      expect(vulnLine(vuln({ ...overrides, malicious: true }, "urgent"))).toEqual({
+        text: MALICIOUS,
+        severity: "urgent",
+      });
+    }
+  });
+
+  it("vulnLine is null without a finding and falls back to the title without the field", () => {
+    expect(vulnLine(undefined)).toBeNull();
+    const bare = result("vuln", { severity: "medium", title: TITLE });
+    expect("programVuln" in bare).toBe(false);
+    expect(vulnLine(bare)).toEqual({ text: TITLE, severity: "medium" });
+    // 손으로 고친 보고서처럼 null이 와도 없는 칸으로 봅니다. null은 타입에 없습니다(아래 줄을 tsc가 봅니다).
+    // @ts-expect-error programVuln에 null을 넣을 수 없습니다.
+    expect(vulnLine({ ...bare, programVuln: null })?.text).toBe(TITLE);
+  });
+
+  it("programRows keeps the ended text, the vulnerability line and the missed mark together", () => {
+    const ended = { cycle: "0", on: null, newest: null };
+    const row = rowOf(codex({ status: "eol", ended, vulnMissed: true }), [result("eol"), vuln()]);
+    expect(row).toMatchObject({
+      remark: "0.x는 지원이 끝났습니다.",
+      vuln: { text: "취약점 2개 · 고친 버전 0.180.1", severity: "high" },
+      vulnMissed: true,
+    });
+  });
+
+  it("programRows marks a missed row without a finding and leaves other rows alone", () => {
+    expect(rowOf(codex({ vulnMissed: true }), [])).toMatchObject({ vuln: null, vulnMissed: true });
+    // 칸이 없는 줄(옛 보고서, 물어서 다 읽은 줄)은 거짓입니다.
+    expect("vulnMissed" in codex()).toBe(false);
+    expect(rowOf(codex(), [])).toMatchObject({ vuln: null, vulnMissed: false });
+  });
+
+  it("programRows shows both lines on every status", () => {
+    // 읽지 못한 줄(unread)의 결과는 지난 것을 이어 온 것입니다.
+    for (const status of ["behind", "latest", "unknown", "unread"] as const) {
+      const row = rowOf(codex({ status, vulnMissed: true }), [vuln()]);
+      expect(row?.vuln?.severity, status).toBe("high");
+      expect(row?.vulnMissed, status).toBe(true);
+    }
+  });
+
+  it("programRows takes only the finding of the same device and the same name", () => {
+    const others = [result("vuln", {}, "codex", "demo-other"), result("vuln", {}, "gh")];
+    expect(rowOf(codex(), others)?.vuln).toBeNull();
+  });
+
+  it("a vulnerability finding alone gives neither the button nor a guide command", () => {
+    const allow = itemView({ name: "codex", device: "demo-mini", update: "allow" });
+    const updatable = codex({ updatable: { ok: true } });
+    const malicious = {
+      ...vuln({ malicious: true }, "urgent"),
+      suggestion: "codex 0.179.0을 지우고, 그 장비에서 쓰던 비밀값을 바꾸세요",
+    };
+    const line = { text: MALICIOUS, severity: "urgent" };
+    // 결과의 안내 글은 명령이 아니라 복사하는 줄로 그리지 않습니다.
+    expect(rowOf(updatable, [malicious], [allow])).toMatchObject({
+      vuln: line,
+      update: null,
+      suggestion: null,
+      guidePlace: null,
+    });
+    // 뒤처지기도 한 줄은 악성이어도 안내 명령과 단추의 조건이 그대로입니다(설계 8.2의 19).
+    const both = [malicious, result("outdated", { suggestion: CMD })];
+    expect(rowOf(updatable, both, [allow])).toMatchObject({
+      vuln: line,
+      update: { device: "demo-mini" },
+      suggestion: CMD,
+    });
+  });
+
+  it("tabMark counts the vulnerability findings above low", () => {
+    const reports: ReportsResponse = {
+      personal: null,
+      local: report("local", {
+        findings: [vuln({}, "urgent"), result("vuln", { severity: "low" }, "gh")],
+      }),
+      errors: [],
+    };
+    expect(tabMark(reports, MINI, [])).toMatchObject({ count: 1, highest: "urgent" });
   });
 });

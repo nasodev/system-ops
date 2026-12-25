@@ -1,8 +1,10 @@
 //! 나온 날 목록의 조회입니다(설계 6.4). 캐시를 읽지도 쓰지도 않고 늘 새로 묻고,
 //! 응답 크기에 윗값을 둡니다. 같은 곳은 한 번만 묻고 처음의 답(실패도)을 기억합니다.
 
+use crate::lookup::registry::release_login;
 use crate::lookup::{GITHUB, NPM};
 use crate::net::Net;
+use crate::net::http::Login;
 use crate::rules::program::ProgramSource;
 use crate::update::version::{Candidate, Unparsed, github_candidates, npm_candidates};
 
@@ -14,7 +16,7 @@ pub const NPM_CAP: usize = 32 << 20;
 /// 나온 날 목록을 얻지 못한 까닭.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DatesProblem {
-    /// 그 출처가 요청 한도로 막혔다(이번에 받았거나 기억한 다시 찰 때가 아직).
+    /// 그 물음이 끝에 쓴 한도 열쇠가 막혔다(이번에 받았거나 기억한 다시 찰 때가 아직).
     Limited,
     /// 그 밖의 모든 실패(오프라인, 연결 오류, 응답 오류, 404, 너무 큼, 풀지 못한 몸, 묻지 않는 출처).
     Failed,
@@ -49,8 +51,9 @@ impl<'n, 'a> Dates<'n, 'a> {
 
     fn ask(&mut self, source: &ProgramSource) -> Answer {
         type Parse = fn(&str) -> Result<Vec<Candidate>, Unparsed>;
-        let (name, url, cap, parse): (&str, String, usize, Parse) = match source {
+        let (login, name, url, cap, parse): (Login, &str, String, usize, Parse) = match source {
             ProgramSource::GithubRelease(repo) => (
+                release_login(repo),
                 GITHUB,
                 format!(
                     "{}/repos/{repo}/releases?per_page=30",
@@ -60,6 +63,7 @@ impl<'n, 'a> Dates<'n, 'a> {
                 github_candidates,
             ),
             ProgramSource::Npm(package) => (
+                Login::Never,
                 NPM,
                 format!(
                     "{}/{}",
@@ -73,9 +77,9 @@ impl<'n, 'a> Dates<'n, 'a> {
                 return Err(DatesProblem::Failed);
             }
         };
-        match self.net.get_result_capped(name, &url, cap) {
+        match self.net.get_result_capped_with(login, name, &url, cap) {
             Ok(body) => parse(&body).map_err(|Unparsed| DatesProblem::Failed),
-            Err(_) if self.net.is_limited(name) => Err(DatesProblem::Limited),
+            Err(_) if self.net.last_limited() => Err(DatesProblem::Limited),
             Err(_) => Err(DatesProblem::Failed),
         }
     }
@@ -85,9 +89,13 @@ impl<'n, 'a> Dates<'n, 'a> {
 mod tests {
     use super::*;
     use crate::config::Sources;
+    use crate::lookup::GITHUB_TOKEN;
+    use crate::net::LOGIN_LIMIT;
     use crate::net::cache::Cache;
     use crate::net::http::Http;
+    use crate::net::token::demo_token;
     use chrono::{DateTime, Utc};
+    use mockito::Matcher;
     use std::path::Path;
 
     // Spot은 임시 캐시 폴더와 Http, npm과 github_api를 url로 둔 Sources를 지닌다.
@@ -284,5 +292,309 @@ mod tests {
             assert_eq!(d.of(&source), Err(DatesProblem::Failed));
         }
         any.assert();
+    }
+
+    // spot과 같고 클라이언트만 토큰을 싣는다. 허용 주소는 모의 서버다.
+    fn spot_with_token(url: &str) -> Spot {
+        let http = Http::with_token_at(demo_token("demo-token-1"), url).unwrap();
+        Spot { http, ..spot(url) }
+    }
+
+    fn bearer() -> Matcher {
+        Matcher::Exact("Bearer demo-token-1".into())
+    }
+
+    // Authorization 머리가 header에 맞는 요청에만 (상태, 몸)으로 답한다.
+    fn answer(
+        server: &mut mockito::ServerGuard,
+        header: Matcher,
+        path: &str,
+        (status, body): (usize, &str),
+        hits: usize,
+    ) -> mockito::Mock {
+        let mock = server
+            .mock("GET", path)
+            .match_header("authorization", header);
+        mock.with_status(status)
+            .with_body(body)
+            .expect(hits)
+            .create()
+    }
+
+    #[test]
+    fn the_release_list_carries_the_token_and_npm_does_not() {
+        let mut server = mockito::Server::new();
+        let doc = r#"{"dist-tags":{"latest":"1.0.0"},"versions":{},"time":{}}"#;
+        let npm = answer(&mut server, Matcher::Missing, "/demo-pkg", (200, doc), 1);
+        let list = answer(
+            &mut server,
+            bearer(),
+            "/repos/demo-org/demo-tool/releases?per_page=30",
+            (200, "[]"),
+            1,
+        );
+        let s = spot_with_token(&server.url());
+        dates!(s, net, d);
+        assert_eq!(d.of(&ProgramSource::Npm("demo-pkg".into())), Ok(vec![]));
+        assert_eq!(d.of(&gh("demo-org/demo-tool")), Ok(vec![]));
+        npm.assert();
+        list.assert();
+        assert!(
+            net.statuses
+                .iter()
+                .any(|s| s.source == GITHUB_TOKEN && s.ok),
+            "{:?}",
+            net.statuses
+        );
+    }
+
+    // 이 길에는 이름 검사가 없어 지금처럼 묻는다. 주소를 풀면 점 토막이 없어진 경로가 된다.
+    #[test]
+    fn a_dotted_repo_name_is_asked_without_the_token() {
+        for (repo, path) in [
+            ("demo/..", "/repos/releases?per_page=30"),
+            ("demo/.", "/repos/demo/releases?per_page=30"),
+        ] {
+            let mut server = mockito::Server::new();
+            let plain = answer(&mut server, Matcher::Missing, path, (200, "[]"), 1);
+            let s = spot_with_token(&server.url());
+            dates!(s, net, d);
+            assert_eq!(d.of(&gh(repo)), Ok(vec![]), "{repo}");
+            plain.assert();
+            assert!(
+                net.statuses.iter().all(|s| s.source != GITHUB_TOKEN),
+                "{repo}"
+            );
+        }
+    }
+
+    // (이름, 토큰이 있는가, 미리 막아 둔 한도 열쇠, 토큰을 실은 요청의 답, 로그인 없는 요청의 답, 까닭)
+    // 답이 None인 요청은 한 번도 오지 않아야 하고, Some이면 꼭 한 번 와야 한다.
+    type Case = (
+        &'static str,
+        bool,
+        &'static [&'static str],
+        Option<usize>,
+        Option<usize>,
+        DatesProblem,
+    );
+
+    #[test]
+    fn the_reason_follows_the_limit_key_the_question_ended_with() {
+        use DatesProblem::{Failed, Limited};
+        let cases: [Case; 12] = [
+            ("토큰, 500", true, &[], Some(500), None, Failed),
+            (
+                "토큰, github가 막힘, 500",
+                true,
+                &[GITHUB],
+                Some(500),
+                None,
+                Failed,
+            ),
+            (
+                "토큰, github-login이 막힘",
+                true,
+                &[LOGIN_LIMIT],
+                None,
+                None,
+                Limited,
+            ),
+            ("토큰, 429", true, &[], Some(429), None, Limited),
+            ("401 뒤 429", true, &[], Some(401), Some(429), Limited),
+            ("401 뒤 500", true, &[], Some(401), Some(500), Failed),
+            (
+                "401, github가 막힘",
+                true,
+                &[GITHUB],
+                Some(401),
+                None,
+                Limited,
+            ),
+            ("첫 403 뒤 429", true, &[], Some(403), Some(429), Limited),
+            ("첫 403 뒤 403", true, &[], Some(403), Some(403), Failed),
+            (
+                "첫 403, github가 막힘",
+                true,
+                &[GITHUB],
+                Some(403),
+                None,
+                Limited,
+            ),
+            (
+                "토큰 없음, github-login이 막힘, 500",
+                false,
+                &[LOGIN_LIMIT],
+                None,
+                Some(500),
+                Failed,
+            ),
+            (
+                "토큰 없음, github가 막힘",
+                false,
+                &[GITHUB],
+                None,
+                None,
+                Limited,
+            ),
+        ];
+        let path = "/repos/demo-org/demo-tool/releases?per_page=30";
+        for (name, has_token, blocked, with_login, without, expected) in cases {
+            let mut server = mockito::Server::new();
+            let hits = |answer: Option<usize>| usize::from(answer.is_some());
+            let carried = answer(
+                &mut server,
+                bearer(),
+                path,
+                (with_login.unwrap_or(500), ""),
+                hits(with_login),
+            );
+            let plain = answer(
+                &mut server,
+                Matcher::Missing,
+                path,
+                (without.unwrap_or(500), ""),
+                hits(without),
+            );
+            let url = server.url();
+            let s = if has_token {
+                spot_with_token(&url)
+            } else {
+                spot(&url)
+            };
+            for key in blocked {
+                s.cache
+                    .put_limit(key, t0() + chrono::Duration::minutes(30))
+                    .unwrap();
+            }
+            dates!(s, net, d);
+            assert_eq!(d.of(&gh("demo-org/demo-tool")), Err(expected), "{name}");
+            assert!(carried.matched(), "토큰을 실은 요청의 수: {name}");
+            assert!(plain.matched(), "로그인 없는 요청의 수: {name}");
+        }
+    }
+
+    // 한 부름 안에서 까닭이 앞 물음의 것과 섞이지 않는다.
+    #[test]
+    fn each_question_answers_with_its_own_limit() {
+        let mut server = mockito::Server::new();
+        let mocks = [
+            answer(
+                &mut server,
+                bearer(),
+                "/repos/demo-org/demo-a/releases?per_page=30",
+                (429, ""),
+                1,
+            ),
+            answer(&mut server, Matcher::Missing, "/demo-pkg", (500, ""), 1),
+            answer(
+                &mut server,
+                Matcher::Missing,
+                "/repos/demo-org/releases?per_page=30",
+                (500, ""),
+                1,
+            ),
+            server
+                .mock("GET", "/repos/demo-org/demo-b/releases?per_page=30")
+                .with_status(200)
+                .with_body("[]")
+                .expect(0)
+                .create(),
+        ];
+        let s = spot_with_token(&server.url());
+        dates!(s, net, d);
+        assert_eq!(d.of(&gh("demo-org/demo-a")), Err(DatesProblem::Limited));
+        assert_eq!(
+            d.of(&ProgramSource::Npm("demo-pkg".into())),
+            Err(DatesProblem::Failed)
+        );
+        // 토큰을 붙이지 않는 이름이라 막히지 않은 로그인 없는 열쇠로 묻는다.
+        assert_eq!(d.of(&gh("demo-org/.")), Err(DatesProblem::Failed));
+        assert_eq!(d.of(&gh("demo-org/demo-b")), Err(DatesProblem::Limited));
+        for mock in &mocks {
+            mock.assert();
+        }
+    }
+
+    // 앞 물음의 401로 토큰을 버렸으면, 다음 물음의 한도는 로그인 없는 쪽의 것이다.
+    #[test]
+    fn after_a_401_the_next_question_hits_the_plain_limit() {
+        let mut server = mockito::Server::new();
+        let first = "/repos/demo-org/demo-a/releases?per_page=30";
+        let second = "/repos/demo-org/demo-b/releases?per_page=30";
+        let mocks = [
+            answer(&mut server, bearer(), first, (401, ""), 1),
+            answer(&mut server, Matcher::Missing, first, (200, "[]"), 1),
+            answer(&mut server, bearer(), second, (200, "[]"), 0),
+            server
+                .mock("GET", second)
+                .match_header("authorization", Matcher::Missing)
+                .with_status(429)
+                .with_header("retry-after", "1800")
+                .expect(1)
+                .create(),
+        ];
+        let s = spot_with_token(&server.url());
+        dates!(s, net, d);
+        assert_eq!(d.of(&gh("demo-org/demo-a")), Ok(vec![]));
+        assert_eq!(d.of(&gh("demo-org/demo-b")), Err(DatesProblem::Limited));
+        let token = net.statuses.iter().find(|s| s.source == GITHUB_TOKEN);
+        assert_eq!(
+            token.map(|s| (s.ok, s.error.as_deref())),
+            Some((false, Some("토큰이 거절됨")))
+        );
+        let until = t0() + chrono::Duration::minutes(30);
+        assert_eq!(
+            (
+                s.cache.limit_until(GITHUB),
+                s.cache.limit_until(LOGIN_LIMIT)
+            ),
+            (Some(until), None)
+        );
+        for mock in &mocks {
+            mock.assert();
+        }
+    }
+
+    // 클라이언트의 허용 주소는 제품의 것이고, 설정의 github_api는 모의 서버다. test_origin을 부르지 않는다.
+    #[test]
+    fn another_github_api_is_asked_without_the_token_and_limited_under_github() {
+        let mut server = mockito::Server::new();
+        let path = "/repos/demo-org/demo-tool/releases?per_page=30";
+        let carried = answer(&mut server, bearer(), path, (200, "[]"), 0);
+        let plain = server
+            .mock("GET", path)
+            .match_header("authorization", Matcher::Missing)
+            .with_status(429)
+            .with_header("retry-after", "1800")
+            .expect(1)
+            .create();
+        let http = Http::with_token(demo_token("demo-token-1")).unwrap();
+        // 토큰을 든 클라이언트임을 본다(주소만 판정하고 보내지 않는다).
+        assert!(http.carries(
+            "https://api.github.com/repos/demo-org/demo-tool",
+            crate::net::http::Login::Allowed
+        ));
+        let s = Spot {
+            http,
+            ..spot(&server.url())
+        };
+        dates!(s, net, d);
+        assert_eq!(d.of(&gh("demo-org/demo-tool")), Err(DatesProblem::Limited));
+        assert!(
+            net.statuses.iter().all(|s| s.source != GITHUB_TOKEN),
+            "{:?}",
+            net.statuses
+        );
+        let until = t0() + chrono::Duration::minutes(30);
+        assert_eq!(
+            (
+                s.cache.limit_until(GITHUB),
+                s.cache.limit_until(LOGIN_LIMIT)
+            ),
+            (Some(until), None)
+        );
+        carried.assert();
+        plain.assert();
     }
 }

@@ -1,8 +1,9 @@
 // 알렸음으로 적는 명령(told): 목록의 JSON 꼴이 내준 알림을 알렸음으로 적습니다(설계 6.5).
 // 내준 기록(given)의 키 가운데 저장된 목록에 있는 것만 알린 키의 표에 넣고, 내준 목록이 주간 요약이었으면 주간의 때를 옮깁니다.
 // 내준 뒤 목록이 바뀌었으면(madeAt이 다르면) 아무것도 적지 않습니다. 끝으로 내준 기록을 비웁니다.
+// 줄의 last는 새 것으로 내준 알림과 주간 요약에서만 옮기고, 값은 이 명령이 도는 때가 아니라 그 목록을 만든 때입니다.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -34,23 +35,32 @@ fn mark(state: &mut State, now: DateTime<Utc>) -> Told {
         return Told::Changed;
     }
     let Given { keys, weekly, .. } = given.clone();
-    let listed: BTreeSet<&str> = list.notices.iter().map(|n| n.key.as_str()).collect();
-    let marked: BTreeSet<String> = keys
-        .into_iter()
-        .filter(|key| listed.contains(key.as_str()))
+    let listed: BTreeMap<&str, bool> = list
+        .notices
+        .iter()
+        .map(|n| (n.key.as_str(), n.fresh))
         .collect();
-    for key in &marked {
-        state
-            .told
-            .entry(key.clone())
-            .and_modify(|entry| entry.missed = 0)
-            .or_insert(ToldEntry {
-                first: now,
-                missed: 0,
-            });
+    // 적을 키마다 새 것으로 내줬는지입니다(주간 요약이면 모두). 아래에서 fresh를 끄기 전에 읽습니다.
+    let marked: BTreeMap<String, bool> = keys
+        .into_iter()
+        .filter_map(|key| {
+            let fresh = *listed.get(key.as_str())?;
+            Some((key, fresh || weekly))
+        })
+        .collect();
+    for (key, as_new) in &marked {
+        let entry = state.told.entry(key.clone()).or_insert(ToldEntry {
+            first: now,
+            missed: 0,
+            last: None,
+        });
+        entry.missed = 0;
+        if *as_new {
+            entry.last = Some(list.made_at);
+        }
     }
     for notice in &mut list.notices {
-        if marked.contains(&notice.key) {
+        if marked.contains_key(&notice.key) {
             notice.fresh = false;
         }
     }
@@ -118,6 +128,7 @@ pub fn run() -> i32 {
 mod tests {
     use super::*;
     use crate::agent::give::{Env, give_json, testing::*};
+    use crate::agent::model::Notice;
 
     const ZERO: Duration = Duration::ZERO;
 
@@ -312,8 +323,14 @@ mod tests {
         let first = now() - chrono::Duration::days(3);
         seed(dir.path(), list_of(vec![newer("gh")], vec![], false, now()));
         edit(dir.path(), |s| {
-            s.told
-                .insert(key.to_string(), ToldEntry { first, missed: 2 });
+            s.told.insert(
+                key.to_string(),
+                ToldEntry {
+                    first,
+                    missed: 2,
+                    last: None,
+                },
+            );
             s.given = Some(given(&[key], false, now()));
         });
         assert_eq!(
@@ -325,7 +342,11 @@ mod tests {
         );
         assert_eq!(
             saved(dir.path()).told.get(key),
-            Some(&ToldEntry { first, missed: 0 })
+            Some(&ToldEntry {
+                first,
+                missed: 0,
+                last: Some(now())
+            })
         );
     }
 
@@ -351,5 +372,123 @@ mod tests {
         assert!(matches!(told(dir.path(), now(), ZERO), Err(Unsaved)));
         assert_eq!(WRITE_ERROR, "상태 파일을 쓰지 못했습니다");
         assert!(!WRITE_ERROR.contains('/'));
+    }
+
+    #[test]
+    fn last_moves_only_for_a_notice_given_as_new_or_in_a_weekly_list() {
+        let key = "newer:demo-book/gh:behind";
+        let (old, mid) = (
+            now() - chrono::Duration::days(5),
+            now() - chrono::Duration::days(2),
+        );
+        let made = now() - chrono::Duration::minutes(5); // 목록을 만든 때. 알린 때(now())보다 앞입니다.
+        let line = |last| {
+            Some(ToldEntry {
+                first: old,
+                missed: 2,
+                last,
+            })
+        };
+        // (이름, 저장된 알림의 fresh, 내준 목록의 weekly, 앞의 줄, 뒤의 first, 뒤의 last)
+        let cases = [
+            ("새 것, 표에 없음", true, false, None, now(), Some(made)),
+            (
+                "다시 새 것이 된 알림",
+                true,
+                false,
+                line(Some(mid)),
+                old,
+                Some(made),
+            ),
+            (
+                "새 것이 아님(다른 알림 때문에 알린 날)",
+                false,
+                false,
+                line(Some(mid)),
+                old,
+                Some(mid),
+            ),
+            (
+                "새 것이 아님, last가 없는 옛 줄",
+                false,
+                false,
+                line(None),
+                old,
+                None,
+            ),
+            (
+                "새 것이 아님, 주간 요약",
+                false,
+                true,
+                line(Some(mid)),
+                old,
+                Some(made),
+            ),
+            ("새 것이 아님, 표에 없음", false, false, None, now(), None),
+        ];
+        for (name, fresh, weekly, before, first, last) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            seed(
+                dir.path(),
+                list_of(
+                    vec![Notice {
+                        fresh,
+                        ..newer("gh")
+                    }],
+                    vec![],
+                    weekly,
+                    made,
+                ),
+            );
+            edit(dir.path(), |s| {
+                s.told.extend(before.map(|entry| (key.to_string(), entry)));
+                s.given = Some(given(&[key], weekly, made));
+            });
+            told(dir.path(), now(), ZERO).unwrap();
+            assert_eq!(
+                saved(dir.path()).told.get(key),
+                Some(&ToldEntry {
+                    first,
+                    missed: 0,
+                    last
+                }),
+                "{name}"
+            );
+        }
+    }
+
+    // 한 목록을 두 번 내주고 두 번 알려도 두 번째는 last를 옮기지 않습니다(두 번째에는 새 것도 주간 요약도 아닙니다).
+    // 옮기는 값은 늘 목록을 만든 때라, 두 번째가 옮기는지 보이게 사이에 last를 다른 지난 때로 바꿔 둡니다.
+    #[test]
+    fn a_second_give_of_the_same_list_does_not_move_last_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "newer:demo-book/gh:behind";
+        let made = now() - chrono::Duration::minutes(5);
+        seed(dir.path(), list_of(vec![newer("gh")], vec![], true, made));
+        give_json(&env(dir.path()));
+        told(dir.path(), now(), ZERO).unwrap();
+        assert_eq!(saved(dir.path()).told[key].last, Some(made));
+        let past = made - chrono::Duration::days(1);
+        edit(dir.path(), |s| {
+            s.told.get_mut(key).unwrap().last = Some(past)
+        });
+        let later = now() + chrono::Duration::minutes(10);
+        give_json(&Env {
+            now: later,
+            ..env(dir.path())
+        });
+        assert_eq!(
+            told(dir.path(), later, ZERO).unwrap(),
+            Told::Marked {
+                count: 1,
+                weekly: false
+            }
+        );
+        let want = ToldEntry {
+            first: now(),
+            missed: 0,
+            last: Some(past),
+        };
+        assert_eq!(saved(dir.path()).told.get(key), Some(&want));
     }
 }

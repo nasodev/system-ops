@@ -131,6 +131,8 @@ export function programRow(overrides: Partial<ProgramRow> = {}): ProgramRow {
     note: null,
     details: [],
     remark: null,
+    vuln: null,
+    vulnMissed: false,
     opinionLine: "올려도 됨",
     lastUpdate: null,
     lastUpdateDimmed: false,

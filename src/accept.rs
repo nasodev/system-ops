@@ -24,7 +24,7 @@ fn points_at_a_registration(cfg: &Config, id: &str) -> bool {
     cfg.items.iter().any(|item| {
         let device = cfg.item_device(item).filter(|device| registered(device));
         device.is_some_and(|device| match item.kind {
-            ItemKind::Program => ["outdated", "eol"]
+            ItemKind::Program => ["outdated", "eol", "vuln"]
                 .iter()
                 .any(|rule| id == format!("program.{rule}:{device}/{}", item.name)),
             kind => ["missing", "behind", "unpushed", "dirty"]
@@ -330,13 +330,15 @@ mod tests {
     }
 
     #[test]
-    fn program_ids_are_matched_for_outdated_and_eol_only() {
+    fn program_ids_are_matched_for_outdated_eol_and_vuln_only() {
         assert!(
             left(&[
                 "program.outdated:demo-mac/demo",
                 "program.eol:demo-mac/demo",
+                "program.vuln:demo-mac/demo",
                 "program.outdated:demo-mini/demo-cli",
-                "program.eol:demo-mini/demo-cli"
+                "program.eol:demo-mini/demo-cli",
+                "program.vuln:demo-mini/demo-cli"
             ])
             .is_empty()
         );
@@ -345,6 +347,8 @@ mod tests {
             "program.missing:demo-mac/demo",
             "plugin.behind:demo-mac/program/demo",
             "program.outdated:demo-mac/demo-tools",
+            "program.vuln:demo-mini/demo",
+            "program.vuln:demo-mac/demo-tools",
         ];
         assert_eq!(left(&off), off); // 다른 장비, 모르는 규칙, 프로그램을 플러그인의 꼴로, 도구를 프로그램의 꼴로
         let mut unbound = conf(&[
@@ -354,6 +358,21 @@ mod tests {
         unbound.this_device = None;
         assert_eq!(unmatched(&unbound), ["program.outdated:demo-mac/demo"]);
     } // 장비가 정해지지 않은 항목은 가리키는 id가 없다
+
+    // 기한이 지난 수용은 취약점 결과를 가리지 않습니다. 다른 규칙이나 다른 장비의 것도 가리지 않습니다.
+    #[test]
+    fn a_program_vuln_item_hides_only_that_program_until_its_day() {
+        let items = [entry("program.vuln:demo-mac/demo", Some("2026-12-31"))];
+        for (id, today, hidden) in [
+            ("program.vuln:demo-mac/demo", "2026-12-31", true),
+            ("program.vuln:demo-mac/demo", "2027-01-01", false),
+            ("program.outdated:demo-mac/demo", "2026-12-31", false),
+            ("program.vuln:demo-mini/demo", "2026-12-31", false),
+            ("program.vuln:demo-mac/demo-cli", "2026-12-31", false),
+        ] {
+            assert_eq!(accepts(&items, id, day(today)), hidden, "{id} {today}");
+        }
+    }
 
     #[test]
     fn package_ids_are_matched_by_the_registered_project_prefix() {

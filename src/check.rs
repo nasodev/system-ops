@@ -33,13 +33,14 @@ use crate::exec::{self, ExecError};
 use crate::flock::Flock;
 use crate::folder::{FolderRemote, RemotePick, pick_remote};
 use crate::lookup::endoflife::{Cycle, endoflife_product, fetch_cycles};
-use crate::lookup::osv::{VulnGroup, lookup_vulns};
+use crate::lookup::osv::{VulnGroup, ask_vulns, lookup_vulns};
 use crate::lookup::priority::{fetch_epss, fetch_kev};
 use crate::lookup::registry::{npm_latest, packagist_latest, pypi_latest, registry_source};
-use crate::lookup::{ENDOFLIFE, EPSS, GITHUB, KEV, NPM, OSV};
+use crate::lookup::{ENDOFLIFE, EPSS, GITHUB, GITHUB_TOKEN, KEV, NPM, OSV};
 use crate::model::{Category, Finding, Menu, Scope, Severity};
 use crate::net::cache::Cache;
 use crate::net::http::Http;
+use crate::net::token::{self, TokenFile};
 use crate::net::{LookupStatus, Net, UsedSources};
 use crate::opinion::lands_on_company_server;
 use crate::paths;
@@ -63,8 +64,9 @@ use crate::rules::deploy::{TokenFolder, carried_deploy_findings, deploy_findings
 use crate::rules::framework::{framework_ecosystem, framework_findings};
 use crate::rules::plugin::plugin_findings;
 use crate::rules::program::{
-    ProgramHost, ProgramSource, ProgramSources, fill_ended_and_ahead, fill_program_latest,
-    fill_program_status, program_findings, refetch_ahead, update_failed_findings,
+    ProgramHost, ProgramSource, ProgramSources, ProgramVulns, fill_ended_and_ahead,
+    fill_program_latest, fill_program_status, fill_vuln_missed, program_findings,
+    program_vuln_findings, refetch_ahead, update_failed_findings, vuln_key,
 };
 use crate::rules::runtime::{is_pinned_source, runtime_findings};
 use crate::rules::vuln::vuln_findings;
@@ -214,6 +216,8 @@ struct Lookups {
     vulns: HashMap<PackageKey, Vec<VulnGroup>>,
     kev: HashSet<String>,
     epss: HashMap<String, f64>,
+    // 등록한 프로그램의 취약점 답과 그 CVE의 KEV·EPSS입니다. 프로젝트의 것(위의 vulns, kev, epss)과 섞지 않습니다.
+    program_vulns: ProgramVulns,
     // (생태계, 이름) → 최신 버전
     latest: HashMap<(Ecosystem, String), String>,
     // 범위마다 쓴 조회 출처입니다. 요청을 계획할 때 채웁니다.
@@ -388,7 +392,7 @@ pub type DeviceReader = dyn Fn(&Target, &DeviceAsks, &Edge) -> DeviceRead + Sync
 // 다른 점검이 이미 돌고 있으면 `CheckError::Busy`로 끝납니다.
 // 중간에 실패해도 그때까지 모인 경고를 CheckFailure에 담아 돌려줍니다.
 // 경고와 오류 글에는 실제 경로가 그대로 있습니다. 터미널 밖으로 보낼 때는 scrub_* 함수를 씁니다.
-// config_file은 설정 파일의 경로입니다. 복사본의 상태 파일이 이 설정의 것인지 가리는 데만 쓰고, 상태 파일은 읽기만 합니다.
+// config_file은 설정 파일의 경로입니다. 복사본의 상태 파일이 이 설정의 것인지 가리는 데와 GitHub 토큰 파일의 자리(그 옆의 `github-token`)를 정하는 데 쓰고, 두 파일 모두 읽기만 합니다.
 pub fn run_check_with(
     load: impl Fn() -> anyhow::Result<Config>,
     config_file: &Path,
@@ -450,9 +454,11 @@ fn run_check_reading(
         }
     };
 
+    let token_file = token::beside(config_file);
     let env = RunEnv {
         options: opts,
         data_dir,
+        token_file: &token_file,
         home,
         now,
         reader,
@@ -741,8 +747,9 @@ fn merge_and_write(
     // 그래야 지운 플러그인과 그 결과(plugin.missing 등)가 보고서에서 빠집니다.
     //
     // 알아 둘 점: 장비 정보만으로 보고서를 다시 쓰면(이 장비와 같은 구분의 프로젝트는 점검하지 않음), 조회 기록은 이번
-    // 실행의 것(장비 프로그램이 쓴 endoflife·npm·github)만 남습니다. 지난 프로젝트 점검의 osv·kev·epss 기록과 그 lookup.failed는
-    // 다음 점검 때까지 빠집니다. 프로젝트의 판정(verdict)은 그 점검 때 정해 둔 값이라 그대로 남습니다.
+    // 실행의 것(장비 프로그램이 쓴 endoflife·npm·github, 취약점을 묻는 줄이 있으면 osv, 찾은 CVE가 있으면 kev·epss)만 남습니다.
+    // 지난 프로젝트 점검이 남긴 기록과 그 lookup.failed는 다음 점검 때까지 빠집니다. 프로그램이 같은 출처를 이번에 썼으면
+    // 그 출처의 줄은 이번 실행의 것입니다. 프로젝트의 판정(verdict)은 그 점검 때 정해 둔 값이라 그대로 남습니다.
     // 넘겨받는 것은 보이는 보고서의 2~5번을 그대로 지납니다(visible::carried). 플러그인 줄 없이 남은 플러그인 결과도 여기서 걸러집니다(지운 항목, 구분을 바꾼 항목).
     let plugins_removed =
         fresh.plugins.is_empty() && previous.as_ref().is_some_and(|p| !p.plugins.is_empty());
@@ -787,6 +794,8 @@ pub(crate) fn guard_for(cfg: &Config, server: &str) -> Guard {
 struct RunEnv<'a> {
     options: &'a CheckOptions,
     data_dir: &'a Path,
+    // GitHub 토큰 파일의 자리입니다(설정 파일 옆). 오프라인이면 읽지 않습니다.
+    token_file: &'a Path,
     home: &'a Path,
     now: DateTime<Utc>,
     // 장비를 읽는 함수입니다. (점검은 read_device, 단위 시험은 클로저)
@@ -877,12 +886,19 @@ fn gather(
             sources,
         })
         .collect();
-    let (mut lookups, plugins, statuses) =
-        lookup_phase(cfg, &projects, &mut device_lookups, env, warnings)?;
+    let (mut lookups, plugins, statuses) = lookup_phase(
+        cfg,
+        &projects,
+        &mut device_lookups,
+        &private_patterns,
+        env,
+        warnings,
+    )?;
     warn_failed_lookups(&statuses, warnings);
 
     // 4) 규칙: 프로그램 규칙은 읽은 장비마다 한 번 돕니다. 결과 이름·제목·범위는 그 장비를 따르고,
-    // 상태는 그 장비의 결과가 정해진 뒤에 채웁니다. 줄의 세 칸(ended, aheadOf, latestMissed)은 상태를 채운 바로 뒤에 채웁니다.
+    // 상태는 그 장비의 결과가 정해진 뒤에 채웁니다. 줄의 네 칸(ended, aheadOf, latestMissed, vulnMissed)은 상태를 채운 바로 뒤에 채웁니다.
+    // 취약점 결과(program.vuln)는 상태를 채운 뒤에 만들어 상태를 바꾸지 않습니다.
     // 올릴 수 있는 줄의 칸은 결과보다 먼저 채운다(안내 명령이 그 칸을 본다).
     apply_project_rules(&mut projects, &lookups, now);
     let mut extra_findings = Vec::new();
@@ -908,7 +924,21 @@ fn gather(
             now.date_naive(),
             sources,
         );
+        fill_vuln_missed(
+            &mut t.section.programs,
+            sources,
+            &private_patterns,
+            &lookups.program_vulns,
+        );
         extra_findings.extend(findings);
+        extra_findings.extend(program_vuln_findings(
+            &t.section.programs,
+            &host,
+            sources,
+            &private_patterns,
+            &lookups.program_vulns,
+            now,
+        ));
         // 실패한 올리기의 결과는 상태를 채운 뒤에 만들어 상태를 바꾸지 않습니다. 기록을 이번에 읽은 장비만 냅니다.
         extra_findings.extend(update_failed_findings(
             &t.section.programs,
@@ -1897,20 +1927,37 @@ struct DeviceLookup<'a> {
 
 // 공개 정보를 조회하고 플러그인을 점검합니다.
 // devices는 이번에 읽은 장비들입니다. 닿지 못했거나 읽지 못한 장비는 들어 있지 않습니다.
+// private_patterns는 이 장비의 비공개 이름 패턴입니다. 프로그램의 취약점을 물을 때 나가는 이름을 한 번 더 거릅니다.
 // 반환값은 (조회 결과, 플러그인 상태, 출처별 조회 기록)입니다.
 fn lookup_phase(
     cfg: &Config,
     projects: &[ProjectResult],
     devices: &mut [DeviceLookup],
+    private_patterns: &[String],
     env: &RunEnv,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<(Lookups, Vec<PluginStatus>, Vec<LookupStatus>)> {
     let (options, now) = (env.options, env.now);
-    let http = Http::new()?;
+    // GitHub 토큰 파일은 클라이언트를 짓는 여기서 한 번만 읽습니다. 오프라인이면 읽지 않고 없는 것으로 봅니다.
+    let read = if options.offline {
+        TokenFile::Absent
+    } else {
+        token::read(env.token_file)
+    };
+    // (클라이언트, 토큰 파일이 있는 실행인가, 있는데 쓰지 않는 까닭)입니다.
+    let (http, token_file, unusable) = match read {
+        TokenFile::Absent => (Http::new()?, false, None),
+        TokenFile::Unusable(why) => (Http::new()?, true, Some(why)),
+        TokenFile::Ready(token) => (Http::with_token(token)?, true, None),
+    };
     let cache = Cache::new(env.data_dir.join("cache"), now);
     // 주소 끝의 `/`를 정리한 복사본을 씁니다.
     let sources = cfg.sources.normalized();
     let mut net = Net::new(&http, &cache, &sources, options.offline, now);
+    // 쓸 수 없는 토큰 파일은 토큰을 붙일 물음이 없는 실행에서도 까닭을 남깁니다.
+    if let Some(why) = unusable {
+        net.record_failure(GITHUB_TOKEN, why.failure());
+    }
     // 이 시각이 지나면 남은 네트워크 요청은 건너뜁니다.
     net.deadline = Some(Instant::now() + options.deadline);
 
@@ -1922,6 +1969,7 @@ fn lookup_phase(
             device.programs,
             device.scope,
             device.sources,
+            token_file,
             &mut lookups.used,
         );
         fill_program_latest(
@@ -1939,13 +1987,16 @@ fn lookup_phase(
         &mut lookups.used,
         warnings,
     );
-    // 조회 단계의 맨 끝에서 한 번, 설치 버전이 읽어 둔 최신보다 높은 줄이 있는 곳(npm, GitHub 릴리스)을 다시 묻습니다.
+    // 최신 조회가 끝난 뒤에 한 번, 설치 버전이 읽어 둔 최신보다 높은 줄이 있는 곳(npm, GitHub 릴리스)을 다시 묻습니다.
     // 읽은 모든 장비의 줄을 함께 넘겨, 같은 곳을 읽는 다른 장비의 줄도 새로 읽은 값을 갖습니다.
     let mut rows: Vec<(&mut [ProgramVersion], &ProgramSources)> = devices
         .iter_mut()
         .map(|d| (&mut *d.programs, d.sources))
         .collect();
     refetch_ahead(&mut net, &mut rows);
+    // 조회 단계의 맨 끝은 프로그램의 취약점 조회입니다. 시한이 모자라면 최신이 아니라 이쪽이 잘립니다.
+    lookups.program_vulns =
+        lookup_program_vulns(&mut net, devices, private_patterns, &mut lookups.used);
 
     // 조회 중 모인 경고를 넘기고, 기록을 꺼냅니다.
     warnings.append(&mut net.warnings);
@@ -2092,10 +2143,12 @@ fn note_vuln_sources(
 // 장비 하나의 프로그램이 쓴 최신 버전 출처를 그 장비의 구분(scope)에 적습니다. (장비의 줄은 그 구분의 보고서에만 들어갑니다)
 // fill_program_latest처럼 이번에 버전을 읽은 줄만 묻습니다. 없음·읽지 못함 줄은 지난 버전이 남아 있어도 묻지 않습니다.
 // 출처도 fill_program_latest와 같게 줄의 이름과 설치 방법으로 고릅니다. (ProgramSources::pick)
+// token_file은 "토큰 파일이 있는 실행인가"입니다(쓸 수 없는 파일도 있음입니다). 참이면 GitHub 릴리스를 읽는 줄에서 github-token도 함께 적습니다.
 fn note_program_sources(
     programs: &[ProgramVersion],
     scope: Scope,
     sources: &ProgramSources,
+    token_file: bool,
     used: &mut UsedSources,
 ) {
     for program in programs.iter().filter(|p| {
@@ -2104,11 +2157,79 @@ fn note_program_sources(
         let source = match sources.pick(&program.name, program.install_kind()) {
             ProgramSource::Npm(_) => NPM,
             ProgramSource::EndOfLife(_) => ENDOFLIFE,
-            ProgramSource::GithubRelease(_) => GITHUB,
+            ProgramSource::GithubRelease(_) => {
+                if token_file {
+                    used.add(scope, GITHUB_TOKEN);
+                }
+                GITHUB
+            }
             ProgramSource::Unknown => continue,
         };
         used.add(scope, source);
     }
+}
+
+// 읽은 장비의 프로그램 가운데 물을 수 있는 줄의 취약점을 OSV에 한 번에 묻고, 찾은 CVE의 KEV·EPSS를 가져옵니다.
+// 물을 줄은 vuln_key가 정합니다. 그 줄이 있는 구분에 osv를, 그 줄에서 CVE가 나왔으면 kev·epss를 적습니다(조회가 실패해도, 오프라인이어도).
+// 여러 장비가 같은 (이름, 버전)을 깔았으면 한 번만 묻습니다. 요청에 장비 이름과 구분은 없습니다.
+fn lookup_program_vulns(
+    net: &mut Net,
+    devices: &[DeviceLookup],
+    private_patterns: &[String],
+    used: &mut UsedSources,
+) -> ProgramVulns {
+    let mut asked: Vec<(Scope, PackageKey)> = Vec::new();
+    for device in devices {
+        for program in device.programs.iter() {
+            if let Some(key) = vuln_key(program, device.sources, private_patterns) {
+                used.add(device.scope, OSV);
+                asked.push((device.scope, key));
+            }
+        }
+    }
+    if asked.is_empty() {
+        return ProgramVulns::default();
+    }
+    let mut seen: HashSet<&PackageKey> = HashSet::new();
+    let packages: Vec<Package> = asked
+        .iter()
+        .map(|(_, key)| key)
+        .filter(|key| seen.insert(*key))
+        .map(|key| Package {
+            ecosystem: key.ecosystem,
+            name: key.name.clone(),
+            version: key.version.clone(),
+            source: String::new(),
+            private: false,
+        })
+        .collect();
+    let answers = ask_vulns(net, &packages);
+
+    for (scope, key) in &asked {
+        let has_cve = answers
+            .get(key)
+            .is_some_and(|answer| answer.groups().iter().any(|group| !group.cves.is_empty()));
+        if has_cve {
+            used.add(*scope, KEV);
+            used.add(*scope, EPSS);
+        }
+    }
+    let cves: std::collections::BTreeSet<String> = answers
+        .values()
+        .flat_map(|answer| answer.groups())
+        .flat_map(|group| group.cves.iter().cloned())
+        .collect();
+    let mut vulns = ProgramVulns {
+        answers,
+        ..ProgramVulns::default()
+    };
+    // 찾은 CVE가 없으면 KEV 목록을 받을 이유가 없습니다.
+    if !cves.is_empty() {
+        let cves: Vec<String> = cves.into_iter().collect();
+        vulns.kev = fetch_kev(net);
+        vulns.epss = fetch_epss(net, &cves);
+    }
+    vulns
 }
 
 // 이 장비의 항목(Config::checked_items) 가운데 프로그램이 아닌 것(도구, Claude 플러그인, 마켓플레이스, 스킬)을 점검합니다.
@@ -3740,6 +3861,7 @@ mod tests {
             ],
             Scope::Company,
             &ProgramSources::default(),
+            false,
             &mut used,
         );
         assert!(used.contains(Scope::Company, "npm"));
@@ -3747,6 +3869,32 @@ mod tests {
         assert!(!used.contains(Scope::Company, "github"));
         for source in ["npm", "endoflife", "github"] {
             assert!(!used.contains(Scope::Personal, source), "{source}");
+        }
+    }
+
+    // github-token을 썼다는 표시는 토큰 파일이 있는 실행에서 GitHub 릴리스를 읽는 줄이 있는 범위에만 합니다.
+    #[test]
+    fn token_source_is_noted_only_with_a_token_file_and_a_github_row() {
+        let row = |name: &str| ProgramVersion {
+            version: Some("1.0.0".to_string()),
+            ..ProgramVersion::new(name, ProgramStatus::Unknown)
+        };
+        // gh는 GitHub 릴리스, claude는 npm, node는 endoflife에서 읽습니다.
+        for (rows, token_file, noted) in [
+            (vec![row("gh")], true, true),
+            (vec![row("gh")], false, false),
+            (vec![row("claude"), row("node")], true, false),
+        ] {
+            let mut used = UsedSources::default();
+            note_program_sources(
+                &rows,
+                Scope::Personal,
+                &ProgramSources::default(),
+                token_file,
+                &mut used,
+            );
+            assert_eq!(used.contains(Scope::Personal, "github-token"), noted);
+            assert!(!used.contains(Scope::Company, "github-token"));
         }
     }
 
@@ -3765,6 +3913,7 @@ mod tests {
             &programs,
             Scope::Personal,
             &ProgramSources::default(),
+            false,
             &mut used,
         );
         let statuses = [
@@ -7263,6 +7412,131 @@ mod tests {
             .create()
     }
 
+    // POST /v1/querybatch의 모의 답입니다. 받은 본문을 JSON으로 읽어 차례로 담고, 질의의 차례대로 그 꾸러미 이름이
+    // found에 있으면 {"vulns":[{"id":"<번호>"},…]}를, 없으면 {}를 results에 담아 답합니다. times번 불려야 합니다.
+    fn osv_batch(
+        server: &mut mockito::Server,
+        found: &'static [(&'static str, &'static [&'static str])],
+        times: usize,
+    ) -> (Arc<Mutex<Vec<serde_json::Value>>>, mockito::Mock) {
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let mock = server
+            .mock("POST", "/v1/querybatch")
+            .with_body_from_request(move |request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                let results: Vec<serde_json::Value> = body["queries"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|query| {
+                        let name = query["package"]["name"].as_str().unwrap();
+                        match found.iter().find(|(package, _)| *package == name) {
+                            Some((_, ids)) => {
+                                let vulns: Vec<serde_json::Value> = ids
+                                    .iter()
+                                    .map(|id| serde_json::json!({ "id": id }))
+                                    .collect();
+                                serde_json::json!({ "vulns": vulns })
+                            }
+                            None => serde_json::json!({}),
+                        }
+                    })
+                    .collect();
+                seen.lock().unwrap().push(body);
+                serde_json::json!({ "results": results })
+                    .to_string()
+                    .into_bytes()
+            })
+            .expect(times)
+            .create();
+        (bodies, mock)
+    }
+
+    // 찾은 것이 없다고 답하는 묶음 조회입니다.
+    fn osv_none(server: &mut mockito::Server, times: usize) -> mockito::Mock {
+        osv_batch(server, &[], times).1
+    }
+
+    // 상세의 본문입니다. 고친 버전은 npm 꾸러미 package의 SEMVER 범위에 적고, fixed가 None이면 fixed 사건을 넣지 않습니다.
+    // id는 물은 번호와 같아야 읽은 상세입니다.
+    fn osv_detail_body(
+        id: &str,
+        package: &str,
+        severity: &str,
+        fixed: Option<&str>,
+        aliases: &[&str],
+    ) -> String {
+        let mut events = vec![serde_json::json!({ "introduced": "0" })];
+        if let Some(fixed) = fixed {
+            events.push(serde_json::json!({ "fixed": fixed }));
+        }
+        serde_json::json!({
+            "id": id,
+            "aliases": aliases,
+            "database_specific": { "severity": severity },
+            "affected": [{
+                "package": { "ecosystem": "npm", "name": package },
+                "ranges": [{ "type": "SEMVER", "events": events }]
+            }]
+        })
+        .to_string()
+    }
+
+    // GET /v1/vulns/<id>가 그 본문을 답합니다. 횟수는 걸지 않습니다.
+    fn osv_detail(
+        server: &mut mockito::Server,
+        id: &str,
+        package: &str,
+        severity: &str,
+        fixed: Option<&str>,
+        aliases: &[&str],
+    ) -> mockito::Mock {
+        server
+            .mock("GET", format!("/v1/vulns/{id}").as_str())
+            .with_body(osv_detail_body(id, package, severity, fixed, aliases))
+            .create()
+    }
+
+    // 요청 본문의 질의를 (이름, 버전)으로 꺼내 정렬한 것입니다.
+    fn asked_in(body: &serde_json::Value) -> Vec<(String, String)> {
+        let mut asked: Vec<(String, String)> = body["queries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|query| {
+                (
+                    query["package"]["name"].as_str().unwrap().to_string(),
+                    query["version"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        asked.sort();
+        asked
+    }
+
+    // id가 program.vuln:<device>/<name>인 결과입니다.
+    fn vuln_of<'a>(report: &'a Report, device: &str, name: &str) -> Option<&'a Finding> {
+        let id = format!("program.vuln:{device}/{name}");
+        report.findings.iter().find(|f| f.id == id)
+    }
+
+    // 그 장비 구역의 그 이름 줄입니다. 없으면 panic입니다.
+    fn row_of<'a>(report: &'a Report, device: &str, name: &str) -> &'a ProgramVersion {
+        section_named(report, device)
+            .programs
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("{device}에 {name} 줄이 없습니다"))
+    }
+
+    // 설치 방법과 깔린 꾸러미 이름(detail)을 정한 줄입니다. 자리는 /opt/demo-home/bin/<name>입니다.
+    fn kind_row(name: &str, version: &str, kind: InstallKind, detail: Option<&str>) -> ProgramRead {
+        let place = placed_as(&format!("/opt/demo-home/bin/{name}"), kind, detail);
+        read_row(name, read_version(version, place))
+    }
+
     // 두 장비가 같은 endoflife 제품을 물어도 요청은 한 번입니다. (cycles 맵을 함께 써서인지 조회 캐시가 막아서인지는 이 시험이 가르지 못합니다)
     // npm 이름은 장비마다 그 장비의 항목에 적은 것을 묻습니다.
     #[test]
@@ -7309,6 +7583,7 @@ mod tests {
             .with_body(r#"[{"cycle":"1","eol":"2030-01-01","latest":"1.4.0"}]"#)
             .expect(1)
             .create();
+        let osv = osv_none(&mut server, 1);
         let fx = lookup_fixture(
             &server,
             vec![
@@ -7320,7 +7595,8 @@ mod tests {
         let out = run_reading(&fx, &CheckOptions::new(), now(), &reader).unwrap();
         mini.assert();
         runtime.assert();
-        assert_eq!(lookup_sources(&out.personal), ["npm"]);
+        osv.assert();
+        assert_eq!(lookup_sources(&out.personal), ["npm", "osv"]);
         assert_eq!(lookup_sources(&out.local), ["endoflife"]);
     }
 
@@ -7382,6 +7658,7 @@ mod tests {
         let run = |npmrc: Option<&str>, times: usize| {
             let mut server = mockito::Server::new();
             let cli = npm_mock(&mut server, "@demo%2Fcli", "1.5.0", times);
+            let osv = osv_none(&mut server, times);
             let fx = lookup_fixture(
                 &server,
                 vec![sourced("demo-mini", "demo-cli", "npm:@demo/cli")],
@@ -7392,6 +7669,7 @@ mod tests {
             let reader = |_: &Target, asks: &DeviceAsks, _: &Edge| read_versions(asks, "1.2.0");
             let out = run_reading(&fx, &CheckOptions::new(), now(), &reader).unwrap();
             cli.assert();
+            osv.assert();
             out.personal
         };
         let personal = run(Some("@demo:registry=https://npm.demo.example/\n"), 0);
@@ -7402,12 +7680,12 @@ mod tests {
             latest_of(&personal, "demo-mini"),
             [("demo-cli", Some("1.5.0"))]
         );
-        assert_eq!(lookup_sources(&personal), ["npm"]);
+        assert_eq!(lookup_sources(&personal), ["npm", "osv"]);
     }
 
-    // Claude의 설치 프로그램으로 깐 claude는 GitHub 릴리스에만 묻고, 그 장비의 구분에 쓴 출처로 github가 적힙니다.
+    // Claude의 설치 프로그램으로 깐 claude의 최신은 GitHub 릴리스에만 묻고, 그 장비의 구분에 쓴 출처로 github와 osv(취약점)가 적힙니다.
     #[test]
-    fn a_claude_native_row_asks_github_only_and_notes_it() {
+    fn a_claude_native_row_asks_github_for_the_latest_and_notes_it() {
         let mut server = mockito::Server::new();
         let release = server
             .mock("GET", "/repos/anthropics/claude-code/releases/latest")
@@ -7415,15 +7693,17 @@ mod tests {
             .expect(1)
             .create();
         let npm = npm_mock(&mut server, "@anthropic-ai%2Fclaude-code", "2.1.337", 0);
+        let osv = osv_none(&mut server, 1);
         let fx = lookup_fixture(&server, vec![program_on("demo-mini", "claude")]);
         let out = check_installed(&fx, "2.1.341", InstallKind::ClaudeNative);
         release.assert();
         npm.assert();
+        osv.assert();
         assert_eq!(
             latest_of(&out.personal, "demo-mini"),
             [("claude", Some("2.1.341"))]
         );
-        assert_eq!(lookup_sources(&out.personal), ["github"]);
+        assert_eq!(lookup_sources(&out.personal), ["github", "osv"]);
     }
 
     // 다른 설치 방법의 claude는 지금처럼 npm에 묻습니다.
@@ -7463,6 +7743,1216 @@ mod tests {
         any.assert();
         assert_eq!(latest_of(&out.personal, "demo-mini"), [("claude", None)]);
         assert!(lookup_sources(&out.personal).is_empty());
+    }
+
+    // OSV로 가는 것은 물어도 되는 줄의 공개 꾸러미 이름, 생태계, 버전뿐입니다. 장비 이름과 구분도, 비공개 이름도 없습니다.
+    // 비공개 이름은 항목에 적은 읽는 곳, 코드의 표에서 온 이름, 깔린 꾸러미 이름 가운데 어디서 왔든 묻지 않습니다.
+    #[test]
+    fn the_vuln_request_carries_only_names_and_versions_that_may_go_out() {
+        let mut server = mockito::Server::new();
+        let (bodies, osv) = osv_batch(&mut server, &[], 1);
+        let mut fx = lookup_fixture(
+            &server,
+            vec![
+                sourced("demo-mini", "demo-cli", "npm:demo-pkg"),
+                sourced("demo-mini", "demo-two", "npm:demo-two-pkg"),
+                sourced("demo-mini", "demo-runtime", "endoflife:demo-runtime"),
+                sourced("demo-mini", "demo-else", "npm:demo-else-pkg"),
+                sourced("demo-mini", "demo-inner", "npm:@demo/inner"),
+                sourced("demo-mini", "demo-gone", "npm:demo-gone-pkg"),
+                sourced("demo-mini", "demo-fail", "npm:demo-fail-pkg"),
+                program_on("demo-server", "codex"),
+                sourced("demo-server", "claude", "github:anthropics/claude-code"),
+            ],
+        );
+        fx.cfg.security.private_name_patterns = vec![
+            "@demo/".to_string(),
+            "@openai/".to_string(),
+            "@anthropic-ai/".to_string(),
+        ];
+        let reader = |target: &Target, _: &DeviceAsks, _: &Edge| {
+            let rows = match target {
+                Target::Ssh { alias } if alias == "demo-mini" => vec![
+                    version_row("demo-cli", "1.2.0"),
+                    version_row("demo-two", "1.2"),
+                    version_row("demo-runtime", "1.2.0"),
+                    kind_row(
+                        "demo-else",
+                        "1.2.0",
+                        InstallKind::NpmGlobal,
+                        Some("demo-other-pkg"),
+                    ),
+                    version_row("demo-inner", "1.2.0"),
+                    absent_row("demo-gone"),
+                    failed_row("demo-fail", 1),
+                ],
+                Target::Ssh { alias } if alias == "demo-server" => vec![
+                    version_row("codex", "1.2.0"),
+                    kind_row(
+                        "claude",
+                        "2.1.337",
+                        InstallKind::NpmGlobal,
+                        Some("@anthropic-ai/claude-code"),
+                    ),
+                ],
+                _ => Vec::new(),
+            };
+            answer_with(ShellPath::Ok, Limiter::Perl, rows)
+        };
+        let out = run_reading(&fx, &CheckOptions::new(), now(), &reader).unwrap();
+        osv.assert();
+        assert_eq!(
+            bodies.lock().unwrap()[0],
+            serde_json::json!({"queries": [{"package": {"name": "demo-pkg", "ecosystem": "npm"}, "version": "1.2.0"}]})
+        );
+        assert!(lookup_sources(&out.personal).contains(&"osv"));
+        assert!(!lookup_sources(&out.local).contains(&"osv"));
+        // 묻지 않는 줄은 묻지 못한 줄이 아닙니다.
+        let rows = [
+            &section_named(&out.personal, "demo-mini").programs,
+            &section_named(&out.local, "demo-server").programs,
+        ];
+        assert_eq!(rows.map(Vec::len), [7, 2]);
+        for row in rows.into_iter().flatten() {
+            assert!(!row.vuln_missed, "{}", row.name);
+        }
+    }
+
+    // Claude의 두 배포처(GitHub 릴리스와 npm)는 서로 바꿔 적혀 있어도 npm 이름으로 묻고, 그 밖의 어긋남은 묻지 않습니다.
+    #[test]
+    fn claude_is_asked_under_its_npm_name_from_either_place() {
+        let mut server = mockito::Server::new();
+        let (bodies, osv) = osv_batch(&mut server, &[], 1);
+        let fx = lookup_fixture(
+            &server,
+            vec![
+                sourced("demo-mini", "claude", "npm:@anthropic-ai/claude-code"),
+                sourced("demo-server", "claude", "github:anthropics/claude-code"),
+                sourced("demo-mac", "demo-a", "github:anthropics/claude-code"),
+                sourced("demo-mac", "demo-b", "npm:demo-pkg"),
+            ],
+        );
+        let reader = |target: &Target, _: &DeviceAsks, _: &Edge| {
+            let rows = match target {
+                Target::Ssh { alias } if alias == "demo-mini" => {
+                    vec![kind_row(
+                        "claude",
+                        "2.1.341",
+                        InstallKind::ClaudeNative,
+                        None,
+                    )]
+                }
+                Target::Ssh { alias } if alias == "demo-server" => vec![kind_row(
+                    "claude",
+                    "2.1.337",
+                    InstallKind::NpmGlobal,
+                    Some("@anthropic-ai/claude-code"),
+                )],
+                _ => vec![
+                    kind_row("demo-a", "1.2.0", InstallKind::NpmGlobal, Some("demo-pkg")),
+                    kind_row("demo-b", "1.2.0", InstallKind::ClaudeNative, None),
+                ],
+            };
+            answer_with(ShellPath::Ok, Limiter::Perl, rows)
+        };
+        let out = run_reading(&fx, &CheckOptions::new(), now(), &reader).unwrap();
+        osv.assert();
+        assert_eq!(
+            asked_in(&bodies.lock().unwrap()[0]),
+            ["2.1.337", "2.1.341"]
+                .map(|version| ("@anthropic-ai/claude-code".to_string(), version.to_string()))
+        );
+        for report in [&out.personal, &out.local] {
+            assert!(lookup_sources(report).contains(&"osv"));
+        }
+        for (report, device, name) in [
+            (&out.personal, "demo-mini", "claude"),
+            (&out.local, "demo-server", "claude"),
+            (&out.personal, "demo-mac", "demo-a"),
+            (&out.personal, "demo-mac", "demo-b"),
+        ] {
+            assert!(!row_of(report, device, name).vuln_missed, "{device}/{name}");
+        }
+    }
+
+    // 두 장비가 같은 (이름, 버전)을 깔았으면 질의는 하나이고 결과는 장비마다 그 구분의 보고서에 있습니다.
+    // 번호 목록은 캐시가 살아 있어도 점검마다 새로 묻습니다.
+    #[test]
+    fn two_devices_share_one_query_and_ids_are_asked_again_while_the_cache_is_fresh() {
+        let mut server = mockito::Server::new();
+        let npm = npm_mock(&mut server, "demo-pkg", "1.2.0", 1);
+        let (bodies, osv) = osv_batch(&mut server, &[("demo-pkg", &["GHSA-demo-0001"])], 2);
+        osv_detail(
+            &mut server,
+            "GHSA-demo-0001",
+            "demo-pkg",
+            "HIGH",
+            Some("1.2.1"),
+            &[],
+        );
+        let fx = lookup_fixture(
+            &server,
+            vec![
+                sourced("demo-mini", "demo-cli", "npm:demo-pkg"),
+                sourced("demo-server", "demo-cli", "npm:demo-pkg"),
+            ],
+        );
+        let reader = |_: &Target, asks: &DeviceAsks, _: &Edge| read_versions(asks, "1.2.0");
+        for run in 1..=2 {
+            let out = run_reading(&fx, &CheckOptions::new(), now(), &reader).unwrap();
+            let bodies = bodies.lock().unwrap();
+            assert_eq!(bodies.len(), run);
+            assert_eq!(
+                asked_in(&bodies[run - 1]),
+                [("demo-pkg".to_string(), "1.2.0".to_string())]
+            );
+            for (report, device, scope) in [
+                (&out.personal, "demo-mini", Scope::Personal),
+                (&out.local, "demo-server", Scope::Company),
+            ] {
+                let found = vuln_of(report, device, "demo-cli").expect(device);
+                assert_eq!(
+                    (found.scope, found.severity, found.title.as_str()),
+                    (
+                        scope,
+                        Severity::High,
+                        "demo-cli 1.2.0에 알려진 취약점 1개 (고친 버전 1.2.1)"
+                    )
+                );
+                // 취약점 결과는 줄의 상태를 바꾸지 않습니다. 설치와 최신이 같아 최신입니다.
+                let row = row_of(report, device, "demo-cli");
+                assert_eq!(
+                    (row.status, row.vuln_missed),
+                    (ProgramStatus::Latest, false)
+                );
+                assert_eq!(lookup_sources(report), ["npm", "osv"]);
+            }
+            assert!(vuln_of(&out.personal, "demo-server", "demo-cli").is_none());
+            assert!(vuln_of(&out.local, "demo-mini", "demo-cli").is_none());
+        }
+        npm.assert();
+        osv.assert();
+    }
+
+    // 물을 줄이 없으면 OSV에 요청하지 않고, 쓴 출처로도 적지 않습니다.
+    #[test]
+    fn a_device_with_nothing_to_ask_sends_no_vuln_request() {
+        let mut server = mockito::Server::new();
+        let post = server
+            .mock("POST", mockito::Matcher::Any)
+            .expect(0)
+            .create();
+        let fx = lookup_fixture(
+            &server,
+            vec![
+                sourced("demo-mini", "demo-runtime", "endoflife:demo-runtime"),
+                sourced("demo-server", "demo-tool", "github:demo/tool"),
+            ],
+        );
+        let reader = |_: &Target, asks: &DeviceAsks, _: &Edge| read_versions(asks, "1.2.0");
+        let out = run_reading(&fx, &CheckOptions::new(), now(), &reader).unwrap();
+        post.assert();
+        for (report, file) in [
+            (&out.personal, ReportFile::Personal),
+            (&out.local, ReportFile::Local),
+        ] {
+            assert!(!lookup_sources(report).contains(&"osv"));
+            assert!(
+                !report
+                    .findings
+                    .iter()
+                    .any(|f| f.id.starts_with("program.vuln:") || f.id == "lookup.failed:osv"),
+                "{:?}",
+                report.findings
+            );
+            assert!(!report_text(&fx, file).contains("vulnMissed"));
+        }
+    }
+
+    // 답을 다 읽지 못한 줄에는 까닭이 무엇이든 표시(vuln_missed)가 붙고, 오프라인이 아니면 lookup.failed:osv도 나옵니다.
+    // 다 읽은 답(있음, 없음)에는 둘 다 없습니다.
+    #[test]
+    fn an_answer_not_fully_read_marks_the_row_and_never_reads_as_clean() {
+        type Mocks = fn(&mut mockito::Server) -> Vec<mockito::Mock>;
+        // (경우, 모의 답, 옵션, (줄의 표시, 결과가 있음, lookup.failed:osv가 있음))입니다.
+        type Case = (&'static str, Mocks, CheckOptions, (bool, bool, bool));
+        fn detail(server: &mut mockito::Server) -> mockito::Mock {
+            osv_detail(
+                server,
+                "GHSA-demo-0001",
+                "demo-pkg",
+                "HIGH",
+                Some("1.2.1"),
+                &[],
+            )
+        }
+        fn batch(server: &mut mockito::Server, body: &str) -> mockito::Mock {
+            server
+                .mock("POST", "/v1/querybatch")
+                .with_body(body)
+                .expect(1)
+                .create()
+        }
+        fn no_post(server: &mut mockito::Server) -> mockito::Mock {
+            server
+                .mock("POST", mockito::Matcher::Any)
+                .expect(0)
+                .create()
+        }
+        fn found(server: &mut mockito::Server) -> mockito::Mock {
+            osv_batch(server, &[("demo-pkg", &["GHSA-demo-0001"])], 1).1
+        }
+        let expired = CheckOptions {
+            deadline: Duration::ZERO,
+            ..CheckOptions::new()
+        };
+        let cases: Vec<Case> = vec![
+            (
+                "묶음 실패",
+                |s| {
+                    vec![
+                        s.mock("POST", "/v1/querybatch")
+                            .with_status(500)
+                            .expect(1)
+                            .create(),
+                    ]
+                },
+                CheckOptions::new(),
+                (true, false, true),
+            ),
+            ("시한", |s| vec![no_post(s)], expired, (true, false, true)),
+            (
+                "상세 실패",
+                |s| {
+                    let failing = s
+                        .mock("GET", "/v1/vulns/GHSA-demo-0001")
+                        .with_status(500)
+                        .expect(1)
+                        .create();
+                    vec![found(s), failing]
+                },
+                CheckOptions::new(),
+                (true, true, true),
+            ),
+            (
+                "잘린 답",
+                |s| {
+                    let body = r#"{"results":[{"vulns":[{"id":"GHSA-demo-0001"}],"next_page_token":"t"}]}"#;
+                    vec![batch(s, body), detail(s)]
+                },
+                CheckOptions::new(),
+                (true, true, true),
+            ),
+            (
+                "버린 번호",
+                |s| {
+                    let body =
+                        r#"{"results":[{"vulns":[{"id":"GHSA-demo-0001"},{"id":"bad id"}]}]}"#;
+                    vec![batch(s, body), detail(s)]
+                },
+                CheckOptions::new(),
+                (true, true, true),
+            ),
+            (
+                "오프라인",
+                |s| vec![no_post(s)],
+                with_device(),
+                (true, false, false),
+            ),
+            (
+                "있음",
+                |s| vec![found(s), detail(s)],
+                CheckOptions::new(),
+                (false, true, false),
+            ),
+            (
+                "없음",
+                |s| vec![osv_none(s, 1)],
+                CheckOptions::new(),
+                (false, false, false),
+            ),
+        ];
+        for (case, prepare, opts, wanted) in cases {
+            let mut server = mockito::Server::new();
+            let mocks = prepare(&mut server);
+            let fx = lookup_fixture(
+                &server,
+                vec![sourced("demo-mac", "demo-cli", "npm:demo-pkg")],
+            );
+            let reader = |_: &Target, asks: &DeviceAsks, _: &Edge| read_versions(asks, "1.2.0");
+            let out = run_reading(&fx, &opts, now(), &reader).unwrap();
+            for mock in &mocks {
+                mock.assert();
+            }
+            let failed = lookup_failures(&out.personal)
+                .iter()
+                .any(|(id, _)| *id == "lookup.failed:osv");
+            assert_eq!(
+                (
+                    row_of(&out.personal, "demo-mac", "demo-cli").vuln_missed,
+                    vuln_of(&out.personal, "demo-mac", "demo-cli").is_some(),
+                    failed
+                ),
+                wanted,
+                "{case}"
+            );
+            assert!(lookup_sources(&out.personal).contains(&"osv"), "{case}");
+            if case == "시한" {
+                let osv = out.personal.lookups.iter().find(|l| l.source == "osv");
+                assert_eq!(
+                    osv.unwrap().error.as_deref(),
+                    Some("시간 제한으로 생략"),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    // 오프라인 점검은 묻지 않고 나이를 가리지 않은 지난 캐시로 결과를 짓되, 묻지 못한 것이라 표시를 붙입니다.
+    #[test]
+    fn an_offline_check_reads_vulns_from_the_past_cache_and_marks_the_row() {
+        let mut server = mockito::Server::new();
+        let get = server.mock("GET", mockito::Matcher::Any).expect(0).create();
+        let post = server
+            .mock("POST", mockito::Matcher::Any)
+            .expect(0)
+            .create();
+        let fx = lookup_fixture(
+            &server,
+            vec![sourced("demo-mac", "demo-cli", "npm:demo-pkg")],
+        );
+        let past = Cache::new(fx.data.join("cache"), now() - chrono::Duration::days(3));
+        past.put("osv/q/npm/demo-pkg@1.2.0", r#"["GHSA-demo-0001"]"#)
+            .unwrap();
+        past.put(
+            "osv/v/GHSA-demo-0001",
+            &osv_detail_body("GHSA-demo-0001", "demo-pkg", "HIGH", Some("1.2.1"), &[]),
+        )
+        .unwrap();
+        let reader = |_: &Target, asks: &DeviceAsks, _: &Edge| read_versions(asks, "1.2.0");
+        let out = run_reading(&fx, &with_device(), now(), &reader).unwrap();
+        get.assert();
+        post.assert();
+        let found = vuln_of(&out.personal, "demo-mac", "demo-cli").expect("program.vuln");
+        assert_eq!(
+            found.title,
+            "demo-cli 1.2.0에 알려진 취약점 1개 (고친 버전 1.2.1)"
+        );
+        assert!(row_of(&out.personal, "demo-mac", "demo-cli").vuln_missed);
+        assert!(lookup_failures(&out.personal).is_empty());
+        assert!(lookup_sources(&out.personal).contains(&"osv"));
+    }
+
+    // OSV만 실패하면 묻던 줄이 있는 구분마다 조회 실패가 나오고, 최신은 그대로 읽힙니다.
+    #[test]
+    fn osv_failing_alone_is_told_in_each_scope_and_the_latest_is_still_read() {
+        let mut server = mockito::Server::new();
+        let mini = npm_mock(&mut server, "demo-mini-pkg", "1.5.0", 1);
+        let srv = npm_mock(&mut server, "demo-server-pkg", "1.5.0", 1);
+        let osv = server
+            .mock("POST", "/v1/querybatch")
+            .with_status(500)
+            .expect(1)
+            .create();
+        let fx = lookup_fixture(
+            &server,
+            vec![
+                sourced("demo-mini", "demo-cli", "npm:demo-mini-pkg"),
+                sourced("demo-server", "demo-cli", "npm:demo-server-pkg"),
+            ],
+        );
+        let reader = |_: &Target, asks: &DeviceAsks, _: &Edge| read_versions(asks, "1.2.0");
+        let out = run_reading(&fx, &CheckOptions::new(), now(), &reader).unwrap();
+        for mock in [&mini, &srv, &osv] {
+            mock.assert();
+        }
+        assert_eq!(
+            lookup_warnings(&out),
+            ["경고: 공개 정보 조회 실패 (osv): 응답 오류 (500)"]
+        );
+        for (report, device) in [(&out.personal, "demo-mini"), (&out.local, "demo-server")] {
+            let ids: Vec<&str> = lookup_failures(report).iter().map(|(id, _)| *id).collect();
+            assert_eq!(ids, ["lookup.failed:osv"]);
+            assert_eq!(lookup_sources(report), ["npm", "osv"]);
+            assert_eq!(latest_of(report, device), [("demo-cli", Some("1.5.0"))]);
+            assert!(row_of(report, device, "demo-cli").vuln_missed);
+            assert!(vuln_of(report, device, "demo-cli").is_none());
+        }
+    }
+
+    // kev와 epss는 CVE를 찾은 줄이 있는 구분에만 쓴 출처로 적습니다.
+    #[test]
+    fn kev_and_epss_are_noted_only_in_the_scope_that_found_a_cve() {
+        let mut server = mockito::Server::new();
+        let (_bodies, osv) = osv_batch(
+            &mut server,
+            &[
+                ("demo-mini-pkg", &["GHSA-demo-0001"]),
+                ("demo-server-pkg", &["GHSA-demo-0002"]),
+            ],
+            1,
+        );
+        osv_detail(
+            &mut server,
+            "GHSA-demo-0001",
+            "demo-mini-pkg",
+            "MODERATE",
+            Some("1.2.1"),
+            &["CVE-2099-0001"],
+        );
+        osv_detail(
+            &mut server,
+            "GHSA-demo-0002",
+            "demo-server-pkg",
+            "HIGH",
+            None,
+            &[],
+        );
+        let kev = server
+            .mock("GET", "/kev.json")
+            .with_body(r#"{"vulnerabilities":[{"cveID":"CVE-2099-0001"}]}"#)
+            .expect(1)
+            .create();
+        let epss = server
+            .mock("GET", "/epss")
+            .match_query(mockito::Matcher::Any)
+            .with_body(r#"{"data":[{"cve":"CVE-2099-0001","epss":"0.01"}]}"#)
+            .expect(1)
+            .create();
+        let mut fx = lookup_fixture(
+            &server,
+            vec![
+                sourced("demo-mini", "demo-cli", "npm:demo-mini-pkg"),
+                sourced("demo-server", "demo-cli", "npm:demo-server-pkg"),
+            ],
+        );
+        fx.cfg.sources = crate::config::Sources {
+            kev: format!("{}/kev.json", server.url()),
+            epss: format!("{}/epss", server.url()),
+            ..sources_at(&server.url())
+        };
+        let reader = |_: &Target, asks: &DeviceAsks, _: &Edge| read_versions(asks, "1.2.0");
+        let out = run_reading(&fx, &CheckOptions::new(), now(), &reader).unwrap();
+        for mock in [&osv, &kev, &epss] {
+            mock.assert();
+        }
+        let mini = vuln_of(&out.personal, "demo-mini", "demo-cli").expect("demo-mini");
+        assert_eq!(
+            (mini.severity, mini.title.as_str()),
+            (
+                Severity::Urgent,
+                "demo-cli 1.2.0에 알려진 취약점 1개 (고친 버전 1.2.1)"
+            )
+        );
+        let srv = vuln_of(&out.local, "demo-server", "demo-cli").expect("demo-server");
+        assert_eq!(
+            (srv.severity, srv.title.as_str()),
+            (
+                Severity::High,
+                "demo-cli 1.2.0에 알려진 취약점 1개 (고친 버전이 없는 것 1개)"
+            )
+        );
+        for source in ["osv", "kev", "epss"] {
+            assert!(
+                lookup_sources(&out.personal).contains(&source),
+                "{source}: {:?}",
+                out.personal.lookups
+            );
+            assert_eq!(
+                lookup_sources(&out.local).contains(&source),
+                source == "osv",
+                "{source}: {:?}",
+                out.local.lookups
+            );
+        }
+    }
+
+    // KEV나 EPSS만 닿지 않아도 결과는 OSV의 심각도로 나오고, 닫힌 출처 하나만 조회 실패로 알립니다.
+    #[test]
+    fn a_closed_kev_keeps_the_finding_and_reports_the_lookup() {
+        // (KEV의 상태와 본문, EPSS의 상태와 본문, 닫힌 출처)입니다.
+        for (kev_answer, epss_answer, closed) in [
+            (
+                (500, ""),
+                (200, r#"{"data":[{"cve":"CVE-2099-0001","epss":"0.01"}]}"#),
+                "kev",
+            ),
+            ((200, r#"{"vulnerabilities":[]}"#), (500, ""), "epss"),
+        ] {
+            let mut server = mockito::Server::new();
+            let npm = npm_mock(&mut server, "demo-pkg", "1.2.0", 1);
+            let (_bodies, osv) = osv_batch(&mut server, &[("demo-pkg", &["GHSA-demo-0001"])], 1);
+            osv_detail(
+                &mut server,
+                "GHSA-demo-0001",
+                "demo-pkg",
+                "HIGH",
+                Some("1.2.1"),
+                &["CVE-2099-0001"],
+            );
+            let kev = server
+                .mock("GET", "/kev.json")
+                .with_status(kev_answer.0)
+                .with_body(kev_answer.1)
+                .expect(1)
+                .create();
+            let epss = server
+                .mock("GET", "/epss")
+                .match_query(mockito::Matcher::Any)
+                .with_status(epss_answer.0)
+                .with_body(epss_answer.1)
+                .expect(1)
+                .create();
+            let mut fx = lookup_fixture(
+                &server,
+                vec![sourced("demo-mac", "demo-cli", "npm:demo-pkg")],
+            );
+            fx.cfg.sources = crate::config::Sources {
+                kev: format!("{}/kev.json", server.url()),
+                epss: format!("{}/epss", server.url()),
+                ..sources_at(&server.url())
+            };
+            let reader = |_: &Target, asks: &DeviceAsks, _: &Edge| read_versions(asks, "1.2.0");
+            let out = run_reading(&fx, &CheckOptions::new(), now(), &reader).unwrap();
+            for mock in [&npm, &osv, &kev, &epss] {
+                mock.assert();
+            }
+            // 결과는 그대로 나오고 등급은 OSV의 심각도(HIGH)로 정해집니다.
+            let found = vuln_of(&out.personal, "demo-mac", "demo-cli").expect(closed);
+            assert_eq!(
+                (found.severity, found.title.as_str()),
+                (
+                    Severity::High,
+                    "demo-cli 1.2.0에 알려진 취약점 1개 (고친 버전 1.2.1)"
+                ),
+                "{closed}"
+            );
+            // KEV나 EPSS의 실패는 줄에 표시를 붙이지 않습니다.
+            assert!(
+                !row_of(&out.personal, "demo-mac", "demo-cli").vuln_missed,
+                "{closed}"
+            );
+            // 조회 실패는 그 줄이 있는 구분(개인)에 닫힌 출처 하나만 나옵니다.
+            let ids: Vec<&str> = lookup_failures(&out.personal)
+                .iter()
+                .map(|(id, _)| *id)
+                .collect();
+            assert_eq!(ids, [format!("lookup.failed:{closed}")], "{closed}");
+            assert!(lookup_failures(&out.local).is_empty(), "{closed}");
+            assert_eq!(
+                lookup_sources(&out.personal),
+                ["npm", "osv", "kev", "epss"],
+                "{closed}"
+            );
+            let record = out
+                .personal
+                .lookups
+                .iter()
+                .find(|l| l.source == closed)
+                .expect(closed);
+            assert_eq!(
+                (record.ok, record.error.as_deref()),
+                (false, Some("응답 오류 (500)")),
+                "{closed}"
+            );
+        }
+    }
+
+    // 최신을 읽은 뒤 취약점을 묻기 전에 시한이 지난 점검입니다. 최신은 그대로이고 묻는 줄에 표시가 붙습니다.
+    // (시한은 조회 단계에 하나뿐이라, 최신은 살아 있는 캐시로 읽히게 두고 시한을 0으로 줍니다)
+    #[test]
+    fn a_deadline_that_passed_before_the_vuln_lookup_marks_the_rows() {
+        let mut server = mockito::Server::new();
+        let get = server.mock("GET", mockito::Matcher::Any).expect(0).create();
+        let post = server
+            .mock("POST", mockito::Matcher::Any)
+            .expect(0)
+            .create();
+        let fx = lookup_fixture(
+            &server,
+            vec![sourced("demo-mac", "demo-cli", "npm:demo-pkg")],
+        );
+        Cache::new(fx.data.join("cache"), now())
+            .put("npm/demo-pkg", r#"{"version":"1.5.0"}"#)
+            .unwrap();
+        let opts = CheckOptions {
+            deadline: Duration::ZERO,
+            ..CheckOptions::new()
+        };
+        let reader = |_: &Target, asks: &DeviceAsks, _: &Edge| read_versions(asks, "1.2.0");
+        let out = run_reading(&fx, &opts, now(), &reader).unwrap();
+        get.assert();
+        post.assert();
+        // 이미 읽은 최신은 그대로입니다. 설치(1.2.0)가 더 낮아 다시 묻지도 않습니다.
+        assert_eq!(
+            latest_of(&out.personal, "demo-mac"),
+            [("demo-cli", Some("1.5.0"))]
+        );
+        let npm = out
+            .personal
+            .lookups
+            .iter()
+            .find(|l| l.source == "npm")
+            .expect("npm 기록");
+        assert!(npm.ok && npm.cached, "{npm:?}");
+        // 묻지 못한 줄에는 표시가 붙고 결과는 없습니다.
+        assert!(row_of(&out.personal, "demo-mac", "demo-cli").vuln_missed);
+        assert!(vuln_of(&out.personal, "demo-mac", "demo-cli").is_none());
+        assert_eq!(lookup_sources(&out.personal), ["npm", "osv"]);
+        let osv = out
+            .personal
+            .lookups
+            .iter()
+            .find(|l| l.source == "osv")
+            .expect("osv 기록");
+        assert_eq!(
+            (osv.ok, osv.error.as_deref()),
+            (false, Some("시간 제한으로 생략"))
+        );
+        let ids: Vec<&str> = lookup_failures(&out.personal)
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(ids, ["lookup.failed:osv"]);
+    }
+
+    // 프로젝트의 취약점과 프로그램의 취약점을 한 점검에서 함께 물어도, 프로젝트의 결과는 프로그램 항목이 없을 때와 글자까지 같습니다.
+    #[test]
+    fn project_findings_do_not_change_when_programs_are_asked_too() {
+        // 회사 프로젝트 svc와 주어진 프로그램 항목으로 점검한 회사 보고서입니다. fails가 참이면 프로그램 쪽 묶음 요청만 500입니다.
+        let check = |items: Vec<ItemConfig>, fails: bool| {
+            let mut server = mockito::Server::new();
+            let mut posts = Vec::new();
+            if fails {
+                // osv_batch는 실패를 답하지 못해, 같은 주소의 두 요청을 본문으로 갈라 여기서 짓습니다.
+                posts.push(
+                    server
+                        .mock("POST", "/v1/querybatch")
+                        .match_body(mockito::Matcher::Regex("lodash".into()))
+                        .with_body(r#"{"results":[{"vulns":[{"id":"GHSA-demo-0001"}]}]}"#)
+                        .expect(1)
+                        .create(),
+                );
+                posts.push(
+                    server
+                        .mock("POST", "/v1/querybatch")
+                        .match_body(mockito::Matcher::Regex("demo-pkg".into()))
+                        .with_status(500)
+                        .expect(1)
+                        .create(),
+                );
+            } else {
+                // 프로젝트 쪽 요청이 한 번 오고, 프로그램 항목이 있으면 프로그램 쪽 요청이 한 번 더 옵니다.
+                let times = 1 + usize::from(!items.is_empty());
+                posts.push(
+                    osv_batch(
+                        &mut server,
+                        &[
+                            ("lodash", &["GHSA-demo-0001"]),
+                            ("demo-pkg", &["GHSA-demo-0002"]),
+                        ],
+                        times,
+                    )
+                    .1,
+                );
+            }
+            osv_detail(
+                &mut server,
+                "GHSA-demo-0001",
+                "lodash",
+                "HIGH",
+                Some("4.17.21"),
+                &["CVE-2099-0001"],
+            );
+            osv_detail(
+                &mut server,
+                "GHSA-demo-0002",
+                "demo-pkg",
+                "HIGH",
+                Some("1.2.1"),
+                &["CVE-2099-0002"],
+            );
+            // KEV 목록에는 프로그램 쪽의 CVE만 있고, EPSS에는 점수가 없습니다.
+            server
+                .mock("GET", "/kev.json")
+                .with_body(r#"{"vulnerabilities":[{"cveID":"CVE-2099-0002"}]}"#)
+                .create();
+            server
+                .mock("GET", "/epss")
+                .match_query(mockito::Matcher::Any)
+                .with_body(r#"{"data":[]}"#)
+                .create();
+            let mut fx = lookup_fixture(&server, items);
+            add_company_project(&mut fx);
+            fx.cfg.sources = crate::config::Sources {
+                kev: format!("{}/kev.json", server.url()),
+                epss: format!("{}/epss", server.url()),
+                ..sources_at(&server.url())
+            };
+            let reader = |_: &Target, asks: &DeviceAsks, _: &Edge| read_versions(asks, "1.2.0");
+            let out = run_reading(&fx, &CheckOptions::new(), now(), &reader).unwrap();
+            for post in &posts {
+                post.assert();
+            }
+            out.local
+        };
+        // 견주는 것은 vuln.package: 결과의 여섯 칸뿐입니다.
+        let pinned = |report: &Report| -> Vec<_> {
+            report
+                .findings
+                .iter()
+                .filter(|f| f.id.starts_with("vuln.package:"))
+                .map(|f| {
+                    (
+                        f.id.clone(),
+                        f.severity,
+                        f.title.clone(),
+                        f.evidence.clone(),
+                        f.suggestion.clone(),
+                        f.fix.clone(),
+                    )
+                })
+                .collect()
+        };
+        let item = || vec![sourced("demo-server", "demo-cli", "npm:demo-pkg")];
+
+        // 바탕: 프로그램 항목이 없는 점검입니다. 견줌이 비지 않게 결과 하나와 그 등급을 먼저 봅니다.
+        let wanted = pinned(&check(Vec::new(), false));
+        assert_eq!(wanted.len(), 1, "{wanted:?}");
+        assert_eq!(
+            (wanted[0].0.as_str(), wanted[0].1),
+            ("vuln.package:svc/npm/lodash@4.17.20", Severity::High)
+        );
+
+        // 프로그램 쪽에만 KEV에 오른 CVE가 있는 점검입니다. 프로그램의 결과는 긴급이고 프로젝트의 결과는 바탕과 같습니다.
+        let with_kev = check(item(), false);
+        let found = vuln_of(&with_kev, "demo-server", "demo-cli").expect("program.vuln");
+        assert_eq!(found.severity, Severity::Urgent);
+        assert!(!row_of(&with_kev, "demo-server", "demo-cli").vuln_missed);
+        assert_eq!(pinned(&with_kev), wanted);
+
+        // 프로그램 쪽 묶음 요청만 실패한 점검입니다. 그 줄에 표시가 붙고 프로젝트의 결과는 바탕과 같습니다.
+        let failed = check(item(), true);
+        assert!(row_of(&failed, "demo-server", "demo-cli").vuln_missed);
+        assert!(vuln_of(&failed, "demo-server", "demo-cli").is_none());
+        assert!(
+            lookup_failures(&failed)
+                .iter()
+                .any(|(id, _)| *id == "lookup.failed:osv")
+        );
+        assert_eq!(pinned(&failed), wanted);
+    }
+
+    // 설정 파일의 자리를 데이터 폴더 밖(Fixture::config_path)으로 준 점검입니다. 토큰 파일은 그 옆에서 찾습니다.
+    fn run_beside(fx: &Fixture, opts: &CheckOptions) -> CheckOutcome {
+        let reader = |_: &Target, asks: &DeviceAsks, _: &Edge| read_versions(asks, "1.0.0");
+        retry_while_busy(|| {
+            run_check_reading(
+                || Ok(fx.cfg.clone()),
+                &fx.config_path(),
+                &fx.data,
+                &fx.home,
+                opts,
+                now(),
+                &reader,
+            )
+        })
+        .unwrap()
+    }
+
+    // 그 설정 파일 옆에 권한이 mode인 토큰 파일을 둡니다.
+    fn put_token(fx: &Fixture, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = crate::net::token::beside(&fx.config_path());
+        std::fs::write(&path, "demo-token-1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path
+    }
+
+    // 그 저장소의 최신 릴리스(v1.5.0)를 답하는 모의 답입니다. signed면 토큰 머리가 있는 물음만, 아니면 머리가 없는 물음만 받습니다.
+    fn release_mock(
+        server: &mut mockito::Server,
+        repo: &str,
+        signed: bool,
+        (status, header): (usize, Option<(&str, &str)>),
+        times: usize,
+    ) -> mockito::Mock {
+        let login = if signed {
+            mockito::Matcher::Exact("Bearer demo-token-1".to_string())
+        } else {
+            mockito::Matcher::Missing
+        };
+        let mut mock = server
+            .mock("GET", format!("/repos/{repo}/releases/latest").as_str())
+            .match_header("authorization", login)
+            .with_status(status)
+            .with_body(r#"{"tag_name":"v1.5.0"}"#)
+            .expect(times);
+        if let Some((name, value)) = header {
+            mock = mock.with_header(name, value);
+        }
+        mock.create()
+    }
+
+    // 경고 가운데 "경고: 공개 정보 조회 실패"로 시작하는 것입니다.
+    fn lookup_warnings(out: &CheckOutcome) -> Vec<&str> {
+        out.warnings
+            .iter()
+            .map(String::as_str)
+            .filter(|w| w.starts_with("경고: 공개 정보 조회 실패"))
+            .collect()
+    }
+
+    // id가 "lookup.failed:"로 시작하는 결과의 (id, 증거)입니다.
+    fn lookup_failures(report: &Report) -> Vec<(&str, &[String])> {
+        report
+            .findings
+            .iter()
+            .filter(|f| f.id.starts_with("lookup.failed:"))
+            .map(|f| (f.id.as_str(), f.evidence.as_slice()))
+            .collect()
+    }
+
+    // 토큰의 값과 파일의 경로는 보고서, 경고, 데이터 폴더의 어떤 파일(이름과 내용)에도 없습니다.
+    fn assert_token_is_nowhere(fx: &Fixture, out: &CheckOutcome, token_path: &Path) {
+        // (곳의 종류, 그 곳의 글)입니다. 떨어질 때는 종류만 찍습니다.
+        let mut places = vec![("점검의 결과", format!("{out:?}"))];
+        for (name, _, bytes) in snapshot(&fx.data) {
+            places.push(("데이터 폴더의 파일 이름", name));
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            places.push(("데이터 폴더의 파일 내용", text));
+        }
+        let path = token_path.to_str().unwrap();
+        for (kind, text) in &places {
+            assert!(!text.contains("demo-token"), "토큰의 값이 나온 곳: {kind}");
+            assert!(!text.contains(path), "토큰 파일의 경로가 나온 곳: {kind}");
+        }
+    }
+
+    // 토큰이 받아들여졌는지, 거절됐는지, 파일을 쓰지 못했는지가 조회 기록, 터미널, 경고, 결과에 나옵니다.
+    #[test]
+    fn token_row_says_what_became_of_the_token() {
+        // (권한, 머리 있는 물음의 답, 머리 있는 횟수, 머리 없는 횟수, github-token의 실패 글)
+        type Row<'a> = (
+            u32,
+            (usize, Option<(&'a str, &'a str)>),
+            usize,
+            usize,
+            Option<&'a str>,
+        );
+        let rows: [Row; 5] = [
+            (0o600, (200, None), 1, 0, None),
+            (0o600, (401, None), 1, 1, Some("토큰이 거절됨")),
+            (0o600, (403, None), 1, 1, Some("토큰으로 읽지 못함 (403)")),
+            (
+                0o600,
+                (200, Some(("x-oauth-scopes", "repo"))),
+                1,
+                0,
+                Some("권한이 있는 토큰임"),
+            ),
+            (
+                0o644,
+                (200, None),
+                0,
+                1,
+                Some("토큰 파일을 쓰지 않음 (권한이 넓음)"),
+            ),
+        ];
+        for (mode, answer, signed_times, plain_times, why) in rows {
+            let mut server = mockito::Server::new();
+            let signed = release_mock(&mut server, "demo/tool", true, answer, signed_times);
+            let plain = release_mock(&mut server, "demo/tool", false, (200, None), plain_times);
+            let fx = lookup_fixture(
+                &server,
+                vec![sourced("demo-mini", "demo-tool", "github:demo/tool")],
+            );
+            let token_path = put_token(&fx, mode);
+            let _origin = crate::net::http::test_origin(&server.url());
+            let out = run_beside(&fx, &CheckOptions::new());
+            signed.assert();
+            plain.assert();
+            assert_eq!(
+                latest_of(&out.personal, "demo-mini"),
+                [("demo-tool", Some("1.5.0"))]
+            );
+            // 두 기록의 차례는 보지 않습니다.
+            let mut sources = lookup_sources(&out.personal);
+            sources.sort();
+            assert_eq!(sources, ["github", "github-token"]);
+            let of = |name: &str| {
+                out.personal
+                    .lookups
+                    .iter()
+                    .find(|l| l.source == name)
+                    .unwrap()
+            };
+            assert!(of("github").ok);
+            assert_eq!(
+                (of("github-token").ok, of("github-token").error.as_deref()),
+                (why.is_none(), why)
+            );
+            // 터미널의 `조회:` 줄, 경고, 결과입니다.
+            let text = crate::output::render_text(&out.personal, now());
+            let word = if why.is_none() {
+                "github-token ok"
+            } else {
+                "github-token 실패"
+            };
+            assert!(
+                text.lines()
+                    .any(|l| l.starts_with("조회: ") && l.contains(word)),
+                "{text}"
+            );
+            match why {
+                None => assert!(
+                    lookup_warnings(&out).is_empty() && lookup_failures(&out.personal).is_empty()
+                ),
+                Some(why) => {
+                    assert_eq!(
+                        lookup_warnings(&out),
+                        [format!("경고: 공개 정보 조회 실패 (github-token): {why}")]
+                    );
+                    let evidence = [format!("github-token: {why}")];
+                    assert_eq!(
+                        lookup_failures(&out.personal),
+                        [("lookup.failed:github-token", evidence.as_slice())]
+                    );
+                }
+            }
+            // GitHub 프로그램은 개인 장비에만 있으므로 회사 보고서에는 없습니다.
+            assert!(out.local.lookups.is_empty() && lookup_failures(&out.local).is_empty());
+            assert_token_is_nowhere(&fx, &out, &token_path);
+        }
+    }
+
+    // GitHub에서 읽는 줄이 두 범위에 있으면 토큰 파일의 실패도 두 보고서에 하나씩 나옵니다. 경고는 한 줄입니다.
+    #[test]
+    fn token_failure_is_told_in_every_scope_that_reads_github() {
+        let mut server = mockito::Server::new();
+        let tool = release_mock(&mut server, "demo/tool", false, (200, None), 1);
+        let other = release_mock(&mut server, "demo/other", false, (200, None), 1);
+        let fx = lookup_fixture(
+            &server,
+            vec![
+                sourced("demo-mini", "demo-tool", "github:demo/tool"),
+                sourced("demo-server", "demo-tool", "github:demo/other"),
+            ],
+        );
+        put_token(&fx, 0o644);
+        let out = run_beside(&fx, &CheckOptions::new());
+        tool.assert();
+        other.assert();
+        for report in [&out.personal, &out.local] {
+            let ids: Vec<&str> = lookup_failures(report).iter().map(|(id, _)| *id).collect();
+            assert_eq!(ids, ["lookup.failed:github-token"]);
+        }
+        assert_eq!(
+            lookup_warnings(&out),
+            ["경고: 공개 정보 조회 실패 (github-token): 토큰 파일을 쓰지 않음 (권한이 넓음)"]
+        );
+    }
+
+    // 답이 모두 24시간 캐시에서 왔으면 토큰을 쓰지 않았으므로 github-token은 나오지 않습니다.
+    #[test]
+    fn token_is_not_named_when_every_answer_came_from_the_cache() {
+        let mut server = mockito::Server::new();
+        let any = server.mock("GET", mockito::Matcher::Any).expect(0).create();
+        let fx = lookup_fixture(
+            &server,
+            vec![sourced("demo-mini", "demo-tool", "github:demo/tool")],
+        );
+        put_token(&fx, 0o600);
+        Cache::new(fx.data.join("cache"), now())
+            .put("github/demo/tool", r#"{"tag_name":"v1.5.0"}"#)
+            .unwrap();
+        let _origin = crate::net::http::test_origin(&server.url());
+        let out = run_beside(&fx, &CheckOptions::new());
+        any.assert();
+        assert_eq!(lookup_sources(&out.personal), ["github"]);
+        assert!(out.personal.lookups[0].ok && out.personal.lookups[0].cached);
+        assert!(lookup_warnings(&out).is_empty());
+    }
+
+    // 오프라인 점검은 토큰 파일을 읽지 않으므로, 쓸 수 없는 파일이 있어도 아무 말을 하지 않습니다.
+    #[test]
+    fn token_file_is_not_looked_at_offline() {
+        let mut server = mockito::Server::new();
+        let any = server.mock("GET", mockito::Matcher::Any).expect(0).create();
+        let fx = lookup_fixture(
+            &server,
+            vec![sourced("demo-mac", "demo-tool", "github:demo/tool")],
+        );
+        put_token(&fx, 0o644);
+        let out = run_beside(&fx, &with_device());
+        any.assert();
+        assert_eq!(lookup_sources(&out.personal), ["github"]);
+        assert!(lookup_warnings(&out).is_empty());
+        assert!(!format!("{out:?}").contains("github-token"));
+    }
+
+    // 토큰 파일이 없으면 성공한 점검에도 실패한 점검에도 github-token이라는 말이 없습니다.
+    #[test]
+    fn token_file_missing_leaves_the_check_as_it_was() {
+        for status in [200, 500] {
+            let mut server = mockito::Server::new();
+            let signed = release_mock(&mut server, "demo/tool", true, (200, None), 0);
+            let plain = release_mock(&mut server, "demo/tool", false, (status, None), 1);
+            let fx = lookup_fixture(
+                &server,
+                vec![sourced("demo-mini", "demo-tool", "github:demo/tool")],
+            );
+            let _origin = crate::net::http::test_origin(&server.url());
+            let out = run_beside(&fx, &CheckOptions::new());
+            signed.assert();
+            plain.assert();
+            assert_eq!(lookup_sources(&out.personal), ["github"]);
+            assert!(!format!("{out:?}").contains("github-token"));
+            let failed: Vec<&str> = lookup_failures(&out.personal)
+                .iter()
+                .map(|(id, _)| *id)
+                .collect();
+            if status == 200 {
+                assert!(lookup_warnings(&out).is_empty() && failed.is_empty());
+            } else {
+                assert_eq!(
+                    lookup_warnings(&out),
+                    ["경고: 공개 정보 조회 실패 (github): 응답 오류 (500)"]
+                );
+                assert_eq!(failed, ["lookup.failed:github"]);
+            }
+        }
+    }
+
+    // GitHub에서 읽는 줄이 하나도 없으면, 쓸 수 없는 토큰 파일은 경고로만 보이고 보고서에는 나오지 않습니다.
+    #[test]
+    fn token_file_that_cannot_be_used_is_only_a_warning_without_a_github_row() {
+        let mut server = mockito::Server::new();
+        let npm = npm_mock(&mut server, "demo-cli", "1.5.0", 1);
+        let osv = osv_none(&mut server, 1);
+        let fx = lookup_fixture(
+            &server,
+            vec![sourced("demo-mini", "demo-cli", "npm:demo-cli")],
+        );
+        put_token(&fx, 0o644);
+        let out = run_beside(&fx, &CheckOptions::new());
+        npm.assert();
+        osv.assert();
+        assert_eq!(
+            lookup_warnings(&out),
+            ["경고: 공개 정보 조회 실패 (github-token): 토큰 파일을 쓰지 않음 (권한이 넓음)"]
+        );
+        assert_eq!(lookup_sources(&out.personal), ["npm", "osv"]);
+        assert!(out.local.lookups.is_empty());
+        for report in [&out.personal, &out.local] {
+            assert!(lookup_failures(report).is_empty());
+        }
+    }
+
+    // 설정의 github_api가 허용 주소가 아니면 토큰은 나가지 않고 로그인 없이 묻습니다. (시험의 허용 주소를 두지 않아 제품의 것 그대로입니다)
+    #[test]
+    fn token_stays_home_when_github_api_is_another_address() {
+        let mut server = mockito::Server::new();
+        let signed = release_mock(&mut server, "demo/tool", true, (200, None), 0);
+        let plain = release_mock(&mut server, "demo/tool", false, (200, None), 1);
+        let fx = lookup_fixture(
+            &server,
+            vec![sourced("demo-mini", "demo-tool", "github:demo/tool")],
+        );
+        put_token(&fx, 0o600);
+        let out = run_beside(&fx, &CheckOptions::new());
+        signed.assert();
+        plain.assert();
+        assert_eq!(
+            latest_of(&out.personal, "demo-mini"),
+            [("demo-tool", Some("1.5.0"))]
+        );
+        assert_eq!(lookup_sources(&out.personal), ["github"]);
+        assert!(lookup_warnings(&out).is_empty());
+    }
+
+    // 최신 버전은 캐시로 답하고 다시 묻기만 토큰을 싣고 나가 거절된 점검입니다. 거절은 github-token에만 남고 github은 성공입니다.
+    #[test]
+    fn token_refused_on_the_second_ask_is_told_while_github_stays_ok() {
+        let mut server = mockito::Server::new();
+        let signed = release_mock(&mut server, "demo/tool", true, (401, None), 1);
+        let plain = release_mock(&mut server, "demo/tool", false, (200, None), 1);
+        let fx = lookup_fixture(
+            &server,
+            vec![sourced("demo-mini", "demo-tool", "github:demo/tool")],
+        );
+        let token_path = put_token(&fx, 0o600);
+        Cache::new(fx.data.join("cache"), now())
+            .put("github/demo/tool", r#"{"tag_name":"v0.9.0"}"#)
+            .unwrap();
+        let _origin = crate::net::http::test_origin(&server.url());
+        let out = run_beside(&fx, &CheckOptions::new());
+        // 처음 묻기는 캐시로 답했으므로 두 요청은 다시 묻기와 그것을 로그인 없이 다시 물은 것입니다.
+        signed.assert();
+        plain.assert();
+        assert_eq!(
+            latest_of(&out.personal, "demo-mini"),
+            [("demo-tool", Some("1.5.0"))]
+        );
+        let of = |name: &str| {
+            out.personal
+                .lookups
+                .iter()
+                .find(|l| l.source == name)
+                .unwrap()
+        };
+        assert!(of("github").ok);
+        assert_eq!(
+            (of("github-token").ok, of("github-token").error.as_deref()),
+            (false, Some("토큰이 거절됨"))
+        );
+        assert_eq!(
+            lookup_warnings(&out),
+            ["경고: 공개 정보 조회 실패 (github-token): 토큰이 거절됨"]
+        );
+        let evidence = ["github-token: 토큰이 거절됨".to_string()];
+        assert_eq!(
+            lookup_failures(&out.personal),
+            [("lookup.failed:github-token", evidence.as_slice())]
+        );
+        assert_token_is_nowhere(&fx, &out, &token_path);
+    }
+
+    // 로그인 없는 쪽의 요청 한도가 이미 찬 망에서 토큰을 놓은 뒤의 점검입니다. 토큰을 실은 물음은 그 한도에 막히지 않습니다.
+    #[test]
+    fn token_reads_the_release_while_the_plain_limit_is_full() {
+        let mut server = mockito::Server::new();
+        let signed = release_mock(&mut server, "demo/tool", true, (200, None), 1);
+        let plain = release_mock(&mut server, "demo/tool", false, (200, None), 0);
+        let fx = lookup_fixture(
+            &server,
+            vec![sourced("demo-mini", "demo-tool", "github:demo/tool")],
+        );
+        let token_path = put_token(&fx, 0o600);
+        let cache = Cache::new(fx.data.join("cache"), now());
+        let until = now() + chrono::Duration::minutes(30);
+        cache.put_limit(GITHUB, until).unwrap();
+        let _origin = crate::net::http::test_origin(&server.url());
+        let out = run_beside(&fx, &CheckOptions::new());
+        signed.assert();
+        plain.assert();
+        assert_eq!(
+            latest_of(&out.personal, "demo-mini"),
+            [("demo-tool", Some("1.5.0"))]
+        );
+        let mut sources = lookup_sources(&out.personal);
+        sources.sort();
+        assert_eq!(sources, ["github", "github-token"]);
+        assert!(
+            out.personal.lookups.iter().all(|l| l.ok),
+            "{:?}",
+            out.personal.lookups
+        );
+        assert!(lookup_warnings(&out).is_empty() && lookup_failures(&out.personal).is_empty());
+        // 적어 둔 한도는 로그인 없는 쪽에만 그대로 있습니다.
+        assert_eq!(cache.limit_until(GITHUB), Some(until));
+        assert!(!fx.data.join("cache/_limits/github-login.json").exists());
+        assert_token_is_nowhere(&fx, &out, &token_path);
     }
 
     // 읽은 장비마다 그 장비의 이름과 구분으로 결과를 냅니다. 실패한 줄의 종료 코드는 그 장비의 program.unread 증거에 들어갑니다.
@@ -7692,6 +9182,45 @@ mod tests {
         }
     }
 
+    // 취약점 조회는 최신을 다시 묻는 것보다도 뒤입니다. 시한이 모자라면 최신이 아니라 취약점 쪽이 잘리게 하는 차례입니다.
+    #[test]
+    fn the_vuln_lookup_comes_after_the_second_asking_of_the_latest() {
+        let mut server = mockito::Server::new();
+        // 두 모의가 불린 차례대로 낱말을 넣습니다.
+        let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = order.clone();
+        let again = server
+            .mock("GET", "/demo-cli/latest")
+            .with_body_from_request(move |_| {
+                seen.lock().unwrap().push("npm");
+                br#"{"version":"1.0.2"}"#.to_vec()
+            })
+            .expect(1)
+            .create();
+        let seen = order.clone();
+        let osv = server
+            .mock("POST", "/v1/querybatch")
+            .with_body_from_request(move |_| {
+                seen.lock().unwrap().push("osv");
+                br#"{"results":[{}]}"#.to_vec()
+            })
+            .expect(1)
+            .create();
+        let fx = lookup_fixture(
+            &server,
+            vec![sourced("demo-mini", "demo-cli", "npm:demo-cli")],
+        );
+        // 설치(1.0.1)가 읽어 둔 최신(1.0.0)보다 높아, npm에 묻는 것은 다시 묻는 한 번뿐입니다.
+        Cache::new(fx.data.join("cache"), now())
+            .put("npm/demo-cli", r#"{"version":"1.0.0"}"#)
+            .unwrap();
+        let reader = |_: &Target, asks: &DeviceAsks, _: &Edge| read_versions(asks, "1.0.1");
+        run_reading(&fx, &CheckOptions::new(), now(), &reader).unwrap();
+        again.assert();
+        osv.assert();
+        assert_eq!(*order.lock().unwrap(), ["npm", "osv"]);
+    }
+
     // 다시 묻기가 실패하면 줄과 조회 기록이 그대로이고 조회 실패가 생기지 않습니다.
     #[test]
     fn a_failed_refetch_leaves_the_check_as_it_was() {
@@ -7701,6 +9230,7 @@ mod tests {
             .with_status(500)
             .expect(1)
             .create();
+        let osv = osv_none(&mut server, 1);
         let fx = lookup_fixture(
             &server,
             vec![sourced("demo-mini", "demo-cli", "npm:demo-cli")],
@@ -7711,6 +9241,7 @@ mod tests {
         let reader = |_: &Target, asks: &DeviceAsks, _: &Edge| read_versions(asks, "1.0.1");
         let out = run_reading(&fx, &CheckOptions::new(), now(), &reader).unwrap();
         again.assert();
+        osv.assert();
         assert_eq!(
             latest_of(&out.personal, "demo-mini"),
             [("demo-cli", Some("1.0.0"))]
@@ -7822,6 +9353,7 @@ mod tests {
     fn a_company_devices_rows_and_findings_stay_out_of_the_personal_report() {
         let mut server = mockito::Server::new();
         let srv = npm_mock(&mut server, "demo-server-cli", "2.0.0", 1);
+        let osv = osv_none(&mut server, 1);
         let fx = lookup_fixture(
             &server,
             vec![sourced("demo-server", "demo-cli", "npm:demo-server-cli")],
@@ -7829,6 +9361,7 @@ mod tests {
         let reader = |_: &Target, asks: &DeviceAsks, _: &Edge| read_versions(asks, "1.0.0");
         let out = run_reading(&fx, &CheckOptions::new(), now(), &reader).unwrap();
         srv.assert();
+        osv.assert();
         assert_eq!(
             latest_of(&out.local, "demo-server"),
             [("demo-cli", Some("2.0.0"))]
@@ -7841,7 +9374,7 @@ mod tests {
             "{:?}",
             out.local.findings
         );
-        assert_eq!(lookup_sources(&out.local), ["npm"]);
+        assert_eq!(lookup_sources(&out.local), ["npm", "osv"]);
         let personal = report_text(&fx, ReportFile::Personal);
         assert!(!personal.contains("demo-server"), "{personal}");
         assert!(lookup_sources(&out.personal).is_empty());

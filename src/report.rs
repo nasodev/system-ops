@@ -511,6 +511,7 @@ pub fn keep_personal_remotes(mut report: Report, identity: &IdentityConfig) -> R
 
 // 그 이름의 프로젝트 줄과 그 프로젝트의 결과를 뺍니다. 장비 구역의 deploy에서 그 이름의 줄과, project가 그 이름인 떠 있는 것의
 // 결과(deploy.*)도 빼고, 후보 줄의 same_repo_as에서 그 이름을 뺍니다(후보 줄은 남깁니다). 그 밖의 내용과 순서, 시각은 그대로 둡니다.
+// 다만 남은 것이 없으면 조회 기록과 조회 실패 결과도 뺍니다(clear_lookups_if_empty).
 // 등록을 지우거나 이름·구분을 바꿀 때, 다음 점검을 기다리지 않고 지난 결과를 지우는 데 씁니다. (check::purge_project)
 pub fn drop_project(mut report: Report, name: &str) -> Report {
     report.projects.retain(|p| p.name != name);
@@ -522,6 +523,20 @@ pub fn drop_project(mut report: Report, name: &str) -> Report {
         for row in &mut deploy.unregistered {
             row.same_repo_as.retain(|p| p != name);
         }
+    }
+    clear_lookups_if_empty(report)
+}
+
+// 조회 기록은 프로젝트의 것과 프로그램의 것이 한 목록에 섞여 있어 가려낼 수 없습니다. 그래서 프로젝트 줄도
+// 플러그인도 구역도 남지 않았을 때만 조회 기록과 조회 실패 결과(lookup.failed)를 함께 뺍니다.
+// 남겨 두면 그 구분에 새로 볼 것이 없어 다음 점검도 보고서를 그대로 두므로(check::merge_and_write), 조회 실패가 치워지지 않습니다.
+// drop_project와 drop_section이 함께 씁니다.
+fn clear_lookups_if_empty(mut report: Report) -> Report {
+    if report.projects.is_empty() && report.plugins.is_empty() && report.devices.is_empty() {
+        report.lookups.clear();
+        report
+            .findings
+            .retain(|f| !f.id.starts_with("lookup.failed:"));
     }
     report
 }
@@ -576,20 +591,13 @@ pub(crate) fn is_deploy(id: &str) -> bool {
 pub(crate) const UPDATE_FAILED: &str = "program.update-failed:";
 
 // 그 장비의 구역과, host가 그 장비인 프로그램 결과를 뺍니다. 플러그인 줄과 결과, 다른 장비의 것, 순서, 시각은 그대로 둡니다.
-// 조회 기록은 프로젝트의 것과 프로그램의 것이 한 목록에 섞여 있어 가려낼 수 없습니다. 그래서 프로젝트 줄도
-// 플러그인도 구역도 남지 않았을 때만 조회 기록과 조회 실패 결과(lookup.failed)를 함께 뺍니다.
+// 남은 것이 없으면 조회 기록과 조회 실패 결과도 뺍니다(clear_lookups_if_empty).
 pub fn drop_section(mut report: Report, name: &str) -> Report {
     report.devices.retain(|d| d.name != name);
     report
         .findings
         .retain(|f| !(f.menu == Menu::Program && f.host.as_deref() == Some(name)));
-    if report.projects.is_empty() && report.plugins.is_empty() && report.devices.is_empty() {
-        report.lookups.clear();
-        report
-            .findings
-            .retain(|f| !f.id.starts_with("lookup.failed:"));
-    }
-    report
+    clear_lookups_if_empty(report)
 }
 
 // 그 장비의 구역·프로그램 결과와 플러그인 줄·결과를 뺍니다. 다른 장비의 것, 프로젝트 쪽, 순서, 시각은 그대로 둡니다.
@@ -1717,6 +1725,46 @@ pub(crate) mod tests {
             drop_item(one, "demo-mini", ItemKind::Program, "node").lookups,
             report.lookups
         );
+    }
+
+    // 마지막 프로젝트를 지울 때도 같은 규칙입니다. 남겨 두면 그 구분에 새로 볼 것이 없어 다음 점검도 이 보고서를 그대로 두므로,
+    // 조회 실패가 치워지지 않고 날마다 다시 알려집니다.
+    #[test]
+    fn dropping_the_last_project_clears_lookups_only_when_nothing_is_left() {
+        let mut last = report_with(&[("demo-app", "vuln.package:demo-app/npm/x@1.0.0", day(1))]);
+        last.lookups = vec![lookup_status("osv", false)];
+        last.findings.push(Finding {
+            menu: Menu::Project,
+            ..extra(Scope::Personal, "lookup.failed:osv")
+        });
+        let left = drop_project(last.clone(), "demo-app");
+        assert!(left.projects.is_empty());
+        assert!(
+            left.lookups.is_empty() && left.findings.is_empty(),
+            "{:?} {:?}",
+            left.lookups,
+            ids(&left)
+        );
+        assert_eq!(left.generated_at, last.generated_at);
+
+        // 다른 프로젝트나 장비 구역, 플러그인 줄이 하나라도 남아 있으면 둡니다.
+        let mut with_project = last.clone();
+        with_project
+            .projects
+            .push(project_summary("demo-shop", now()));
+        let mut with_section = last.clone();
+        with_section.devices = vec![read_section("demo-mac", &[])];
+        let mut with_plugin = last.clone();
+        with_plugin.plugins = vec![device_plugin_row("demo-mac", ItemKind::Tool, "demo")];
+        for (what, report) in [
+            ("프로젝트", with_project),
+            ("장비 구역", with_section),
+            ("플러그인", with_plugin),
+        ] {
+            let left = drop_project(report, "demo-app");
+            assert_eq!(left.lookups, last.lookups, "{what}");
+            assert_eq!(ids(&left), ["lookup.failed:osv"], "{what}");
+        }
     }
 
     #[test]

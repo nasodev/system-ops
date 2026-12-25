@@ -70,7 +70,7 @@ pub struct Updatable {
     pub why: Option<NoUpdateReason>,
 }
 
-// 장비 구역의 프로그램 한 줄입니다. 값이 없는 칸도 null로 적습니다. 끝의 네 칸(ended, aheadOf, updatable, latestMissed)만 값이 있을 때만 적습니다.
+// 장비 구역의 프로그램 한 줄입니다. 값이 없는 칸도 null로 적습니다. 끝의 다섯 칸(ended, aheadOf, updatable, latestMissed, vulnMissed)만 값이 있을 때만 적습니다.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
@@ -113,6 +113,11 @@ pub struct ProgramVersion {
     // 참일 때만 적고, 칸이 없는 보고서는 거짓으로 읽습니다.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub latest_missed: bool,
+    // 취약점을 이번 점검에서 다 확인하지 못했을 때만 참입니다(묻지 못함, 일부만 읽음). 아는 취약점이 있어도 참일 수 있습니다.
+    // 버전을 읽지 못해 지난 줄의 값으로 채운 줄에서는 그 버전을 마지막으로 읽은 점검의 값입니다.
+    // 참일 때만 적고, 칸이 없는 보고서는 거짓으로 읽습니다.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vuln_missed: bool,
 }
 
 impl ProgramVersion {
@@ -134,6 +139,7 @@ impl ProgramVersion {
             ahead_of: None,
             updatable: None,
             latest_missed: false,
+            vuln_missed: false,
         }
     }
 
@@ -415,6 +421,25 @@ mod tests {
         let mut newer = serde_json::to_value(&row).unwrap();
         newer["demoNewField"] = serde_json::json!(true);
         assert!(serde_json::from_value::<ProgramVersion>(newer).is_ok());
+    }
+
+    #[test]
+    fn vuln_missed_is_written_only_when_true() {
+        let row = |vuln_missed| ProgramVersion {
+            latest_missed: true,
+            vuln_missed,
+            ..ProgramVersion::new("codex", ProgramStatus::Unknown)
+        };
+        for (missed, tail) in [
+            (true, r#","latestMissed":true,"vulnMissed":true}"#),
+            (false, r#","others":[],"latestMissed":true}"#),
+        ] {
+            let text = serde_json::to_string(&row(missed)).unwrap();
+            assert!(text.ends_with(tail), "{text}");
+            // 칸이 없는 줄(고치기 전의 보고서)은 거짓으로 읽힙니다.
+            let read: ProgramVersion = serde_json::from_str(&text).unwrap();
+            assert_eq!(read, row(missed));
+        }
     }
 
     #[test]

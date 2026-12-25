@@ -9,6 +9,7 @@ pub mod handoffs;
 pub mod init;
 pub mod list;
 pub mod log;
+pub mod meaning;
 pub mod model;
 pub mod notice;
 pub mod prompt;

@@ -23,6 +23,7 @@ use super::api::{ApiError, check_in_progress, config_error_text, parse, scrub};
 use super::{AppState, EdgeSource};
 use crate::config::{Config, ConfigError, ItemKind};
 use crate::manage::ManageError;
+use crate::net::token;
 use crate::update::line::Branch;
 use crate::update::{self, Finished, StartError};
 
@@ -130,11 +131,13 @@ fn accept(
 fn run(job: Job, opened: impl FnOnce()) -> Verdict {
     let Job { state, edge, body } = job;
     let edge = edge();
+    let token_file = token::beside(&state.config_path);
     let load = || Config::load_telling(&state.config_path);
     let env = update::Env {
         load: &load,
         edge: &edge,
         data_dir: &state.data_dir,
+        token_file: &token_file,
         now: Utc::now(),
     };
     // 명령은 장비 이름의 앞뒤 공백을 떼고 찾지만, 이 길은 글자 그대로 견줍니다(확인 창의 장비 = 올라가는 장비).
@@ -1642,5 +1645,38 @@ mod tests {
             r#"{"branch":"done","text":"2.1.97 → 2.1.98 올림"}"#
         );
         soon(server).await.unwrap().unwrap();
+    }
+
+    // 화면의 올리기도 설정 파일 옆의 토큰을 쓴다.
+    // 시험의 허용 주소는 스레드마다 따로인 값이라, 라우터를 거치지 않고 run을 이 스레드에서 바로 부른다.
+    #[test]
+    fn token_beside_the_config_file_goes_with_the_screen_update() {
+        let mut server = mockito::Server::new();
+        let signed = server
+            .mock("GET", "/repos/anthropics/claude-code/releases?per_page=30")
+            .match_header("authorization", "Bearer demo-token-1")
+            .with_body(RELEASES)
+            .expect(1)
+            .create();
+        let rig = Rig::new();
+        rig.demo_at(&server.url());
+        rig.claude("2.1.97");
+        rig.put_token("demo-token-1\n", 0o600);
+        let state = armed(&rig);
+        let job = Job {
+            edge: state.update_edge.clone().unwrap(),
+            state,
+            body: UpdateBody {
+                device: "demo-book".into(),
+                kind: ItemKind::Program,
+                name: "claude".into(),
+            },
+        };
+        let _origin = crate::net::http::test_origin(&server.url());
+        let Ok(Some(answer)) = run(job, || ()) else {
+            panic!("줄 하나로 답하지 않았습니다");
+        };
+        assert_eq!(answer.text, "2.1.97 → 2.1.98 올림");
+        signed.assert();
     }
 }

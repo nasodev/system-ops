@@ -21,6 +21,7 @@ use crate::config::{Config, ItemKind, Loaded, Opinion};
 use crate::devices::MarkState;
 use crate::flock::lock_within;
 use crate::net::cache::create_private_dir;
+use crate::net::token;
 use crate::report::Report;
 use crate::update::{self, attempts, line::Line};
 
@@ -83,7 +84,7 @@ pub struct Parts<'a> {
     pub plan: &'a dyn Fn() -> Result<Planned, String>,
     // 이 장비의 지역 시각 `M월 D일 HH:MM`입니다.
     pub stamp: &'a dyn Fn(DateTime<Utc>) -> String,
-    // 이 장비의 지역 날짜입니다(주간 요약의 날을 세고, 수용 목록의 until을 이 날짜로 봅니다).
+    // 이 장비의 지역 날짜입니다(주간 요약의 날을 세고, 수용 목록의 until을 이 날짜로 보고, 프로그램의 취약점 알림과 OSV 조회 실패의 알림이 다시 새 것이 되는 날을 셉니다).
     pub day: &'a dyn Fn(DateTime<Utc>) -> chrono::NaiveDate,
     // agent-wake.log로 가는 글입니다.
     pub log: &'a dyn Fn(&str),
@@ -327,7 +328,14 @@ pub fn wake(parts: &Parts) -> Woke {
     }
     let saved = state::change(parts.data_dir, made, parts.lock_wait, |s, _| {
         let mut built = built;
-        fresh::settle_fresh(&mut s.told, &mut built.notices, &facts, &built.uncompared);
+        fresh::settle_fresh(
+            &mut s.told,
+            &mut built.notices,
+            &facts,
+            &built.uncompared,
+            made,
+            parts.day,
+        );
         let weekly = fresh::weekly_due(s.last_weekly, made, parts.day);
         let list = list::saved(built, made, weekly);
         s.list = Some(list.clone());
@@ -513,11 +521,13 @@ pub fn run() -> i32 {
     };
     // 고르기는 마른 실행 하나입니다. 장비에 올리는 글은 보내지 않습니다.
     let edge = check::edge_from_env(&home, std::env::var_os);
+    let token_file = token::beside(&cfg_path);
     let plan = || {
         let env = update::Env {
             load: &load,
             edge: &edge,
             data_dir: &data_dir,
+            token_file: &token_file,
             now: Utc::now(),
         };
         match update::start(update::Request::allowed(None, false, true), env) {
@@ -775,6 +785,7 @@ mod tests {
                         ToldEntry {
                             first: now(),
                             missed: 0,
+                            last: None,
                         },
                     );
                 }
@@ -916,6 +927,7 @@ mod tests {
                     ToldEntry {
                         first: now(),
                         missed: 0,
+                        last: None,
                     },
                 );
             }
@@ -1316,6 +1328,7 @@ mod tests {
                 ToldEntry {
                     first: now(),
                     missed: 0,
+                    last: None,
                 },
             );
         });
@@ -1509,6 +1522,7 @@ mod tests {
                 ToldEntry {
                     first: now(),
                     missed: 0,
+                    last: None,
                 },
             );
         });
@@ -1735,6 +1749,7 @@ mod tests {
                     ToldEntry {
                         first: at("2026-12-20T07:00:00Z"),
                         missed: 0,
+                        last: None,
                     },
                 );
             }
@@ -2274,4 +2289,299 @@ mod tests {
             "{shown}"
         );
     } // 표준 출력·오류의 줄과 저장된 상태(목록)에는 없다
+
+    // program.vuln 결과 하나입니다(host는 장비, 메뉴는 프로그램).
+    fn vuln_found(name: &str, severity: Severity) -> Finding {
+        let vuln = crate::model::ProgramVuln {
+            count: 1,
+            unfixed: 0,
+            fixed: Some("2.0.1".into()),
+            mark: "0a1b2c3d".into(),
+            malicious: false,
+        };
+        Finding {
+            severity,
+            category: Category::Security,
+            program_vuln: Some(vuln),
+            ..found(
+                &format!("program.vuln:demo-book/{name}"),
+                Scope::Personal,
+                Menu::Program,
+                Some("demo-book"),
+                None,
+            )
+        }
+    }
+
+    impl Fake {
+        // 진짜 짝으로 알립니다: 목록의 JSON 꼴이 내주고(give_json) 알렸음으로 적는 명령(told::told)이 적습니다. 둘 다 when에 돕니다.
+        fn give_and_tell(&self, when: &str) {
+            let (data, when) = (self.data(), at(when));
+            crate::agent::give::give_json(&crate::agent::give::Env {
+                data_dir: &data,
+                now: when,
+                claudecode: false,
+                cwd: None,
+                lock_wait: ZERO,
+            });
+            let told = crate::agent::told::told(&data, when, ZERO);
+            assert!(
+                matches!(told, Ok(crate::agent::told::Told::Marked { .. })),
+                "{told:?}"
+            );
+        }
+
+        // when에 깨워 (표준 출력의 줄, 저장된 목록의 vuln 알림이 새 것인지)를 돌려줍니다.
+        fn wake_at(&self, when: &str) -> (Option<String>, Option<bool>) {
+            self.set_start(at(when));
+            let out = self.wake().out;
+            let vuln = self
+                .list()
+                .notices
+                .iter()
+                .find(|n| n.kind == Kind::Vuln)
+                .map(|n| n.fresh);
+            (out, vuln)
+        }
+    }
+
+    // L6, L12: 이어 온 결과의 긴급 알림도 다음 날짜에 다시 새 것이고, 봇이 알릴 때까지 새 것으로 남습니다.
+    #[test]
+    fn an_urgent_carried_vuln_comes_again_on_the_next_local_date_until_it_is_told() {
+        let f = Fake::new();
+        f.weekly_done(); // 주간 요약의 차례는 12월 27일입니다.
+        // gh 줄은 이번에 읽지 못했고(Unread) 지난 점검의 program.vuln 결과가 보고서에 이어져 있습니다.
+        f.report(&[
+            ("demo-book", "gh", ProgramStatus::Unread, "2.0.0"),
+            ("demo-book", "claude", ProgramStatus::Latest, "2.1.98"),
+        ]);
+        f.more(vec![vuln_found("gh", Severity::Urgent)]);
+        let (woke, skipped) = (
+            |fresh: usize| Some(wake_line(0, fresh, false)),
+            Some(NOTHING_LINE.to_string()),
+        );
+        assert_eq!(
+            f.wake_at("2026-12-22T23:58:00+09:00"),
+            (woke(2), Some(true))
+        ); // 알린 날: 새 것은 unread와 vuln 둘
+        f.give_and_tell("2026-12-22T23:59:00+09:00");
+        assert_eq!(
+            f.wake_at("2026-12-22T23:59:50+09:00"),
+            (skipped, Some(false))
+        );
+        // 알린 지 70초 뒤이지만 날짜가 바뀌었습니다. 점검이 실패해 지난 보고서로 목록을 만든 실행입니다: 새 것은 vuln과 쪽지 check입니다.
+        f.check_with(vec![failed()]);
+        assert_eq!(
+            f.wake_at("2026-12-23T00:00:10+09:00"),
+            (woke(2), Some(true))
+        );
+        // 봇이 알리지 않고 끝났으면 같은 날짜의 다음 깨움에서도 vuln과 쪽지 check가 새 것입니다.
+        assert_eq!(
+            f.wake_at("2026-12-23T12:00:00+09:00"),
+            (woke(2), Some(true))
+        );
+        // 봇이 알리지 않고 끝났으면 다음 날에도 새 것입니다(새 것을 정하는 일은 last를 옮기지 않습니다).
+        f.check_with(vec![Checked::Good { warnings: vec![] }]);
+        assert_eq!(
+            f.wake_at("2026-12-24T07:00:00+09:00"),
+            (woke(1), Some(true))
+        );
+    }
+
+    fn lookup_found(source: &str) -> Finding {
+        found(
+            &format!("lookup.failed:{source}"),
+            Scope::Personal,
+            Menu::Project,
+            None,
+            None,
+        )
+    }
+    impl Fake {
+        // when으로 읽은 알린 키의 표에서 vuln 키의 줄입니다. state()는 now()에 묶여 있어 뒤의 날의 줄을 읽지 못합니다.
+        fn vuln_line(&self, when: &str) -> ToldEntry {
+            self.told_line("vuln:", when)
+        }
+
+        // 앞머리가 head인 첫 키의 줄입니다.
+        fn told_line(&self, head: &str, when: &str) -> ToldEntry {
+            let Read::Found(state) = state::read(&self.data(), at(when)) else {
+                panic!("상태 파일이 읽히지 않았다")
+            };
+            let line = state.told.iter().find(|(key, _)| key.starts_with(head));
+            line.unwrap_or_else(|| panic!("{head} 키의 줄이 없다"))
+                .1
+                .clone()
+        }
+
+        // 저장된 목록의 알림마다 (키, 새 것인지)입니다. 키의 차례입니다.
+        fn fresh_keys(&self) -> Vec<(String, bool)> {
+            let notices = self.list().notices.into_iter();
+            let mut keys: Vec<_> = notices.map(|n| (n.key, n.fresh)).collect();
+            keys.sort();
+            keys
+        }
+    }
+
+    // OSV 조회의 실패가 이어지면 그 알림은 날마다 다시 새 것입니다. 그 사이 다른 알림 때문에 알려도 밀리지 않고, 조회가 다시 되면 사라집니다.
+    #[test]
+    fn a_failed_osv_lookup_comes_again_every_day_until_it_works() {
+        let f = Fake::new();
+        f.weekly_done(); // 주간 요약의 차례는 12월 27일입니다.
+        let rows = [
+            ("demo-book", "gh", ProgramStatus::Latest, "2.0.0"),
+            ("demo-book", "claude", ProgramStatus::Latest, "2.1.98"),
+        ];
+        f.report(&rows);
+        f.more(vec![lookup_found("osv"), lookup_found("kev")]);
+        let (woke, skipped) = (
+            |fresh: usize| Some(wake_line(0, fresh, false)),
+            Some(NOTHING_LINE.to_string()),
+        );
+        let list = |keys: &[(&str, bool)]| -> Vec<(String, bool)> {
+            keys.iter().map(|(k, new)| (k.to_string(), *new)).collect()
+        };
+        let osv_last = |when: &str| f.told_line("lookup:osv", when).last;
+        // 알린 날: 둘 다 새 것
+        assert_eq!(f.wake_at("2026-12-22T07:00:00+09:00").0, woke(2));
+        f.give_and_tell("2026-12-22T07:03:10+09:00");
+        let first = Some(at("2026-12-22T07:00:00+09:00"));
+        assert_eq!(osv_last("2026-12-22T07:03:10+09:00"), first);
+        assert_eq!(f.wake_at("2026-12-22T12:00:00+09:00").0, skipped);
+        // 같은 날 다른 알림(npm)이 생겨 봇이 깨어나 알립니다. osv는 새 것이 아니고 그 last는 옮겨지지 않습니다.
+        f.more(vec![lookup_found("npm")]);
+        assert_eq!(f.wake_at("2026-12-22T20:00:00+09:00").0, woke(1));
+        assert_eq!(
+            f.fresh_keys(),
+            list(&[
+                ("lookup:kev", false),
+                ("lookup:npm", true),
+                ("lookup:osv", false)
+            ])
+        );
+        f.give_and_tell("2026-12-22T20:03:10+09:00");
+        assert_eq!(osv_last("2026-12-22T20:03:10+09:00"), first);
+        // 다음 날과 그다음 날: osv만 다시 새 것이고, 새 것으로 내줬으므로 last가 옮겨집니다.
+        for date in ["2026-12-23", "2026-12-24"] {
+            let (made, told) = (
+                format!("{date}T06:59:00+09:00"),
+                format!("{date}T07:03:10+09:00"),
+            );
+            assert_eq!(f.wake_at(&made).0, woke(1), "{date}");
+            assert_eq!(
+                f.fresh_keys(),
+                list(&[
+                    ("lookup:kev", false),
+                    ("lookup:npm", false),
+                    ("lookup:osv", true)
+                ]),
+                "{date}"
+            );
+            f.give_and_tell(&told);
+            assert_eq!(osv_last(&told), Some(at(&made)), "{date}");
+        }
+        // 조회가 다시 되면 알림이 없습니다.
+        f.report(&rows);
+        assert_eq!(f.wake_at("2026-12-25T07:00:00+09:00").0, skipped);
+        assert_eq!(f.fresh_keys(), list(&[]));
+    }
+
+    // L12: 높음은 사흘 뒤의 날짜에 다시 새 것이고, 그 사이 다른 알림 때문에 알려도 밀리지 않습니다. 주간 요약으로 내준 날부터는 다시 셉니다.
+    #[test]
+    fn a_high_vuln_comes_again_on_the_third_local_date_counted_from_the_last_telling() {
+        let f = Fake::new();
+        f.seed(|s| s.last_weekly = Some(at("2026-12-19T07:03:10+09:00"))); // 주간 요약의 차례는 12월 26일입니다.
+        f.report(&[
+            ("demo-book", "gh", ProgramStatus::Latest, "2.0.0"),
+            ("demo-book", "claude", ProgramStatus::Latest, "2.1.98"),
+        ]);
+        f.more(vec![vuln_found("gh", Severity::High)]);
+        let (woke, skipped) = (
+            |fresh: usize| Some(wake_line(0, fresh, false)),
+            Some(NOTHING_LINE.to_string()),
+        );
+        let said = |when: &str| ToldEntry {
+            first: at("2026-12-22T07:03:10+09:00"),
+            missed: 0,
+            last: Some(at(when)),
+        };
+        assert_eq!(
+            f.wake_at("2026-12-22T07:00:00+09:00"),
+            (woke(1), Some(true))
+        ); // 알린 날
+        f.give_and_tell("2026-12-22T07:03:10+09:00");
+        assert_eq!(
+            f.wake_at("2026-12-22T23:59:50+09:00"),
+            (skipped.clone(), Some(false))
+        ); // 그날의 끝
+        // 다음 날과 이틀 뒤: 다른 알림이 새로 생겨 봇이 깨어나 알립니다. vuln은 새 것이 아니고 그 last는 밀리지 않습니다.
+        for (date, source) in [("2026-12-23", "npm"), ("2026-12-24", "github")] {
+            f.more(vec![lookup_found(source)]);
+            assert_eq!(
+                f.wake_at(&format!("{date}T07:00:00+09:00")),
+                (woke(1), Some(false)),
+                "{date}"
+            );
+            f.give_and_tell(&format!("{date}T07:03:10+09:00"));
+            assert_eq!(
+                f.vuln_line(&format!("{date}T07:03:10+09:00")),
+                said("2026-12-22T07:00:00+09:00"),
+                "{date}"
+            );
+        }
+        // 사흘 뒤의 날짜: 72시간에서 1분 모자라지만 새 것입니다. 새 것으로 내줬으므로 last가 옮겨집니다.
+        assert_eq!(
+            f.wake_at("2026-12-25T06:59:00+09:00"),
+            (woke(1), Some(true))
+        );
+        f.give_and_tell("2026-12-25T07:03:10+09:00");
+        assert_eq!(
+            f.vuln_line("2026-12-25T07:03:10+09:00"),
+            said("2026-12-25T06:59:00+09:00")
+        );
+        // 주간 요약의 날: vuln은 새 것이 아니지만 주간 요약으로 내줬으므로 last가 옮겨집니다.
+        assert_eq!(
+            f.wake_at("2026-12-26T07:00:00+09:00"),
+            (Some(wake_line(0, 0, true)), Some(false))
+        );
+        f.give_and_tell("2026-12-26T07:03:10+09:00");
+        assert_eq!(
+            f.vuln_line("2026-12-26T07:03:10+09:00"),
+            said("2026-12-26T07:00:00+09:00")
+        );
+        // 25일에서 세면 28일이 차례이지만, 주간 요약으로 알린 26일에서 다시 세어 29일입니다(자정 바로 뒤).
+        assert_eq!(
+            f.wake_at("2026-12-28T07:00:00+09:00"),
+            (skipped, Some(false))
+        );
+        assert_eq!(
+            f.wake_at("2026-12-29T00:00:10+09:00"),
+            (woke(1), Some(true))
+        );
+    }
+
+    // 목록은 자정 앞에 만들고 알렸다고 적는 것은 자정 뒤인 실행이 날마다 이어져도 긴급은 날마다 새 것입니다.
+    #[test]
+    fn a_run_across_midnight_still_tells_urgent_every_day() {
+        let f = Fake::new();
+        f.weekly_done(); // 주간 요약의 차례는 12월 27일입니다.
+        f.report(&[
+            ("demo-book", "gh", ProgramStatus::Latest, "2.0.0"),
+            ("demo-book", "claude", ProgramStatus::Latest, "2.1.98"),
+        ]);
+        f.more(vec![vuln_found("gh", Severity::Urgent)]);
+        for (made, told) in [
+            ("2026-12-22T23:58:00+09:00", "2026-12-23T00:03:10+09:00"),
+            ("2026-12-23T23:58:00+09:00", "2026-12-24T00:03:10+09:00"),
+            ("2026-12-24T23:58:00+09:00", "2026-12-25T00:03:10+09:00"),
+        ] {
+            assert_eq!(
+                f.wake_at(made),
+                (Some(wake_line(0, 1, false)), Some(true)),
+                "{made}"
+            );
+            f.give_and_tell(told);
+            assert_eq!(f.vuln_line(told).last, Some(at(made)), "{told}");
+        }
+    }
 }

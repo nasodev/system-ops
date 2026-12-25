@@ -242,9 +242,40 @@ pub fn answer_json(verdict: &Verdict) -> String {
     )
 }
 
+const TOKEN_PREFIXES: [&str; 6] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
+const TOKEN_MIN: usize = 20;
+
+// GitHub 토큰의 꼴(여섯 접두사 가운데 하나와 그 뒤의 영숫자와 _ 20자 이상)을 이어진 끝까지 ***로 바꿉니다.
+// 같은 꼴을 커밋 검사 scripts/check-secrets.sh도 찾습니다. 한쪽을 바꾸면 함께 바꿉니다.
+fn masked(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let after = TOKEN_PREFIXES.iter().find_map(|prefix| {
+            let tail = rest.strip_prefix(prefix)?;
+            let run = tail
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(tail.len());
+            tail.get(run..).filter(|_| run >= TOKEN_MIN)
+        });
+        match after {
+            Some(after) => {
+                out.push_str("***");
+                rest = after;
+            }
+            None => {
+                out.push(c);
+                rest = rest.get(c.len_utf8()..).unwrap_or_default();
+            }
+        }
+    }
+    out
+}
+
 // 기록 한 줄입니다: `<때> <allow|deny> <낱말> <도구> <명령>`(줄바꿈 없이).
 // 도구와 명령은 shown_name으로 바꿔 적어 줄바꿈이 풀려 적히므로, 받은 글이 줄을 늘리거나 다른 줄을 흉내 내지 못합니다.
 // 도구는 앞 40자에서 빈칸을 _로 바꾸고, 명령은 앞 200자입니다. 빈 글은 -로 적어 마디가 늘 다섯입니다.
+// GitHub 토큰의 꼴은 ***로 가립니다. 자르기보다 먼저 가려 잘린 토큰의 앞머리가 남지 않습니다. 판정과 답은 날것으로 정합니다.
 pub fn log_line(now: DateTime<Utc>, verdict: &Verdict, seen: &Seen) -> String {
     let (decision, word) = match verdict {
         Verdict::Allow(which) => ("allow", which.word()),
@@ -257,7 +288,7 @@ pub fn log_line(now: DateTime<Utc>, verdict: &Verdict, seen: &Seen) -> String {
             text
         }
     };
-    let tool: String = shown_name(&seen.tool)
+    let tool: String = shown_name(&masked(&seen.tool))
         .chars()
         .take(40)
         .map(|c| if c == ' ' { '_' } else { c })
@@ -266,7 +297,7 @@ pub fn log_line(now: DateTime<Utc>, verdict: &Verdict, seen: &Seen) -> String {
         "{} {decision} {word} {} {}",
         now.to_rfc3339_opts(SecondsFormat::Secs, true),
         or_dash(tool),
-        or_dash(shown_name(&seen.command))
+        or_dash(shown_name(&masked(&seen.command)))
     )
 }
 
@@ -1038,5 +1069,145 @@ mod tests {
             ),
             2
         ); // 표준 오류에 쓰지 못한 것은 넘어간다
+    }
+
+    const TOKEN_HEADS: [&str; 6] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
+
+    // 접두사 뒤에 n자를 이어 붙인 글입니다. 꼴에 맞는 글자를 소스에 적으면 커밋 검사에 걸리므로 실행 중에 만듭니다.
+    fn token_like(head: &str, n: usize) -> String {
+        head.chars().chain("aB3_".chars().cycle().take(n)).collect()
+    }
+
+    #[test]
+    fn masked_hides_each_of_the_six_shapes() {
+        for head in TOKEN_HEADS {
+            for n in [20, 21, 36, 82, 400] {
+                let text = format!("echo {} end", token_like(head, n));
+                assert_eq!(masked(&text), "echo *** end", "{head} {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn masked_leaves_everything_else_alone() {
+        let mut same: Vec<String> = ["", "demo-token-1", "echo 가나다 ***", "id\n"]
+            .map(String::from)
+            .to_vec();
+        for head in ["GHP_", "ghx_", "gh_", "github_pa_", "github-pat_"] {
+            same.push(token_like(head, 40)); // 여섯이 아닌 접두사와 큰 글자
+        }
+        for head in TOKEN_HEADS {
+            let short = token_like(head, 19);
+            same.push(head.to_string());
+            same.push(format!("{short}-{}", "a".repeat(20))); // 19자에서 끊긴다
+            same.push(format!("{short}가{}", "a".repeat(20)));
+            same.push(short);
+        }
+        for text in same {
+            assert_eq!(masked(&text), text);
+        }
+    }
+
+    #[test]
+    fn masked_takes_the_whole_run_and_every_token() {
+        let (one, two) = (token_like("ghp_", 36), token_like("github_pat_", 82));
+        for (text, want) in [
+            (format!("A={one} B={two}"), "A=*** B=***"),
+            (format!("demo{one}"), "demo***"), // 앞에 글자가 붙어 있어도 가린다
+            (format!("gh{one}"), "gh***"),
+            (format!("ghp_-{one}"), "ghp_-***"), // 꼴이 아닌 접두사 뒤도 계속 훑는다
+            (format!("{one}을 씀"), "***을 씀"),
+            (format!("{one}-tail.{one}"), "***-tail.***"),
+            (format!("ghp_{two}"), "***"),
+            (format!("{one}\n{two}"), "***\n***"),
+        ] {
+            assert_eq!(masked(&text), want);
+        }
+    }
+
+    #[test]
+    fn the_log_hides_the_shape_of_a_token_in_the_command_and_the_tool() {
+        for head in TOKEN_HEADS {
+            let token = token_like(head, 36);
+            let tool = json!({ "tool_name": format!("mcp {token} x"), "tool_input": { "command": format!("echo {token}") } })
+                .to_string()
+                .into_bytes();
+            let (_d, log) = logged(&[
+                bash(
+                    &format!("curl -H 'Authorization: Bearer {token}' https://demo.example/"),
+                    json!({}),
+                ),
+                tool,
+            ]);
+            assert_eq!(
+                log,
+                format!(
+                    "{AT} deny command Bash curl -H 'Authorization: Bearer ***' https://demo.example/\n\
+                     {AT} deny tool mcp_***_x echo ***\n"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_across_the_cut_leaves_no_head() {
+        let token = token_like("ghp_", 36);
+        let cut = |text: String, n: usize| text.chars().take(n).collect::<String>();
+        // 도구의 40자와 명령의 200자 경계를 토큰이 한 글자씩 지나간다
+        for before in 0..=200usize {
+            let (t, a) = ("t".repeat(before), "a".repeat(before));
+            let seen = Seen {
+                tool: format!("{t}{token}"),
+                command: format!("{a} {token} end"),
+            };
+            assert_eq!(
+                log_line(at(), &Verdict::Deny(Why::Command), &seen),
+                format!(
+                    "{AT} deny command {} {}",
+                    cut(format!("{t}***"), 40),
+                    cut(format!("{a} *** end"), 200)
+                ),
+                "{before}"
+            );
+        }
+    }
+
+    #[test]
+    fn hiding_changes_no_verdict_and_no_answer() {
+        let token = token_like("github_pat_", 82);
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(
+            ran(&bash(&format!("echo {token}"), json!({})), d.path()),
+            ran(&bash("id", json!({})), d.path())
+        ); // 종료 코드, 표준 출력, 표준 오류가 토큰이 없는 거절과 같다
+        assert_eq!(judge(&bash(&token, json!({})), Some(EXE)).1.command, token); // judge가 돌려주는 날것은 가리지 않는다
+        // 실행 파일의 경로에 꼴이 들어 있어도 판정은 날것으로 견준다: 가린 글은 허용 글이 아니다
+        let exe = format!("/opt/demo-home/{token}/system-ops");
+        let list = allowed(&exe).list;
+        let judged = |command: &str| judge(&bash(command, json!({})), Some(exe.as_str())).0;
+        assert_eq!(
+            (judged(&list), judged(&masked(&list))),
+            (Verdict::Allow(Which::List), Verdict::Deny(Why::Command))
+        );
+        let line = log_line(
+            at(),
+            &Verdict::Allow(Which::List),
+            &Seen {
+                tool: "Bash".to_string(),
+                command: list,
+            },
+        );
+        assert_eq!(
+            line,
+            format!(
+                "{AT} allow list Bash {}",
+                allowed("/opt/demo-home/***/system-ops").list
+            )
+        );
+        assert!(allowed_list_within(
+            &line,
+            at(),
+            chrono::Duration::seconds(60)
+        )); // 검사가 걸렸는지 보는 쪽은 앞의 세 마디만 읽어 그대로다
     }
 }

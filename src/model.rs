@@ -19,6 +19,7 @@ use crate::collect::lockfile::Ecosystem;
 //     absent·unread로 나뉘었으며, 플러그인 줄에 장비(device)가 붙고 플러그인 결과 이름에도 장비가 들어갔습니다.
 //     장비 구역의 deploy(서버에 떠 있는 것)는 7단계에서 판 번호를 올리지 않고 더했습니다. 이 칸이 없는 보고서도 그대로 읽습니다.
 // 결과의 fix는 9단계에서 판 번호를 올리지 않고 더했습니다. 없으면 쓰지 않고, 없는 보고서는 없는 것으로 읽습니다.
+// 결과의 programVuln과 프로그램 줄의 vulnMissed도 판 번호를 올리지 않고 더했습니다. 없는 보고서는 없음과 거짓으로 읽습니다.
 pub const SCHEMA_VERSION: u32 = 7;
 
 // 점검 범위: 개인 데이터인지, 회사 데이터인지 구분합니다.
@@ -137,6 +138,21 @@ pub enum FixSize {
     Major,
 }
 
+// 프로그램의 취약점 결과(program.vuln:)가 싣는 셈입니다. 봇의 목록과 화면이 제목의 글을 풀지 않고 이 칸을 읽습니다.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProgramVuln {
+    pub count: u32,   // 취약점 묶음의 수
+    pub unfixed: u32, // 고친 버전이 없는 묶음의 수
+    // 고칠 버전입니다. 하나도 없으면 칸째 적지 않습니다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fixed: Option<String>,
+    pub mark: String, // 묶음의 표시(소문자 16진 8자). 다른 취약점이 생기면 달라집니다.
+    pub malicious: bool, // 깔린 버전이 악성으로 알려졌는지
+}
+
 // 점검 결과 한 건입니다.
 // Option<String>: 값이 있을 수도, 없을 수도 있는 문자열입니다 (없으면 None).
 // Vec<String>: 여러 개의 문자열을 담는 목록입니다.
@@ -162,6 +178,10 @@ pub struct Finding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub fix: Option<Fix>,
+    // program.vuln: 결과만 가집니다. 없으면 쓰지 않습니다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub program_vuln: Option<ProgramVuln>,
 }
 
 impl Finding {
@@ -190,6 +210,7 @@ impl Finding {
             first_seen: now,
             last_seen: now,
             fix: None,
+            program_vuln: None,
         }
     }
 
@@ -332,5 +353,38 @@ mod tests {
         let text = serde_json::to_string(&bare).unwrap();
         assert!(!text.contains("fixed") && !text.contains("size"), "{text}");
         assert_eq!(serde_json::from_str::<Fix>(&text).unwrap(), bare);
+    }
+
+    fn with_vuln(fixed: Option<&str>) -> Finding {
+        Finding {
+            program_vuln: Some(ProgramVuln {
+                count: 3,
+                unfixed: 1,
+                fixed: fixed.map(str::to_string),
+                mark: "0a1b2c3d".into(),
+                malicious: false,
+            }),
+            ..plain()
+        }
+    }
+
+    #[test]
+    fn program_vuln_is_the_last_key_and_reads_back_the_same() {
+        for (fixed, tail) in [
+            (
+                Some("0.180.1"),
+                r#","programVuln":{"count":3,"unfixed":1,"fixed":"0.180.1","mark":"0a1b2c3d","malicious":false}}"#,
+            ),
+            (
+                None,
+                r#","programVuln":{"count":3,"unfixed":1,"mark":"0a1b2c3d","malicious":false}}"#,
+            ),
+        ] {
+            let finding = with_vuln(fixed);
+            let text = serde_json::to_string(&finding).unwrap();
+            // 새 칸 앞까지는 칸이 없던 판의 글과 같습니다.
+            assert_eq!(text, format!("{}{tail}", OLD.strip_suffix('}').unwrap()));
+            assert_eq!(serde_json::from_str::<Finding>(&text).unwrap(), finding);
+        }
     }
 }

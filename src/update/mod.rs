@@ -22,6 +22,7 @@ use crate::flock;
 use crate::net::Net;
 use crate::net::cache::Cache;
 use crate::net::http::Http;
+use crate::net::token::{self, TokenFile};
 use crate::reach::script::new_nonce;
 use crate::reach::update::{DeviceStop, ItemAnswer, UpItem, UpdateLimits, send_update};
 use crate::reach::{
@@ -155,6 +156,8 @@ pub struct Env<'a> {
     pub edge: &'a Edge,
     /// 데이터 폴더. 조회는 그 아래 `cache`의 한도 기억만 본다. 의견대로의 길은 그 안의 시도 기록(`attempts::FILE`)을 읽고 쓴다.
     pub data_dir: &'a Path,
+    /// GitHub 토큰 파일의 자리(설정 파일 옆). 부르는 쪽이 정하고 여기서는 읽기만 한다.
+    pub token_file: &'a Path,
     /// 고르는 순간. 72시간과 npm의 `--before`가 이 값 하나로 정해진다.
     pub now: DateTime<Utc>,
 }
@@ -221,7 +224,12 @@ impl Started<'_> {
         if self.selected.aims.is_empty() {
             return self.begin();
         }
-        let http = match Http::new() {
+        // 쓸 수 없는 토큰 파일은 기록하지도 찍지도 않는다: 올리기의 조회 기록은 finish가 끝나면 버려지고, 알리는 일은 점검이 한다.
+        let built = match token::read(self.env.token_file) {
+            TokenFile::Ready(token) => Http::with_token(token),
+            TokenFile::Absent | TokenFile::Unusable(_) => Http::new(),
+        };
+        let http = match built {
             Ok(http) => http,
             Err(error) => {
                 let mut out = self.begin();
@@ -796,10 +804,12 @@ mod tests {
             rig.load()
         };
         let (edge, data) = (rig.edge(), rig.data_dir());
+        let token_file = crate::net::token::beside(&rig.cfg_path());
         let env = Env {
             load: &load,
             edge: &edge,
             data_dir: &data,
+            token_file: &token_file,
             now: when,
         };
         let started = match start(req, env) {
@@ -849,10 +859,12 @@ mod tests {
             rig.load()
         };
         let (edge, data) = (rig.edge(), rig.data_dir());
+        let token_file = crate::net::token::beside(&rig.cfg_path());
         let env = Env {
             load: &load,
             edge: &edge,
             data_dir: &data,
+            token_file: &token_file,
             now: now(),
         };
         let started = match start(req, env) {
@@ -872,10 +884,12 @@ mod tests {
     fn try_start(rig: &Rig, req: Request) -> Result<Option<String>, StartError> {
         let load = || rig.load();
         let (edge, data) = (rig.edge(), rig.data_dir());
+        let token_file = crate::net::token::beside(&rig.cfg_path());
         let env = Env {
             load: &load,
             edge: &edge,
             data_dir: &data,
+            token_file: &token_file,
             now: now(),
         };
         start(req, env).map(|started| started.this_device().map(str::to_string))
@@ -2833,6 +2847,156 @@ mod tests {
         assert_eq!(
             (list.len(), list[0].end, attempts::word(&list[0])),
             (1, None, "cut")
+        );
+    }
+
+    const RELEASES: &str = r#"[{"tag_name":"v2.1.98","published_at":"2026-12-13T00:00:00Z","prerelease":false,"draft":false}]"#;
+
+    // 나온 날의 물음을 받는 모의 답이다. login이 None이면 머리가 없는 물음만 받는다.
+    fn dates_mock(
+        server: &mut mockito::Server,
+        login: Option<&str>,
+        status: usize,
+        times: usize,
+    ) -> mockito::Mock {
+        let login = login.map_or(mockito::Matcher::Missing, |t| {
+            mockito::Matcher::Exact(format!("Bearer {t}"))
+        });
+        server
+            .mock("GET", "/repos/anthropics/claude-code/releases?per_page=30")
+            .match_header("authorization", login)
+            .with_status(status)
+            .with_body(RELEASES)
+            .expect(times)
+            .create()
+    }
+
+    // 토큰은 나온 날의 물음에 실리고, 거절되거나 파일을 쓰지 못해도 올리기의 줄은 토큰이 없을 때와 같다.
+    #[test]
+    fn token_goes_with_the_dates_question_and_never_stops_an_update() {
+        // (토큰 파일의 권한. None이면 파일이 없음, 머리 있는 물음의 답, 머리 있는 횟수, 머리 없는 횟수)
+        for (mode, status, signed_times, plain_times) in [
+            (None, 200, 0, 1),
+            (Some(0o600), 200, 1, 0),
+            (Some(0o600), 401, 1, 1),
+            (Some(0o644), 200, 0, 1),
+        ] {
+            let mut server = mockito::Server::new();
+            let signed = dates_mock(&mut server, Some("demo-token-1"), status, signed_times);
+            let plain = dates_mock(&mut server, None, 200, plain_times);
+            let rig = Rig::new();
+            rig.demo_at(&server.url());
+            rig.claude("2.1.97");
+            if let Some(mode) = mode {
+                rig.put_token("demo-token-1\n", mode);
+            }
+            let _origin = crate::net::http::test_origin(&server.url());
+            let got = run_real(&rig, one(None, "claude"));
+            signed.assert();
+            plain.assert();
+            assert_eq!(got.lines, [UP_LINE]);
+            assert!(got.finished.error.is_none());
+            assert_eq!(files_under(&rig.data_dir().join("cache")), 0);
+        }
+    }
+
+    // 토큰 파일을 바꾸면 다음 올리기부터 새 토큰을 쓴다.
+    #[test]
+    fn token_file_is_read_again_on_every_update() {
+        let mut server = mockito::Server::new();
+        let first = dates_mock(&mut server, Some("demo-token-1"), 200, 1);
+        let second = dates_mock(&mut server, Some("demo-token-2"), 200, 1);
+        let rig = Rig::new();
+        rig.demo_at(&server.url());
+        rig.claude("2.1.97");
+        rig.put_token("demo-token-1\n", 0o600);
+        let _origin = crate::net::http::test_origin(&server.url());
+        assert_eq!(run_real(&rig, one(None, "claude")).lines, [UP_LINE]);
+        rig.again("2.1.97");
+        rig.put_token("demo-token-2\n", 0o600);
+        assert_eq!(run_real(&rig, one(None, "claude")).lines, [UP_LINE]);
+        first.assert();
+        second.assert();
+    }
+
+    // 로그인 없는 쪽의 요청 한도가 이미 찬 망에서 토큰을 놓은 뒤의 올리기다. 답의 나온 날은 닷새 전이라 3일 규칙을 지나 올린다.
+    #[test]
+    fn token_reads_the_dates_while_the_plain_limit_is_full() {
+        let mut server = mockito::Server::new();
+        let signed = dates_mock(&mut server, Some("demo-token-1"), 200, 1);
+        let plain = dates_mock(&mut server, None, 200, 0);
+        let rig = Rig::new();
+        rig.demo_at(&server.url());
+        rig.claude("2.1.97");
+        rig.put_token("demo-token-1\n", 0o600);
+        let cache = Cache::new(rig.data_dir().join("cache"), now());
+        let until = now() + chrono::Duration::minutes(30);
+        cache.put_limit(crate::lookup::GITHUB, until).unwrap();
+        let _origin = crate::net::http::test_origin(&server.url());
+        let got = run_real(&rig, one(None, "claude"));
+        signed.assert();
+        plain.assert();
+        assert_eq!(got.lines, [UP_LINE]);
+        assert!(got.finished.error.is_none());
+        // 캐시 폴더에는 미리 적어 둔 한도(본문과 시각의 두 파일)만 그대로 있다. github-login의 한도는 없다.
+        assert_eq!(cache.limit_until(crate::lookup::GITHUB), Some(until));
+        assert_eq!(files_under(&rig.data_dir().join("cache")), 2);
+    }
+
+    // 토큰 파일의 자리는 네 곳 모두 설정 파일의 옆이고, 읽는 곳은 점검과 올리기 둘뿐이다.
+    // main.rs와 agent/wake.rs의 자리는 단위 시험이 부르지 않는 함수 안이라 글로 붙잡는다.
+    // 이 시험은 길을 붙여 부른 꼴(token::read( 처럼)만 본다. 함수를 들여와 이름만으로 부른 것은 보지 못한다.
+    #[test]
+    fn token_file_is_always_beside_the_config_file() {
+        let found = |needle: &str| -> Vec<String> {
+            own_lines(needle)
+                .into_iter()
+                .filter(|(path, _)| !path.starts_with("net/"))
+                .map(|(path, line)| format!("{path}: {}", line.trim()))
+                .collect()
+        };
+        assert_eq!(
+            found("token::beside("),
+            [
+                "agent/wake.rs: let token_file = token::beside(&cfg_path);",
+                "check.rs: let token_file = token::beside(config_file);",
+                "main.rs: let token_file = net::token::beside(&cfg_path);",
+                "ui/update.rs: let token_file = token::beside(&state.config_path);",
+            ]
+        );
+        let passed = ["agent/wake.rs", "check.rs", "main.rs", "ui/update.rs"]
+            .map(|p| format!("{p}: token_file: &token_file,"));
+        assert_eq!(found("token_file: &token_file,"), passed);
+        // 파일을 읽는 곳은 점검과 올리기 둘뿐이다.
+        let readers = found("token::read(");
+        assert!(
+            readers.len() == 2
+                && readers[0].starts_with("check.rs: ")
+                && readers[1].starts_with("update/mod.rs: "),
+            "{readers:?}"
+        );
+        // 토큰으로 클라이언트를 짓는 곳도 그 둘뿐이고, "붙여도 된다"는 값은 한 곳(release_login)에서만 나온다.
+        let builders = found("Http::with_token(");
+        assert!(
+            builders.len() == 2
+                && builders[0].starts_with("check.rs: ")
+                && builders[1].starts_with("update/mod.rs: "),
+            "{builders:?}"
+        );
+        assert_eq!(
+            found("Login::Allowed"),
+            ["lookup/registry.rs: Login::Allowed"]
+        );
+    }
+
+    // SYSTEM_OPS_CONFIG_DIR을 주지 않은 설치의 자리다. 환경 변수도 파일도 읽지 않는다.
+    #[test]
+    fn token_file_of_a_plain_install_is_in_the_home_config_folder() {
+        let cfg_path =
+            crate::paths::config_dir_from(None, Path::new("/opt/demo-home")).join("config.toml");
+        assert_eq!(
+            crate::net::token::beside(&cfg_path),
+            Path::new("/opt/demo-home/.config/system-ops/github-token")
         );
     }
 }

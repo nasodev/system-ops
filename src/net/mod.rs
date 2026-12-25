@@ -1,13 +1,17 @@
 // 공개 정보 조회의 중심입니다. 하루 캐시를 쓰고, 출처별로 성공·실패를 기록합니다.
 // 출처가 시간 초과·연결 실패를 한 번 내면 그 실행이 끝날 때까지 그 출처로는 요청하지 않고(차단기),
 // 실행 전체 시한이 지나도 남은 요청을 보내지 않습니다.
-// 출처가 요청 한도(429, 머리가 달린 403)를 알리면 그 실행이 끝날 때까지 그 출처로는 요청하지 않고,
+// 출처가 요청 한도(429, 머리가 달린 403)를 알리면 그 실행이 끝날 때까지 그 한도의 열쇠로는 요청하지 않고,
 // 다시 찰 때를 알면 캐시 폴더에 적어 다음 실행도 그때까지 묻지 않습니다(지금 + 61분을 넘지 않게).
+// 한도는 한도의 열쇠마다 따로 기억합니다. 열쇠는 출처 이름이고, GitHub 토큰을 실은 요청만 github-login입니다. 차단기와 조회 기록은 어느 쪽이든 출처 이름을 씁니다.
 // 한 실행에서 같은 캐시 열쇠로는 요청을 한 번만 보냅니다. 다시 물으면 읽어 둔 값으로 답합니다.
-// get_quiet만 다릅니다. 오프라인과 시한과 한도는 똑같이 지키지만, 한 번 묻기만 하고 기록·차단기·캐시를 건드리지 않습니다.
+// get_quiet_with만 다릅니다. 오프라인과 시한과 한도는 똑같이 지키지만, 기록·차단기·캐시를 건드리지 않습니다. 요청은 한 번만 보내고, 토큰을 실은 요청이 거절된 때만 아래 줄대로 토큰 없이 한 번 더 보냅니다. 토큰을 실은 요청이 응답을 받으면 github-token의 기록만은 이 길에서도 남깁니다.
+// GitHub 토큰을 실은 요청이 거절되면(401, 한도 표시 없는 403) 같은 주소를 토큰 없이 한 번 다시 묻고, 거절은 github-token의 기록에 남깁니다.
+// 401, 둘째 403, 권한이 붙은 토큰(x-oauth-scopes) 뒤에는 그 실행이 끝날 때까지 토큰을 싣지 않습니다.
 
 pub mod cache;
 pub mod http;
+pub mod token;
 
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -17,9 +21,10 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::config::Sources;
+use crate::lookup::GITHUB_TOKEN;
 use crate::model::Scope;
 use cache::Cache;
-use http::{Http, NetError, RateLimit};
+use http::{Http, Login, LoginBody, NetError, RateLimit};
 
 // 캐시 유효 기간은 24시간입니다.
 pub const DAY: chrono::Duration = chrono::Duration::hours(24);
@@ -39,6 +44,31 @@ pub const LIMIT_ERROR: &str = "요청 한도가 참";
 
 // 한도의 다시 찰 때를 기억하는 가장 긴 동안입니다. 적을 때는 여기서 자르고, 읽을 때 더 먼 때는 버립니다.
 pub const LIMIT_MAX: chrono::Duration = chrono::Duration::minutes(61);
+
+// GitHub 토큰을 실은 요청의 한도 열쇠입니다. 싣지 않은 요청의 한도 열쇠는 출처 이름입니다.
+pub const LOGIN_LIMIT: &str = "github-login";
+
+// 토큰을 실은 요청이 401을 받았을 때 github-token의 기록에 남기는 글입니다.
+const TOKEN_REFUSED: &str = "토큰이 거절됨";
+
+// 토큰을 실은 요청이 한도 표시 없는 403을 받았을 때 github-token의 기록에 남기는 글입니다.
+const TOKEN_BLOCKED: &str = "토큰으로 읽지 못함 (403)";
+
+// 토큰을 실은 요청의 성공한 응답에 권한 머리(x-oauth-scopes)의 값이 있었을 때 github-token의 기록에 남기는 글입니다.
+const TOKEN_SCOPED: &str = "권한이 있는 토큰임";
+
+// 요청 하나의 한도 열쇠입니다. carried는 그 요청이 토큰을 싣는가입니다.
+fn limit_key(carried: bool, source: &str) -> &str {
+    if carried { LOGIN_LIMIT } else { source }
+}
+
+// 토큰을 실은 요청의 결과가 거절(401, 한도 표시 없는 403)인가입니다. 거절된 물음은 토큰 없이 한 번 다시 묻습니다.
+// 한도 표시가 있는 403은 RateLimited로 풀리므로 여기에 닿지 않습니다.
+// 토큰을 실은 요청의 결과에만 묻습니다. 싣지 않은 요청이 받은 같은 상태는 보통 실패입니다.
+// 거절의 기록과 토큰 버리기는 note_login_answer가 합니다. 거절로 보는 상태의 목록은 두 곳이 같아야 합니다. 한쪽을 바꾸면 함께 바꿉니다.
+fn refused(result: &Result<String, NetError>) -> bool {
+    matches!(result, Err(NetError::Status(401 | 403)))
+}
 
 // 한도의 오류 문구입니다. 시각은 이 맥의 시간대로 씁니다. 예: `요청 한도가 참 (04:39 뒤에 다시 읽음)`
 pub fn limit_error(until: Option<DateTime<Utc>>) -> String {
@@ -118,7 +148,7 @@ enum Event {
     Failure(String),
 }
 
-// 조용히 한 번 물은 결과(Net::get_quiet)입니다.
+// 조용히 한 번 물은 결과(Net::get_quiet_with)입니다.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuietGet {
     // 요청이 성공했습니다. 값은 받은 본문입니다.
@@ -144,16 +174,23 @@ pub struct Net<'a> {
     pub osv_modified: HashMap<String, String>,
     // 시간 초과·연결 실패가 난 출처입니다. 이 실행이 끝날 때까지 요청하지 않습니다.
     down: HashSet<String>,
-    // 이 실행에서 요청을 실제로 보낸 캐시 열쇠입니다. fetch·fetch_refresh와 get_quiet가 적습니다.
+    // 이 실행에서 요청을 실제로 보낸 캐시 열쇠입니다. fetch·fetch_refresh와 get_quiet_with가 적습니다.
     // 캐시로 답했거나 오프라인이거나 건너뛴 요청의 열쇠는 적지 않습니다. 여기에 있는 열쇠로는 다시 보내지 않습니다.
     requested: HashSet<String>,
-    // 요청 한도에 걸린 출처와 다시 찰 때(모르면 None)입니다. 이 실행이 끝날 때까지 요청하지 않습니다.
+    // 요청 한도에 걸린 한도의 열쇠(출처 이름이거나 github-login)와 다시 찰 때(모르면 None)입니다. 이 실행이 끝날 때까지 요청하지 않습니다.
     // 이 실행에서 걸린 것과, 캐시 폴더에 적혀 있어 처음 볼 때 읽어 온 것이 함께 들어갑니다.
     limited: HashMap<String, Option<DateTime<Utc>>>,
     // 이 실행에서 없다는 답(404)을 받은 열쇠입니다. 다시 물으면 지난 실행의 캐시가 있어도 없음으로 답합니다.
     not_found: HashSet<String>,
     // 이 실행에서 받았지만 캐시에 쓰지 못한 본문입니다(열쇠 → 본문). 다시 물으면 캐시보다 먼저 이것으로 답합니다.
     unsaved: HashMap<String, String>,
+    // 윗값 있는 물음(get_result_capped_with)이 마지막으로 쓴 한도 열쇠입니다. 오프라인이나 건너뛰기로 보내지 않은 물음의 것도 남습니다.
+    // 그런 물음이 아직 없었으면 None입니다. last_limited가 이 열쇠를 봅니다.
+    last_limit: Option<String>,
+    // 이 실행에서 토큰을 버렸으면 true이고 끝날 때까지 싣지 않습니다. 디스크에는 적지 않습니다.
+    token_off: bool,
+    // 이 실행에서 토큰을 실은 요청이 받은 한도 표시 없는 403의 수입니다. 2가 되면 토큰을 버립니다.
+    plain_403: u8,
     now: DateTime<Utc>,
 }
 
@@ -179,6 +216,9 @@ impl<'a> Net<'a> {
             limited: HashMap::new(),
             not_found: HashSet::new(),
             unsaved: HashMap::new(),
+            last_limit: None,
+            token_off: false,
+            plain_403: 0,
             now,
         }
     }
@@ -188,28 +228,41 @@ impl<'a> Net<'a> {
         self.warnings.push(message);
     }
 
+    // login이 Allowed이고 클라이언트가 그 주소에 토큰을 실을 수 있을 때만 토큰을 싣습니다.
     // GET 조회입니다. 순서는 이렇습니다.
     // 1) 24시간 안 캐시 2) offline이면 오래된 캐시라도 3) 요청 성공 시 캐시에 쓰고 ok 기록
     // 4) 실패하면 실패 기록 후 오래된 캐시라도 있으면 그것
     // 캐시에서 준 출처는 cached 기록으로 남습니다.
     // 404는 실패가 아니라 "없음"입니다. ok로 기록하고 None을 돌려주며 캐시에 쓰지 않습니다.
-    // 요청을 실제로 보냈으면 답이 무엇이든 그 열쇠를 적어 둡니다. (get_quiet가 같은 곳을 다시 묻지 않습니다)
+    // 요청을 실제로 보냈으면 답이 무엇이든 그 열쇠를 적어 둡니다. (get_quiet_with가 같은 곳을 다시 묻지 않습니다) 토큰을 실은 요청이 거절된 뒤 다시 묻기를 보내지 못한 때도 적습니다.
     // 같은 열쇠는 한 실행에 한 번만 보냅니다. 다시 물으면 요청 없이 읽어 둔 값(없으면 None)으로 답하고,
     // 그 실행에서 404를 받은 열쇠면 지난 실행의 캐시가 있어도 처음처럼 None이고,
     // 받은 본문을 캐시에 쓰지 못한 열쇠면 지난 실행의 캐시가 있어도 그 본문입니다.
-    // 요청 한도에 걸린 출처에는 보내지 않고 실패로 적은 뒤 오래된 캐시라도 있으면 그것을 줍니다.
+    // 그 물음의 한도 열쇠가 요청 한도에 걸려 있으면 보내지 않고 실패로 적은 뒤 오래된 캐시라도 있으면 그것을 줍니다.
+    pub fn fetch_with(
+        &mut self,
+        login: Login,
+        source: &str,
+        key: &str,
+        url: &str,
+    ) -> Option<String> {
+        self.fetch_inner(login, source, key, url, false)
+    }
+
+    // 토큰을 붙이지 않는 물음입니다. 같은 이름의 _with를 Login::Never로 부릅니다.
     pub fn fetch(&mut self, source: &str, key: &str, url: &str) -> Option<String> {
-        self.fetch_inner(source, key, url, false)
+        self.fetch_with(Login::Never, source, key, url)
     }
 
     // fetch와 같지만 24시간 안의 캐시가 있어도 먼저 요청합니다. 캐시가 낡았다고 이미 알 때 씁니다.
     // 요청하지 못하면(실패·오프라인·차단) 오래된 캐시를 그대로 줍니다.
     pub fn fetch_refresh(&mut self, source: &str, key: &str, url: &str) -> Option<String> {
-        self.fetch_inner(source, key, url, true)
+        self.fetch_inner(Login::Never, source, key, url, true)
     }
 
     fn fetch_inner(
         &mut self,
+        login: Login,
         source: &str,
         key: &str,
         url: &str,
@@ -237,11 +290,11 @@ impl<'a> Net<'a> {
             return stale;
         }
         // 이 실행에서 이미 보낸 열쇠는 다시 보내지 않고 새 기록도 남기지 않습니다.
-        // (처음 요청이 fetch였으면 그 기록이 있고, get_quiet였으면 기록은 그 부르는 쪽이 정했습니다)
+        // (처음 요청이 fetch였으면 그 기록이 있고, get_quiet_with였으면 기록은 그 부르는 쪽이 정했습니다)
         if self.requested.contains(key) {
             return self.answer_again(key);
         }
-        let result = self.request_get(source, url);
+        let result = self.request_get(login, source, url);
         // 건너뛴 요청(Skipped: 차단된 출처, 한도에 걸린 출처, 지난 시한)이 아니면 이 열쇠로 요청을 실제로 보낸 것입니다.
         if !matches!(result, Err(NetError::Skipped)) {
             self.requested.insert(key.to_string());
@@ -309,79 +362,225 @@ impl<'a> Net<'a> {
             self.record_offline(source);
             return Err(NetError::Skipped);
         }
-        self.request_get(source, url)
+        self.request_get(Login::Never, source, url)
     }
 
+    // login이 Allowed이고 클라이언트가 그 주소에 토큰을 실을 수 있을 때만 토큰을 싣습니다.
     // get_result와 같은 길(오프라인, 건너뛰기, 출처 기록)이고 몸만 cap바이트까지 읽습니다.
     // 넘으면 TooLarge이고 실패로 적히지만 연결 오류가 아니라 그 출처를 차단하지 않습니다.
+    pub fn get_result_capped_with(
+        &mut self,
+        login: Login,
+        source: &str,
+        url: &str,
+        cap: usize,
+    ) -> Result<String, NetError> {
+        let carried = self.sends_token(login, url);
+        let limit = limit_key(carried, source);
+        self.last_limit = Some(limit.to_string());
+        if self.offline {
+            self.record_offline(source);
+            return Err(NetError::Skipped);
+        }
+        if self.skip_request(source, limit) {
+            return Err(NetError::Skipped);
+        }
+        let result = self.send(carried, url, Some(cap));
+        if carried && refused(&result) {
+            // 다시 묻는 요청은 로그인 없는 쪽의 열쇠를 씁니다. 보내지 못해도 그 열쇠를 남깁니다.
+            self.last_limit = Some(source.to_string());
+            return self.again_without_login(source, url, Some(cap), result);
+        }
+        self.record_result(source, limit, &result);
+        result
+    }
+
+    // 토큰을 붙이지 않는 물음입니다. 같은 이름의 _with를 Login::Never로 부릅니다.
+    // 지금은 시험만 부릅니다. 제품 코드는 붙여도 되는지를 말하는 _with를 부릅니다.
+    #[cfg(test)]
     pub fn get_result_capped(
         &mut self,
         source: &str,
         url: &str,
         cap: usize,
     ) -> Result<String, NetError> {
-        if self.offline {
-            self.record_offline(source);
-            return Err(NetError::Skipped);
-        }
-        if self.skip_request(source) {
-            return Err(NetError::Skipped);
-        }
-        let result = self.http.get_text_capped(url, cap);
-        self.record_result(source, &result);
-        result
+        self.get_result_capped_with(Login::Never, source, url, cap)
     }
 
-    // 그 출처가 요청 한도로 막혔는지 봅니다. (이 실행에서 걸렸거나, 캐시 폴더에 적힌 다시 찰 때가 아직입니다)
-    pub fn is_limited(&mut self, source: &str) -> bool {
-        self.limit_of(source).is_some()
+    // 그 한도의 열쇠(출처 이름이거나 github-login)가 요청 한도로 막혔는지 봅니다. (이 실행에서 걸렸거나, 캐시 폴더에 적힌 다시 찰 때가 아직입니다)
+    fn is_limited(&mut self, limit: &str) -> bool {
+        self.limit_of(limit).is_some()
+    }
+
+    // 마지막 윗값 있는 물음(get_result_capped_with)이 쓴 한도 열쇠가 요청 한도로 막혔는지 봅니다.
+    // 그 물음이 실패한 까닭이 한도인지를 가릴 때 씁니다. 그런 물음이 아직 없었으면 false입니다.
+    pub fn last_limited(&mut self) -> bool {
+        let Some(limit) = self.last_limit.clone() else {
+            return false;
+        };
+        self.is_limited(&limit)
     }
 
     // 요청을 보내고 결과를 출처 기록에 남깁니다. fetch와 get이 함께 씁니다.
-    fn request_get(&mut self, source: &str, url: &str) -> Result<String, NetError> {
-        if self.skip_request(source) {
+    fn request_get(&mut self, login: Login, source: &str, url: &str) -> Result<String, NetError> {
+        let carried = self.sends_token(login, url);
+        let limit = limit_key(carried, source);
+        if self.skip_request(source, limit) {
             return Err(NetError::Skipped);
         }
-        let result = self.http.get_text(url);
-        self.record_result(source, &result);
+        let result = self.send(carried, url, None);
+        if carried && refused(&result) {
+            return self.again_without_login(source, url, None, result);
+        }
+        self.record_result(source, limit, &result);
         result
     }
 
+    // 토큰을 실은 요청이 거절된 물음을 토큰 없이 한 번 다시 묻습니다. 기록을 남기는 두 길(request_get, get_result_capped_with)이 씁니다.
+    // first는 토큰을 실은 요청의 결과입니다. 그 결과는 출처의 기록에 적지 않습니다(거절은 github-token의 기록에 남아 있습니다).
+    // 로그인 없는 쪽의 한도, 차단, 실행 시한 때문에 보내지 못하면 skip_request가 출처에 적은 실패만 남기고 first를 그대로 돌려줍니다.
+    // Skipped로 바꾸지 않습니다. 요청은 실제로 나갔으므로 fetch_inner가 그 열쇠를 물은 것으로 적어야 합니다.
+    // 보냈으면 그 결과를 로그인 없는 쪽의 한도 열쇠(출처 이름)로 출처의 기록에 남기고 돌려줍니다.
+    fn again_without_login(
+        &mut self,
+        source: &str,
+        url: &str,
+        cap: Option<usize>,
+        first: Result<String, NetError>,
+    ) -> Result<String, NetError> {
+        if self.skip_request(source, source) {
+            return first;
+        }
+        let again = self.send(false, url, cap);
+        self.record_result(source, source, &again);
+        again
+    }
+
+    // 이 물음을 이 주소로 보내면 토큰이 실리는가입니다. Net이 클라이언트에 이것을 묻는 곳은 여기 하나입니다.
+    // 이 실행에서 토큰을 버렸으면 붙여도 되는 물음에도 싣지 않습니다.
+    fn sends_token(&self, login: Login, url: &str) -> bool {
+        !self.token_off && self.http.carries(url, login)
+    }
+
+    // 요청 하나를 보냅니다. Net이 클라이언트의 GET을 부르는 곳은 여기 하나입니다.
+    // carried가 false면 토큰 없이 보냅니다. true면 토큰을 실어 보내고 그 결과를 note_login_answer에 보입니다.
+    // cap이 있으면 몸을 그 바이트까지만 받습니다.
+    fn send(&mut self, carried: bool, url: &str, cap: Option<usize>) -> Result<String, NetError> {
+        if !carried {
+            return match cap {
+                Some(cap) => self.http.get_text_capped(url, cap),
+                None => self.http.get_text(url),
+            };
+        }
+        let answer = match cap {
+            Some(cap) => self.http.get_text_capped_login(url, cap),
+            None => self.http.get_text_login(url),
+        };
+        self.note_login_answer(&answer);
+        answer.map(|answer| answer.body)
+    }
+
+    // 토큰을 실은 요청의 결과를 보고 github-token의 기록을 남깁니다. 거절로 보는 상태(401, 한도 표시 없는 403)는 위의 refused와 같아야 합니다. 한쪽을 바꾸면 함께 바꿉니다.
+    // 401이면 실패로 적고 이 실행에서 토큰을 버립니다.
+    // 한도 표시 없는 403이면 실패로 적고 수를 셉니다. 이 실행의 둘째에서 토큰을 버립니다(첫째 뒤에는 다른 물음에 계속 싣습니다).
+    // 성공한 응답에 권한 머리의 값이 있었으면 실패로 적고 토큰을 버립니다. 받은 본문은 부르는 쪽이 그대로 씁니다.
+    // 거절이 아니고 응답을 받았으면 성공입니다. 연결 오류가 아닌 결과(성공, 404, 한도, 다른 상태, 너무 큼)는 모두 응답을 받은 것으로 봅니다.
+    // 시간 초과·연결 실패로 응답을 받지 못했으면 성공도 실패도 적지 않습니다.
+    // 기록은 첫 실패의 글만 남기고 성공이 실패를 되돌리지 않으므로, 남는 글은 먼저 일어난 거절 하나이고 성공 뒤에 온 거절도 실패로 바뀝니다.
+    fn note_login_answer(&mut self, answer: &Result<LoginBody, NetError>) {
+        match answer {
+            Err(NetError::Transport(_)) => {}
+            Err(NetError::Status(401)) => {
+                self.token_off = true;
+                self.record(GITHUB_TOKEN, Event::Failure(TOKEN_REFUSED.to_string()));
+            }
+            Err(NetError::Status(403)) => {
+                self.plain_403 = self.plain_403.saturating_add(1);
+                if self.plain_403 >= 2 {
+                    self.token_off = true;
+                }
+                self.record(GITHUB_TOKEN, Event::Failure(TOKEN_BLOCKED.to_string()));
+            }
+            // 결정 31. 이 갈래를 지우면 권한 머리를 보지 않습니다.
+            Ok(body) if body.scoped => {
+                self.token_off = true;
+                self.record(GITHUB_TOKEN, Event::Failure(TOKEN_SCOPED.to_string()));
+            }
+            _ => self.record(GITHUB_TOKEN, Event::Network),
+        }
+    }
+
+    // login이 Allowed이고 클라이언트가 그 주소에 토큰을 실을 수 있을 때만 토큰을 싣습니다.
     // 조용히 한 번 묻는 GET입니다. 읽어 둔 값이 낡았는지 한 번 확인할 때 씁니다.
     // 아래 가운데 하나라도 맞으면 아무것도 보내지 않고 아무것도 적지 않고 NotAsked입니다.
     //  - 오프라인입니다.
     //  - 이 실행이 그 열쇠(key)로 이미 요청을 보냈습니다. (답을 받았든 받지 못했든)
-    //  - 그 출처의 조회 기록이 이미 실패입니다.
+    //  - 그 출처의 조회 기록이 이미 실패이고 그 글이 한도의 글(LIMIT_ERROR로 시작)이 아닙니다.
     //  - 실행 전체 시한이 지났습니다.
-    //  - 그 출처가 요청 한도로 막혔습니다. (이 실행에서 걸렸거나, 캐시 폴더에 적힌 다시 찰 때가 아직 지나지 않았습니다)
+    //  - 그 출처가 시간 초과·연결 실패로 차단돼 있습니다.
+    //  - 이 요청의 한도 열쇠가 요청 한도로 막혔습니다. (이 실행에서 걸렸거나, 캐시 폴더에 적힌 다시 찰 때가 아직 지나지 않았습니다)
     // 아니면 열쇠를 적어 두고 요청을 한 번 보냅니다. 성공이면 Body(본문)이고 그 밖은 모두(404도) Failed입니다.
-    // 어느 쪽이든 조회 기록(statuses)과 차단 목록(down)과 캐시를 건드리지 않고 경고도 내지 않습니다.
-    // 다만 답이 요청 한도이면 보통 요청처럼 그 출처를 이 실행에서 막고, 다시 찰 때를 알면 캐시 폴더에 적습니다.
+    // 어느 쪽이든 조회 기록(statuses)과 차단 목록(down)과 캐시를 건드리지 않고 경고도 내지 않습니다. 토큰을 실은 요청이 응답을 받았을 때의 github-token의 기록만은 남깁니다.
+    // 다만 답이 요청 한도이면 보통 요청처럼 그 한도의 열쇠를 이 실행에서 막고, 다시 찰 때를 알면 캐시 폴더에 적습니다.
     // (그 파일을 쓰지 못해도 말없이 넘어갑니다)
     // 캐시를 바꿀지, 기록을 남길지(record_network)는 받은 본문을 읽어 본 부르는 쪽이 정합니다.
-    pub fn get_quiet(&mut self, source: &str, key: &str, url: &str) -> QuietGet {
-        let failed = self.statuses.iter().any(|s| s.source == source && !s.ok);
+    // 토큰을 실은 요청이 거절되면 시한과 로그인 없는 쪽의 한도만 다시 보고 토큰 없이 한 번 더 묻습니다. 보내지 못하면 Failed입니다.
+    pub fn get_quiet_with(&mut self, login: Login, source: &str, key: &str, url: &str) -> QuietGet {
+        let carried = self.sends_token(login, url);
+        let limit = limit_key(carried, source);
+        // 한도의 글로 실패한 기록은 여기서 세지 않습니다. 한도는 아래 맨 끝에서 이 요청의 한도 열쇠로 봅니다.
+        let failed = self.statuses.iter().any(|s| {
+            s.source == source
+                && !s.ok
+                && !s
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.starts_with(LIMIT_ERROR))
+        });
         let late = self
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline);
+        // 한도는 캐시 폴더의 파일을 읽을 수 있어 맨 끝에 둡니다.
         if self.offline
             || self.requested.contains(key)
             || failed
             || late
-            || self.limit_of(source).is_some()
+            || self.down.contains(source)
+            || self.limit_of(limit).is_some()
         {
             return QuietGet::NotAsked;
         }
         self.requested.insert(key.to_string());
-        match self.http.get_text(url) {
+        let first = self.send(carried, url, None);
+        let (result, limit) = if carried && refused(&first) {
+            // 거절된 요청은 토큰 없이 한 번 다시 묻습니다. 그 앞에 실행 시한(이 자리에서 다시 잽니다)과 로그인 없는 쪽의 한도만 다시 봅니다.
+            // 이 부름의 처음에 본 나머지 조건은 그 사이에 바뀌지 않습니다. 다시 물은 요청의 한도 열쇠는 출처 이름입니다.
+            let late = self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline);
+            if late || self.limit_of(source).is_some() {
+                return QuietGet::Failed;
+            }
+            (self.send(false, url, None), source)
+        } else {
+            (first, limit)
+        };
+        match result {
             Ok(body) => QuietGet::Body(body),
-            Err(NetError::RateLimited(limit)) => {
+            Err(NetError::RateLimited(hit)) => {
                 // 파일을 쓰지 못한 오류는 버립니다. 이 길은 기록도 경고도 남기지 않습니다.
-                let _ = self.note_limit(source, &limit);
+                let _ = self.note_limit(limit, &hit);
                 QuietGet::Failed
             }
             Err(_) => QuietGet::Failed,
         }
+    }
+
+    // 토큰을 붙이지 않는 물음입니다. 같은 이름의 _with를 Login::Never로 부릅니다.
+    // 지금은 시험만 부릅니다. 제품 코드는 붙여도 되는지를 말하는 _with를 부릅니다.
+    #[cfg(test)]
+    pub fn get_quiet(&mut self, source: &str, key: &str, url: &str) -> QuietGet {
+        self.get_quiet_with(Login::Never, source, key, url)
     }
 
     // 캐시를 쓰지 않는 POST입니다. offline이면 요청하지 않고 None입니다.
@@ -391,20 +590,20 @@ impl<'a> Net<'a> {
             self.record_offline(source);
             return None;
         }
-        if self.skip_request(source) {
+        if self.skip_request(source, source) {
             return None;
         }
         let result = self.http.post_json(url, body);
-        self.record_result(source, &result);
+        self.record_result(source, source, &result);
         result.ok()
     }
 
     // 요청을 보내지 말아야 하면 그 사실을 기록하고 true를 돌려줍니다.
-    // 1) 이 출처가 요청 한도로 막혔다(이 실행에서, 또는 캐시 폴더에 적힌 다시 찰 때가 아직 지나지 않음)
+    // 1) 이 요청의 한도 열쇠(limit)가 요청 한도로 막혔다(이 실행에서, 또는 캐시 폴더에 적힌 다시 찰 때가 아직 지나지 않음)
     // 2) 이 출처가 이미 시간 초과·연결 실패를 냈다 3) 실행 전체 시한이 지났다
-    // 한도로 막힌 출처의 문구에는 `(이후 요청 생략)`을 붙이지 않습니다.
-    fn skip_request(&mut self, source: &str) -> bool {
-        if let Some(until) = self.limit_of(source) {
+    // 한도로 건너뛴 때의 문구에는 `(이후 요청 생략)`을 붙이지 않습니다.
+    fn skip_request(&mut self, source: &str, limit: &str) -> bool {
+        if let Some(until) = self.limit_of(limit) {
             self.record(source, Event::Failure(limit_error(until)));
             return true;
         }
@@ -436,12 +635,12 @@ impl<'a> Net<'a> {
 
     // 요청 결과를 출처 기록에 남깁니다. 404는 "없음"이라 성공입니다.
     // 시간 초과·연결 실패(Transport)는 그 출처를 차단합니다.
-    // 요청 한도(RateLimited)도 그 출처를 막고, 다시 찰 때를 알면 캐시 폴더에 적은 뒤 그 때를 문구에 씁니다.
-    fn record_result(&mut self, source: &str, result: &Result<String, NetError>) {
+    // 요청 한도(RateLimited)도 그 요청의 한도 열쇠를 막고, 다시 찰 때를 알면 캐시 폴더에 적은 뒤 그 때를 문구에 씁니다.
+    fn record_result(&mut self, source: &str, limit: &str, result: &Result<String, NetError>) {
         match result {
             Ok(_) | Err(NetError::NotFound) => self.record(source, Event::Network),
-            Err(NetError::RateLimited(limit)) => {
-                let (until, written) = self.note_limit(source, limit);
+            Err(NetError::RateLimited(hit)) => {
+                let (until, written) = self.note_limit(limit, hit);
                 if let Some(e) = written {
                     self.warn(format!("경고: 캐시를 쓰지 못했습니다: {e:#}"));
                 }
@@ -456,29 +655,29 @@ impl<'a> Net<'a> {
         }
     }
 
-    // 그 출처가 요청 한도로 막혔으면 Some(다시 찰 때, 모르면 None)입니다.
-    // 이 실행에서 처음 보는 출처면 캐시 폴더에 적힌 때를 읽어, 아직 지나지 않았으면 이 실행 동안 막습니다.
-    fn limit_of(&mut self, source: &str) -> Option<Option<DateTime<Utc>>> {
-        if let Some(until) = self.limited.get(source) {
+    // 그 한도의 열쇠가 요청 한도로 막혔으면 Some(다시 찰 때, 모르면 None)입니다.
+    // 이 실행에서 처음 보는 열쇠면 캐시 폴더에 적힌 때를 읽어, 아직 지나지 않았으면 이 실행 동안 막습니다.
+    fn limit_of(&mut self, limit: &str) -> Option<Option<DateTime<Utc>>> {
+        if let Some(until) = self.limited.get(limit) {
             return Some(*until);
         }
-        let until = self.cache.limit_until(source)?;
-        self.limited.insert(source.to_string(), Some(until));
+        let until = self.cache.limit_until(limit)?;
+        self.limited.insert(limit.to_string(), Some(until));
         Some(Some(until))
     }
 
-    // 받은 요청 한도로 그 출처를 이 실행 동안 막고 다시 찰 때를 정합니다.
+    // 받은 요청 한도로 그 한도의 열쇠를 이 실행 동안 막고 다시 찰 때를 정합니다.
     // retry-after(초)가 있으면 지금 + 그 초, 없으면 x-ratelimit-reset(epoch 초)입니다.
     // 그 때가 지금보다 늦지 않으면 모르는 것으로 보고, 지금 + LIMIT_MAX보다 늦으면 거기서 자릅니다.
     // 때를 알면 캐시 폴더에 적습니다. 돌려주는 값은 (그 때, 파일을 쓰지 못했으면 그 오류)입니다.
     fn note_limit(
         &mut self,
-        source: &str,
-        limit: &RateLimit,
+        limit: &str,
+        hit: &RateLimit,
     ) -> (Option<DateTime<Utc>>, Option<anyhow::Error>) {
         let now = self.now;
         let cap = now + LIMIT_MAX;
-        let until = match limit.retry_after {
+        let until = match hit.retry_after {
             // 자를 때보다 긴 초는 자른 때와 같으므로, 더하기 전에 줄여 넘침을 막습니다.
             Some(secs) => {
                 let secs = i64::try_from(secs)
@@ -486,14 +685,14 @@ impl<'a> Net<'a> {
                     .min(LIMIT_MAX.num_seconds());
                 Some(now + chrono::Duration::seconds(secs))
             }
-            None => limit
+            None => hit
                 .reset_at
                 .and_then(|reset| DateTime::from_timestamp(reset, 0)),
         }
         .filter(|until| *until > now)
         .map(|until| until.min(cap));
-        self.limited.insert(source.to_string(), until);
-        let written = until.and_then(|until| self.cache.put_limit(source, until).err());
+        self.limited.insert(limit.to_string(), until);
+        let written = until.and_then(|until| self.cache.put_limit(limit, until).err());
         (until, written)
     }
 
@@ -515,7 +714,7 @@ impl<'a> Net<'a> {
         self.record(source, Event::Failure(error));
     }
 
-    // 그 출처에 네트워크 성공을 적습니다. get_quiet로 받은 본문에서 쓸 값을 읽어 낸 부르는 쪽이 부릅니다.
+    // 그 출처에 네트워크 성공을 적습니다. get_quiet_with로 받은 본문에서 쓸 값을 읽어 낸 부르는 쪽이 부릅니다.
     // 캐시로만 채운 기록은 네트워크 기록으로 바뀌고, 실패 기록은 되돌리지 않습니다. (아래 record의 규칙 그대로)
     pub fn record_network(&mut self, source: &str) {
         self.record(source, Event::Network);
@@ -1813,5 +2012,1480 @@ mod tests {
             net.get_result_capped("github", &url("/fit"), 10).unwrap(),
             "x".repeat(10)
         );
+    }
+
+    const BEARER: &str = "Bearer demo-token-1";
+    const A: Option<Login> = Some(Login::Allowed);
+    const N: Option<Login> = Some(Login::Never);
+
+    // 토큰이 든 클라이언트입니다. origin(모의 서버의 주소)이 허용 주소입니다.
+    fn login_http(origin: &str) -> Http {
+        Http::with_token_at(token::demo_token("demo-token-1"), origin).unwrap()
+    }
+
+    // 세 길입니다.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        Fetch,
+        Quiet,
+        Capped,
+    }
+    const WAYS: [Way; 3] = [Way::Fetch, Way::Quiet, Way::Capped];
+
+    // 그 길로 출처 github에 `{base}/{name}`을 한 번 묻습니다. 캐시 열쇠는 `github/{name}`입니다.
+    // login이 None이면 옛 이름(fetch, get_quiet, get_result_capped)으로 묻습니다. 받은 본문이 없으면 None입니다.
+    fn ask(
+        net: &mut Net,
+        way: Way,
+        login: Option<Login>,
+        base: &str,
+        name: &str,
+    ) -> Option<String> {
+        let (key, url) = (format!("github/{name}"), format!("{base}/{name}"));
+        let body = |got: QuietGet| match got {
+            QuietGet::Body(body) => Some(body),
+            _ => None,
+        };
+        match (way, login) {
+            (Way::Fetch, None) => net.fetch("github", &key, &url),
+            (Way::Fetch, Some(login)) => net.fetch_with(login, "github", &key, &url),
+            (Way::Quiet, None) => body(net.get_quiet("github", &key, &url)),
+            (Way::Quiet, Some(login)) => body(net.get_quiet_with(login, "github", &key, &url)),
+            (Way::Capped, None) => net.get_result_capped("github", &url, 1 << 20).ok(),
+            (Way::Capped, Some(login)) => net
+                .get_result_capped_with(login, "github", &url, 1 << 20)
+                .ok(),
+        }
+    }
+
+    // 머리가 맞는 GET만 받는 mock의 앞부분입니다. bearer가 true면 토큰을 실은 요청만, false면 authorization 머리가 없는 요청만 받습니다.
+    fn on(server: &mut mockito::Server, path: &str, bearer: bool) -> mockito::Mock {
+        let header = if bearer {
+            mockito::Matcher::from(BEARER)
+        } else {
+            mockito::Matcher::Missing
+        };
+        server
+            .mock("GET", path)
+            .match_header("authorization", header)
+    }
+
+    // 토큰이 없는 클라이언트에서는 새 이름에 Login::Allowed를 주어도 옛 이름과 똑같습니다.
+    // 같은 물음 일곱을 옛 이름으로 한 번, 새 이름으로 한 번 돌려 받은 답, 조회 기록, 경고, 한도 파일을 견줍니다.
+    #[test]
+    fn without_a_token_the_login_ways_are_the_plain_ways() {
+        let until = t0() + chrono::Duration::minutes(30);
+        let run = |login: Option<Login>| {
+            let mut server = mockito::Server::new();
+            let mocks = [
+                on(&mut server, "/one", false)
+                    .with_body("new")
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/two", false)
+                    .with_body("new")
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/three", false)
+                    .with_body("new")
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/gone", false)
+                    .with_status(404)
+                    .expect(1)
+                    .create(),
+                limited(&mut server, "/limit", until),
+                on(&mut server, "/after", false).expect(0).create(),
+                on(&mut server, "/late", false).expect(0).create(),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().into(), t0());
+            let (http, sources) = (Http::new().unwrap(), Sources::default());
+            let mut net = Net::new(&http, &cache, &sources, false, t0());
+            let asks = [
+                (Way::Fetch, "one"),
+                (Way::Quiet, "two"),
+                (Way::Capped, "three"),
+                (Way::Fetch, "gone"),
+                (Way::Capped, "limit"),
+                (Way::Fetch, "after"),
+                (Way::Quiet, "late"),
+            ];
+            let got = asks.map(|(way, name)| ask(&mut net, way, login, &server.url(), name));
+            mocks.iter().for_each(|mock| mock.assert());
+            let files = ["github", "github-login"]
+                .map(|key| dir.path().join(format!("_limits/{key}.json")).exists());
+            (got, net.statuses.clone(), net.warnings.clone(), files)
+        };
+        let (old, new) = (run(None), run(A));
+        assert_eq!(old, new);
+        let body = || Some("new".to_string());
+        assert_eq!(new.0, [body(), body(), body(), None, None, None, None]);
+        assert_eq!(new.3, [true, false]); // 한도 파일은 지금의 이름 하나뿐입니다
+        assert_eq!(new.1.len(), 1, "{:?}", new.1); // github 한 줄뿐이고 github-token의 줄은 없습니다
+        assert_eq!(new.1[0].error, Some(limit_error(Some(until))));
+    }
+
+    #[test]
+    fn the_old_names_never_carry_the_token() {
+        let mut server = mockito::Server::new();
+        let plain = on(&mut server, "/x", false)
+            .with_body("ok")
+            .expect(6)
+            .create();
+        let posted = server
+            .mock("POST", "/x")
+            .match_header("authorization", mockito::Matcher::Missing)
+            .with_body("ok")
+            .expect(1)
+            .create();
+        // 토큰을 실은 GET은 어느 경로로도 오지 않아야 합니다.
+        let carried = server
+            .mock("GET", mockito::Matcher::Any)
+            .match_header("authorization", BEARER)
+            .expect(0)
+            .create();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        let (http, sources) = (login_http(&server.url()), Sources::default());
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        let url = format!("{}/x", server.url());
+        // 토큰이 붙을 수 있는 주소입니다. 그런데도 옛 이름으로는 붙지 않습니다.
+        assert!(http.carries(&url, Login::Allowed));
+        assert_eq!(net.fetch("github", "github/a", &url).as_deref(), Some("ok"));
+        assert_eq!(
+            net.fetch_refresh("github", "github/b", &url).as_deref(),
+            Some("ok")
+        );
+        assert_eq!(net.get("github", &url).as_deref(), Some("ok"));
+        assert_eq!(net.get_result("github", &url).unwrap(), "ok");
+        assert_eq!(net.get_result_capped("github", &url, 10).unwrap(), "ok");
+        assert_eq!(
+            net.get_quiet("github", "github/c", &url),
+            QuietGet::Body("ok".to_string())
+        );
+        assert_eq!(
+            net.post("github", &url, &serde_json::json!({})).as_deref(),
+            Some("ok")
+        );
+        plain.assert();
+        posted.assert();
+        carried.assert();
+        assert!(
+            net.statuses.iter().all(|s| s.source != "github-token"),
+            "{:?}",
+            net.statuses
+        );
+    }
+
+    #[test]
+    fn a_token_rides_only_when_the_caller_allows_it() {
+        for way in WAYS {
+            let mut server = mockito::Server::new();
+            let mocks = [
+                on(&mut server, "/a", true)
+                    .with_body("login")
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/a", false).expect(0).create(),
+                on(&mut server, "/b", false)
+                    .with_body("plain")
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/b", true).expect(0).create(),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().into(), t0());
+            let (http, sources) = (login_http(&server.url()), Sources::default());
+            let mut net = Net::new(&http, &cache, &sources, false, t0());
+            let base = server.url();
+            assert_eq!(
+                ask(&mut net, way, A, &base, "a").as_deref(),
+                Some("login"),
+                "{way:?}"
+            );
+            assert_eq!(
+                ask(&mut net, way, N, &base, "b").as_deref(),
+                Some("plain"),
+                "{way:?}"
+            );
+            mocks.iter().for_each(|mock| mock.assert());
+            let mark = status_of(&net, "github-token");
+            assert!(
+                mark.ok && !mark.cached && mark.error.is_none(),
+                "{way:?}: {mark:?}"
+            );
+            if way == Way::Quiet {
+                // 조용한 길은 github의 줄을 건드리지 않습니다.
+                assert_eq!(net.statuses.len(), 1, "{way:?}: {:?}", net.statuses);
+            } else {
+                assert!(status_of(&net, "github").ok, "{way:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn github_token_is_marked_only_when_an_answer_came() {
+        // (가) 토큰을 실은 요청이 500을 받았습니다. 응답을 받았으니 github-token은 성공이고, 실패는 github의 것입니다.
+        let mut server = mockito::Server::new();
+        let mocks = [
+            on(&mut server, "/bad", true)
+                .with_status(500)
+                .expect(1)
+                .create(),
+            on(&mut server, "/bad", false).expect(0).create(),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        let (http, sources) = (login_http(&server.url()), Sources::default());
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        assert_eq!(ask(&mut net, Way::Fetch, A, &server.url(), "bad"), None);
+        mocks.iter().for_each(|mock| mock.assert());
+        assert!(status_of(&net, "github-token").ok);
+        assert_eq!(
+            status_of(&net, "github").error.as_deref(),
+            Some("응답 오류 (500)")
+        );
+
+        // (나) 캐시로 답한 물음은 요청을 보내지 않아 github-token의 줄이 없습니다.
+        let mut server = mockito::Server::new();
+        let unasked = on(&mut server, "/have", true).expect(0).create();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        cache.put("github/have", "kept").unwrap();
+        let (http, sources) = (login_http(&server.url()), Sources::default());
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        assert_eq!(
+            ask(&mut net, Way::Fetch, A, &server.url(), "have").as_deref(),
+            Some("kept")
+        );
+        unasked.assert();
+        assert!(
+            net.statuses.iter().all(|s| s.source != "github-token"),
+            "{:?}",
+            net.statuses
+        );
+
+        // (다) 토큰을 실은 요청이 404를 받았습니다. 응답을 받았으니 github-token은 성공이고, 거절이 아니라 토큰 없이 다시 묻지 않습니다.
+        for way in WAYS {
+            let mut server = mockito::Server::new();
+            let mocks = [
+                on(&mut server, "/gone", true)
+                    .with_status(404)
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/gone", false).expect(0).create(),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().into(), t0());
+            let (http, sources) = (login_http(&server.url()), Sources::default());
+            let mut net = Net::new(&http, &cache, &sources, false, t0());
+            let base = server.url();
+            assert_eq!(ask(&mut net, way, A, &base, "gone"), None, "{way:?}");
+            if way == Way::Fetch {
+                // 그 열쇠를 없음으로 기억해 다시 보내지 않습니다.
+                assert_eq!(ask(&mut net, way, A, &base, "gone"), None, "{way:?}");
+            }
+            mocks.iter().for_each(|mock| mock.assert());
+            let token = status_of(&net, "github-token");
+            assert_eq!(
+                (token.ok, token.cached, token.error.as_deref()),
+                (true, false, None),
+                "{way:?}"
+            );
+            if way == Way::Quiet {
+                assert_eq!(net.statuses.len(), 1, "{:?}", net.statuses);
+            } else {
+                let github = status_of(&net, "github");
+                assert_eq!(
+                    (github.ok, github.error.as_deref()),
+                    (true, None),
+                    "{way:?}"
+                );
+            }
+        }
+
+        // (라) 토큰을 실은 요청의 몸이 윗값을 넘었습니다. 응답을 받았으니 github-token은 성공이고, 실패는 github의 것입니다.
+        let mut server = mockito::Server::new();
+        let mocks = [
+            on(&mut server, "/big", true)
+                .with_body("12345678901")
+                .expect(1)
+                .create(),
+            on(&mut server, "/big", false).expect(0).create(),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        let (http, sources) = (login_http(&server.url()), Sources::default());
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        let url = format!("{}/big", server.url());
+        let got = net.get_result_capped_with(Login::Allowed, "github", &url, 10);
+        assert!(matches!(got, Err(NetError::TooLarge)), "{got:?}");
+        mocks.iter().for_each(|mock| mock.assert());
+        assert!(status_of(&net, "github-token").ok);
+        assert_eq!(
+            status_of(&net, "github").error.as_deref(),
+            Some("응답이 너무 큼")
+        );
+    }
+
+    #[test]
+    fn each_limit_key_stops_only_its_own_requests() {
+        let until = t0() + chrono::Duration::minutes(30);
+        for way in WAYS {
+            // (가) 로그인 없는 쪽의 한도가 적혀 있어도 토큰을 실은 요청은 갑니다. 싣지 않은 요청은 가지 않습니다.
+            let mut server = mockito::Server::new();
+            let mocks = [
+                on(&mut server, "/a", true)
+                    .with_body("login")
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/b", false).expect(0).create(),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().into(), t0());
+            cache.put_limit("github", until).unwrap();
+            let (http, sources) = (login_http(&server.url()), Sources::default());
+            let mut net = Net::new(&http, &cache, &sources, false, t0());
+            let base = server.url();
+            assert_eq!(
+                ask(&mut net, way, A, &base, "a").as_deref(),
+                Some("login"),
+                "{way:?}"
+            );
+            assert_eq!(ask(&mut net, way, N, &base, "b"), None, "{way:?}");
+            mocks.iter().for_each(|mock| mock.assert());
+
+            // (나) 토큰을 실은 쪽의 한도가 적혀 있어도 싣지 않은 요청은 갑니다. 토큰을 실은 요청은 가지 않습니다.
+            let mut server = mockito::Server::new();
+            let mocks = [
+                on(&mut server, "/b", false)
+                    .with_body("plain")
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/a", true).expect(0).create(),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().into(), t0());
+            cache.put_limit(LOGIN_LIMIT, until).unwrap();
+            let (http, sources) = (login_http(&server.url()), Sources::default());
+            let mut net = Net::new(&http, &cache, &sources, false, t0());
+            let base = server.url();
+            assert_eq!(
+                ask(&mut net, way, N, &base, "b").as_deref(),
+                Some("plain"),
+                "{way:?}"
+            );
+            assert_eq!(ask(&mut net, way, A, &base, "a"), None, "{way:?}");
+            mocks.iter().for_each(|mock| mock.assert());
+        }
+    }
+
+    #[test]
+    fn a_limit_on_a_carried_request_is_kept_under_github_login() {
+        assert_eq!(
+            (LOGIN_LIMIT, GITHUB_TOKEN),
+            ("github-login", "github-token")
+        );
+        let until = t0() + chrono::Duration::minutes(30);
+        for way in WAYS {
+            // 한도의 표시가 달린 403(다시 찰 때를 앎)과 머리 없는 429(모름)입니다.
+            for answer in ["한도", "429"] {
+                let timed = answer == "한도";
+                let mut server = mockito::Server::new();
+                let hit = on(&mut server, "/a", true);
+                let hit = if timed {
+                    hit.with_status(403)
+                        .with_header("x-ratelimit-remaining", "0")
+                        .with_header("x-ratelimit-reset", &until.timestamp().to_string())
+                } else {
+                    hit.with_status(429)
+                };
+                let mocks = [
+                    hit.expect(1).create(),
+                    on(&mut server, "/a", false).expect(0).create(),
+                    on(&mut server, "/b", true).expect(0).create(),
+                    on(&mut server, "/c", false)
+                        .with_body("plain")
+                        .expect(1)
+                        .create(),
+                ];
+                let dir = tempfile::tempdir().unwrap();
+                let cache = Cache::new(dir.path().into(), t0());
+                let (http, sources) = (login_http(&server.url()), Sources::default());
+                let mut net = Net::new(&http, &cache, &sources, false, t0());
+                let (base, case) = (server.url(), format!("{way:?} {answer}"));
+                // 로그인 없이 다시 묻지 않습니다.
+                assert_eq!(ask(&mut net, way, A, &base, "a"), None, "{case}");
+                // 같은 열쇠(github-login)의 다음 물음은 막힙니다.
+                assert_eq!(ask(&mut net, way, A, &base, "b"), None, "{case}");
+                // 다른 쪽(github)은 묻습니다.
+                assert_eq!(
+                    ask(&mut net, way, N, &base, "c").as_deref(),
+                    Some("plain"),
+                    "{case}"
+                );
+                mocks.iter().for_each(|mock| mock.assert());
+                if timed {
+                    assert_eq!(cache.limit_until(LOGIN_LIMIT), Some(until), "{case}");
+                    assert!(
+                        dir.path().join("_limits/github-login.json").exists(),
+                        "{case}"
+                    );
+                } else {
+                    assert_eq!(cache.limit_until(LOGIN_LIMIT), None, "{case}");
+                }
+                assert_eq!(cache.limit_until("github"), None, "{case}");
+                assert!(!dir.path().join("_limits/github.json").exists(), "{case}");
+                assert!(status_of(&net, "github-token").ok, "{case}");
+                if way == Way::Quiet {
+                    assert_eq!(net.statuses.len(), 1, "{case}: {:?}", net.statuses);
+                } else {
+                    let text = if timed {
+                        limit_error(Some(until))
+                    } else {
+                        "요청 한도가 참".to_string()
+                    };
+                    assert_eq!(status_of(&net, "github").error, Some(text), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_sides_share_the_day_cache_and_the_asked_keys() {
+        let mut server = mockito::Server::new();
+        let tool = on(&mut server, "/tool", true)
+            .with_body("body")
+            .expect(1)
+            .create();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        let (http, sources) = (login_http(&server.url()), Sources::default());
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        let (base, url) = (server.url(), format!("{}/tool", server.url()));
+        assert_eq!(
+            ask(&mut net, Way::Fetch, A, &base, "tool").as_deref(),
+            Some("body")
+        );
+        // 같은 실행에서 이미 보낸 열쇠는 어느 쪽으로도 조용히 다시 묻지 않습니다.
+        assert_eq!(
+            net.get_quiet_with(Login::Allowed, "github", "github/tool", &url),
+            QuietGet::NotAsked
+        );
+        assert_eq!(
+            net.get_quiet("github", "github/tool", &url),
+            QuietGet::NotAsked
+        );
+        // 같은 캐시로 지은 토큰 없는 새 Net은 토큰을 실어 받아 둔 본문을 24시간 캐시에서 읽습니다.
+        let plain = Http::new().unwrap();
+        let mut net = Net::new(&plain, &cache, &sources, false, t0());
+        assert_eq!(
+            ask(&mut net, Way::Fetch, None, &base, "tool").as_deref(),
+            Some("body")
+        );
+        tool.assert(); // 여전히 한 번입니다
+    }
+
+    #[test]
+    fn a_plain_limit_does_not_stop_a_carried_quiet_ask() {
+        let until = t0() + chrono::Duration::minutes(30);
+        let sources = Sources::default();
+
+        // (가) 토큰이 있으면, 로그인 없는 요청이 한도에 걸린 뒤에도 토큰을 실은 조용한 물음은 갑니다.
+        let mut server = mockito::Server::new();
+        let tree = limited(&mut server, "/tree", until);
+        let tool = on(&mut server, "/tool", true)
+            .with_body("new")
+            .expect(1)
+            .create();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        let http = login_http(&server.url());
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        let base = server.url();
+        assert_eq!(
+            net.fetch("github", "github/trees/demo/skill", &format!("{base}/tree")),
+            None
+        );
+        assert_eq!(
+            net.get_quiet_with(
+                Login::Allowed,
+                "github",
+                "github/tool",
+                &format!("{base}/tool")
+            ),
+            QuietGet::Body("new".to_string())
+        );
+        tree.assert();
+        tool.assert();
+        assert_eq!(
+            status_of(&net, "github").error,
+            Some(limit_error(Some(until)))
+        );
+
+        // (나) 토큰이 없으면 지금처럼 묻지 않습니다.
+        let mut server = mockito::Server::new();
+        let tree = limited(&mut server, "/tree", until);
+        let tool = server.mock("GET", "/tool").expect(0).create();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        let http = Http::new().unwrap();
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        let base = server.url();
+        assert_eq!(
+            net.fetch("github", "github/trees/demo/skill", &format!("{base}/tree")),
+            None
+        );
+        assert_eq!(
+            net.get_quiet_with(
+                Login::Allowed,
+                "github",
+                "github/tool",
+                &format!("{base}/tool")
+            ),
+            QuietGet::NotAsked
+        );
+        tree.assert();
+        tool.assert();
+        assert_eq!(
+            status_of(&net, "github").error,
+            Some(limit_error(Some(until)))
+        );
+
+        // (다) 한도가 아닌 실패가 적힌 출처에는 토큰이 있어도 묻지 않습니다.
+        let mut server = mockito::Server::new();
+        let tool = on(&mut server, "/tool", true).expect(0).create();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        let http = login_http(&server.url());
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        net.record_failure("github", "demo".to_string());
+        assert_eq!(
+            net.get_quiet_with(
+                Login::Allowed,
+                "github",
+                "github/tool",
+                &format!("{}/tool", server.url())
+            ),
+            QuietGet::NotAsked
+        );
+        tool.assert();
+    }
+
+    #[test]
+    fn a_quiet_ask_is_not_sent_to_a_source_that_went_down_after_a_limit() {
+        let until = t0() + chrono::Duration::minutes(30);
+        let mut server = mockito::Server::new();
+        let tree = limited(&mut server, "/tree", until);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        // 닫힌 포트가 허용 주소입니다. 토큰을 실은 요청은 연결 실패로 끝납니다.
+        let (http, sources) = (login_http("http://127.0.0.1:9"), Sources::default());
+        assert!(http.carries("http://127.0.0.1:9/a", Login::Allowed));
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        // ① 로그인 없는 요청이 한도에 걸립니다. github의 기록은 한도의 글입니다.
+        assert_eq!(
+            net.fetch(
+                "github",
+                "github/trees/demo/skill",
+                &format!("{}/tree", server.url())
+            ),
+            None
+        );
+        // ② 토큰을 실은 요청이 연결 실패로 끝나 출처가 차단됩니다. 기록에는 첫 실패의 글이 남습니다.
+        assert_eq!(
+            net.fetch_with(Login::Allowed, "github", "github/a", "http://127.0.0.1:9/a"),
+            None
+        );
+        // ③ 조용한 물음은 차단 목록을 보고 보내지 않습니다. 보지 않으면 보내서 Failed가 됩니다.
+        assert_eq!(
+            net.get_quiet_with(Login::Allowed, "github", "github/b", "http://127.0.0.1:9/b"),
+            QuietGet::NotAsked
+        );
+        tree.assert();
+        assert_eq!(
+            status_of(&net, "github").error,
+            Some(limit_error(Some(until)))
+        );
+        // 응답을 받지 못했으니 github-token의 줄은 없습니다.
+        assert!(
+            net.statuses.iter().all(|s| s.source != "github-token"),
+            "{:?}",
+            net.statuses
+        );
+    }
+
+    #[test]
+    fn last_limited_looks_at_the_key_of_the_last_capped_ask() {
+        // 짝은 (마지막 윗값 있는 물음의 한도 열쇠가 막혔는가, 로그인 없는 쪽의 열쇠가 막혔는가)입니다.
+        fn pair(net: &mut Net) -> (bool, bool) {
+            (net.last_limited(), net.is_limited("github"))
+        }
+        let until = t0() + chrono::Duration::minutes(30);
+        let sources = Sources::default();
+
+        // (가) 토큰이 없으면 붙여도 되는 물음도 github 열쇠를 씁니다.
+        let mut server = mockito::Server::new();
+        let a = server.mock("GET", "/a").with_status(429).expect(1).create();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        let http = Http::new().unwrap();
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        assert!(!net.last_limited()); // 윗값 있는 물음을 아직 하지 않았습니다
+        assert_eq!(ask(&mut net, Way::Capped, A, &server.url(), "a"), None);
+        a.assert();
+        assert_eq!(pair(&mut net), (true, true));
+
+        // (나) 오프라인이라 보내지 않았어도 쓰려던 열쇠가 남습니다. 서버는 두지 않습니다.
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        cache.put_limit("github", until).unwrap();
+        let mut net = Net::new(&http, &cache, &sources, true, t0());
+        assert_eq!(
+            ask(&mut net, Way::Capped, None, "http://127.0.0.1:9", "a"),
+            None
+        );
+        assert_eq!(pair(&mut net), (true, true));
+
+        // (다) 토큰을 실은 물음이 한도가 아닌 까닭으로 실패하면, 로그인 없는 쪽이 막혀 있어도 답은 false입니다.
+        let mut server = mockito::Server::new();
+        let a = on(&mut server, "/a", true)
+            .with_status(500)
+            .expect(1)
+            .create();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        cache.put_limit("github", until).unwrap();
+        let http = login_http(&server.url());
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        assert_eq!(ask(&mut net, Way::Capped, A, &server.url(), "a"), None);
+        a.assert();
+        assert_eq!(pair(&mut net), (false, true));
+
+        // (라) 토큰을 실은 물음이 한도에 걸리면 막힌 것은 github-login입니다. 이어서 로그인 없이 물으면 github 열쇠를 봅니다.
+        let mut server = mockito::Server::new();
+        let a = on(&mut server, "/a", true)
+            .with_status(429)
+            .expect(1)
+            .create();
+        let b = on(&mut server, "/b", false)
+            .with_body("plain")
+            .expect(1)
+            .create();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        let http = login_http(&server.url());
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        assert_eq!(ask(&mut net, Way::Capped, A, &server.url(), "a"), None);
+        assert_eq!(pair(&mut net), (true, false));
+        assert_eq!(
+            ask(&mut net, Way::Capped, N, &server.url(), "b").as_deref(),
+            Some("plain")
+        );
+        assert_eq!(pair(&mut net), (false, false));
+        a.assert();
+        b.assert();
+    }
+
+    // 한 물음의 결과입니다. 조용한 길은 QuietGet을 그대로, 나머지 두 길은 받은 본문(없으면 None)을 담습니다.
+    #[derive(Debug, PartialEq)]
+    enum Got {
+        Quiet(QuietGet),
+        Body(Option<String>),
+    }
+
+    // 그 길로 `{base}/a`를 붙여도 되는 물음으로 한 번 묻습니다. 캐시 열쇠는 `github/a`입니다.
+    // ask와 달리 조용한 길의 Failed(보냈지만 받지 못함)와 NotAsked(보내지 않음)를 가려 돌려줍니다.
+    fn ask_a(net: &mut Net, way: Way, base: &str) -> Got {
+        if way == Way::Quiet {
+            let url = format!("{base}/a");
+            Got::Quiet(net.get_quiet_with(Login::Allowed, "github", "github/a", &url))
+        } else {
+            Got::Body(ask(net, way, A, base, "a"))
+        }
+    }
+
+    // 본문을 받지 못한 물음의 결과입니다. 조용한 길은 요청을 보냈지만 받지 못한 것(Failed)입니다.
+    fn no_body(way: Way) -> Got {
+        if way == Way::Quiet {
+            Got::Quiet(QuietGet::Failed)
+        } else {
+            Got::Body(None)
+        }
+    }
+
+    #[test]
+    fn a_401_drops_the_token_and_asks_once_more_without_it() {
+        for way in WAYS {
+            let mut server = mockito::Server::new();
+            let mocks = [
+                on(&mut server, "/ok", true)
+                    .with_body("login")
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/a", true)
+                    .with_status(401)
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/a", false)
+                    .with_body("plain-a")
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/b", true).expect(0).create(),
+                on(&mut server, "/b", false)
+                    .with_body("plain-b")
+                    .expect(1)
+                    .create(),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().into(), t0());
+            let (http, sources) = (login_http(&server.url()), Sources::default());
+            let mut net = Net::new(&http, &cache, &sources, false, t0());
+            let base = server.url();
+            assert_eq!(
+                ask(&mut net, way, A, &base, "ok").as_deref(),
+                Some("login"),
+                "{way:?}"
+            );
+            assert!(status_of(&net, "github-token").ok, "{way:?}");
+            // 401을 받은 물음은 토큰 없이 한 번 다시 물어 답을 받습니다.
+            assert_eq!(
+                ask(&mut net, way, A, &base, "a").as_deref(),
+                Some("plain-a"),
+                "{way:?}"
+            );
+            // 뒤 요청은 붙여도 되는 물음이어도 토큰 없이 갑니다.
+            assert_eq!(
+                ask(&mut net, way, A, &base, "b").as_deref(),
+                Some("plain-b"),
+                "{way:?}"
+            );
+            mocks.iter().for_each(|mock| mock.assert());
+            // 성공 뒤에 온 거절도 실패로 바뀝니다.
+            assert_eq!(
+                status_of(&net, "github-token").error.as_deref(),
+                Some("토큰이 거절됨"),
+                "{way:?}"
+            );
+            if way == Way::Quiet {
+                // 조용한 길은 github의 줄을 건드리지 않습니다.
+                assert_eq!(net.statuses.len(), 1, "{way:?}: {:?}", net.statuses);
+            } else {
+                assert!(status_of(&net, "github").ok, "{way:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn after_a_401_the_second_ask_obeys_the_limit_and_the_deadline() {
+        // 401을 받고도 다시 묻지 못한 물음 뒤의 모습을 봅니다. text는 github의 줄에 남는 글이고, limited는 last_limited의 답입니다.
+        fn check(net: &mut Net, way: Way, got: Got, text: String, limited: bool, case: &str) {
+            assert_eq!(got, no_body(way), "{case}");
+            match way {
+                // 조용한 길은 github의 줄을 건드리지 않습니다. 남는 것은 github-token의 줄 하나입니다.
+                Way::Quiet => assert_eq!(net.statuses.len(), 1, "{case}: {:?}", net.statuses),
+                Way::Fetch => {
+                    assert_eq!(status_of(net, "github").error, Some(text), "{case}");
+                    // 요청이 실제로 나갔으니 그 열쇠는 물은 것으로 적힙니다.
+                    assert!(net.requested.contains("github/a"), "{case}");
+                }
+                Way::Capped => {
+                    assert_eq!(status_of(net, "github").error, Some(text), "{case}");
+                    assert_eq!(net.last_limited(), limited, "{case}");
+                }
+            }
+            assert_eq!(
+                status_of(net, "github-token").error.as_deref(),
+                Some("토큰이 거절됨"),
+                "{case}"
+            );
+        }
+        let until = t0() + chrono::Duration::minutes(30);
+        for way in WAYS {
+            // (한도) 로그인 없는 쪽이 이미 요청 한도로 막혀 있습니다. 다시 묻지 않습니다.
+            let mut server = mockito::Server::new();
+            let mocks = [
+                on(&mut server, "/a", true)
+                    .with_status(401)
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/a", false).expect(0).create(),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().into(), t0());
+            cache.put_limit("github", until).unwrap();
+            let (http, sources) = (login_http(&server.url()), Sources::default());
+            let mut net = Net::new(&http, &cache, &sources, false, t0());
+            let got = ask_a(&mut net, way, &server.url());
+            mocks.iter().for_each(|mock| mock.assert());
+            let case = format!("{way:?} 한도");
+            check(&mut net, way, got, limit_error(Some(until)), true, &case);
+
+            // (시한) 401이 실행 시한 뒤에 옵니다. 처음 요청은 시한 안에 나가고, 다시 묻기 전에는 시한이 지나 있습니다.
+            // 여유 300ms로 먼저 해 보고, 처음 요청이 시한 안에 나가지 못한 때만 여유 3초로 한 번 더 합니다.
+            for margin in [300, 3000] {
+                let mut server = mockito::Server::new();
+                let plain = on(&mut server, "/a", false).expect(0).create();
+                let dir = tempfile::tempdir().unwrap();
+                let cache = Cache::new(dir.path().into(), t0());
+                let (http, sources) = (login_http(&server.url()), Sources::default());
+                let mut net = Net::new(&http, &cache, &sources, false, t0());
+                // 시한은 Net을 지은 뒤 물음 바로 앞에서 정합니다. 클라이언트를 짓는 시간이 여유를 먹지 않습니다.
+                let deadline = Instant::now() + std::time::Duration::from_millis(margin);
+                // 본문 콜백은 답의 머리를 보내기 전에 불리므로, 401은 시한 + 50ms 뒤에 닿습니다.
+                let late = on(&mut server, "/a", true)
+                    .with_status(401)
+                    .with_body_from_request(move |_| {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        std::thread::sleep(left + std::time::Duration::from_millis(50));
+                        Vec::new()
+                    })
+                    .expect(1)
+                    .create();
+                net.deadline = Some(deadline);
+                let got = ask_a(&mut net, way, &server.url());
+                if margin == 300 && !late.matched() {
+                    continue; // 처음 요청이 나가기 전에 시한이 지났습니다. 더 긴 여유로 다시 합니다.
+                }
+                late.assert();
+                plain.assert();
+                let case = format!("{way:?} 시한");
+                check(&mut net, way, got, DEADLINE_ERROR.to_string(), false, &case);
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_carried_token_401_and_403_stay_plain_failures() {
+        // (가) 토큰이 없는 클라이언트입니다. 붙여도 되는 물음이어도 다시 묻지 않고 github-token의 줄도 없습니다.
+        for status in [401, 403] {
+            let mut server = mockito::Server::new();
+            let a = server
+                .mock("GET", "/a")
+                .with_status(status)
+                .expect(1)
+                .create();
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().into(), t0());
+            let (http, sources) = (Http::new().unwrap(), Sources::default());
+            let mut net = Net::new(&http, &cache, &sources, false, t0());
+            assert_eq!(
+                ask(&mut net, Way::Fetch, A, &server.url(), "a"),
+                None,
+                "{status}"
+            );
+            a.assert();
+            assert_eq!(net.statuses.len(), 1, "{status}: {:?}", net.statuses);
+            assert_eq!(
+                status_of(&net, "github").error,
+                Some(format!("응답 오류 ({status})")),
+                "{status}"
+            );
+        }
+
+        // (나) 토큰이 든 클라이언트라도 붙이지 않는 물음이 받은 401은 보통 실패입니다. 토큰은 그대로입니다.
+        let mut server = mockito::Server::new();
+        let mocks = [
+            on(&mut server, "/a", false)
+                .with_status(401)
+                .expect(1)
+                .create(),
+            on(&mut server, "/a", true).expect(0).create(),
+            on(&mut server, "/b", true)
+                .with_body("login")
+                .expect(1)
+                .create(),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        let (http, sources) = (login_http(&server.url()), Sources::default());
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        let base = server.url();
+        assert_eq!(ask(&mut net, Way::Fetch, N, &base, "a"), None);
+        assert!(
+            net.statuses.iter().all(|s| s.source != "github-token"),
+            "{:?}",
+            net.statuses
+        );
+        assert_eq!(
+            ask(&mut net, Way::Fetch, A, &base, "b").as_deref(),
+            Some("login")
+        );
+        mocks.iter().for_each(|mock| mock.assert());
+    }
+
+    #[test]
+    fn a_plain_403_asks_again_without_the_token_and_the_second_one_drops_it() {
+        for way in WAYS {
+            let mut server = mockito::Server::new();
+            let mocks = [
+                on(&mut server, "/a", true)
+                    .with_status(403)
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/a", false)
+                    .with_body("plain-a")
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/b", true)
+                    .with_body("login-b")
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/c", true)
+                    .with_status(403)
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/c", false)
+                    .with_body("plain-c")
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/d", true).expect(0).create(),
+                on(&mut server, "/d", false)
+                    .with_body("plain-d")
+                    .expect(1)
+                    .create(),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().into(), t0());
+            let (http, sources) = (login_http(&server.url()), Sources::default());
+            let mut net = Net::new(&http, &cache, &sources, false, t0());
+            let base = server.url();
+            // a와 c는 403을 받고 토큰 없이 다시 물은 답입니다. b는 첫 403 뒤에도 토큰을 실은 답이고,
+            // d는 둘째 403 뒤라 처음부터 토큰 없이 간 답입니다.
+            let asks = [
+                ("a", "plain-a"),
+                ("b", "login-b"),
+                ("c", "plain-c"),
+                ("d", "plain-d"),
+            ];
+            for (name, body) in asks {
+                assert_eq!(
+                    ask(&mut net, way, A, &base, name).as_deref(),
+                    Some(body),
+                    "{way:?} {name}"
+                );
+            }
+            mocks.iter().for_each(|mock| mock.assert());
+            assert_eq!(
+                status_of(&net, "github-token").error.as_deref(),
+                Some("토큰으로 읽지 못함 (403)"),
+                "{way:?}"
+            );
+            if way == Way::Quiet {
+                // 조용한 길은 github의 줄을 건드리지 않습니다.
+                assert_eq!(net.statuses.len(), 1, "{way:?}: {:?}", net.statuses);
+            } else {
+                assert!(status_of(&net, "github").ok, "{way:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_403_whose_second_ask_is_not_sent_still_counts_the_key_as_asked() {
+        let until = t0() + chrono::Duration::minutes(30);
+        let mut server = mockito::Server::new();
+        let mocks = [
+            on(&mut server, "/a", true)
+                .with_status(403)
+                .expect(1)
+                .create(),
+            on(&mut server, "/a", false).expect(0).create(),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        cache.put_limit("github", until).unwrap();
+        let (http, sources) = (login_http(&server.url()), Sources::default());
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        let base = server.url();
+        // 403을 받았지만 로그인 없는 쪽이 요청 한도로 막혀 있어 다시 묻지 못합니다.
+        assert_eq!(ask(&mut net, Way::Fetch, A, &base, "a"), None);
+        // 첫 403 뒤라 토큰은 아직 살아 있습니다. 그 열쇠를 물은 것으로 적지 않았다면 토큰을 실은 요청이 한 번 더 나갑니다.
+        assert_eq!(
+            net.get_quiet_with(Login::Allowed, "github", "github/a", &format!("{base}/a")),
+            QuietGet::NotAsked
+        );
+        mocks.iter().for_each(|mock| mock.assert());
+        assert_eq!(
+            status_of(&net, "github").error,
+            Some(limit_error(Some(until)))
+        );
+        assert_eq!(
+            status_of(&net, "github-token").error.as_deref(),
+            Some("토큰으로 읽지 못함 (403)")
+        );
+    }
+
+    #[test]
+    fn after_a_refusal_last_limited_looks_at_the_plain_key() {
+        let until = t0() + chrono::Duration::minutes(30);
+        for status in [401, 403] {
+            let mut server = mockito::Server::new();
+            let mut mocks = vec![
+                on(&mut server, "/a", true)
+                    .with_status(status)
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/a", false)
+                    .with_status(403)
+                    .with_header("x-ratelimit-remaining", "0")
+                    .with_header("x-ratelimit-reset", &until.timestamp().to_string())
+                    .expect(1)
+                    .create(),
+            ];
+            if status == 401 {
+                mocks.push(on(&mut server, "/b", true).expect(0).create());
+                mocks.push(on(&mut server, "/b", false).expect(0).create());
+            } else {
+                let login = on(&mut server, "/b", true).with_body("login");
+                mocks.push(login.expect(1).create());
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().into(), t0());
+            let (http, sources) = (login_http(&server.url()), Sources::default());
+            let mut net = Net::new(&http, &cache, &sources, false, t0());
+            let base = server.url();
+            // 거절된 물음을 토큰 없이 다시 물었고, 그 요청이 로그인 없는 쪽의 요청 한도에 걸렸습니다.
+            assert_eq!(ask(&mut net, Way::Capped, A, &base, "a"), None, "{status}");
+            assert_eq!(
+                (net.last_limited(), net.is_limited("github")),
+                (true, true),
+                "{status}"
+            );
+            assert_eq!(
+                (cache.limit_until("github"), cache.limit_until(LOGIN_LIMIT)),
+                (Some(until), None),
+                "{status}"
+            );
+            assert_eq!(
+                status_of(&net, "github").error,
+                Some(limit_error(Some(until))),
+                "{status}"
+            );
+            if status == 401 {
+                // 토큰을 버려 다음 물음은 처음부터 로그인 없는 쪽의 열쇠를 씁니다. 그 열쇠는 막혀 있습니다.
+                assert_eq!(ask(&mut net, Way::Capped, A, &base, "b"), None, "{status}");
+                assert!(net.last_limited(), "{status}");
+            } else {
+                // 첫 403 뒤에는 토큰이 살아 있어 다음 물음은 다시 github-login을 씁니다.
+                assert_eq!(
+                    ask(&mut net, Way::Capped, A, &base, "b").as_deref(),
+                    Some("login"),
+                    "{status}"
+                );
+                assert!(!net.last_limited(), "{status}");
+            }
+            mocks.iter().for_each(|mock| mock.assert());
+        }
+    }
+
+    #[test]
+    fn the_first_refusal_is_the_text_that_stays() {
+        let mut server = mockito::Server::new();
+        let mocks = [
+            on(&mut server, "/a", true)
+                .with_status(403)
+                .expect(1)
+                .create(),
+            on(&mut server, "/a", false)
+                .with_body("plain-a")
+                .expect(1)
+                .create(),
+            on(&mut server, "/b", true)
+                .with_status(401)
+                .expect(1)
+                .create(),
+            on(&mut server, "/b", false)
+                .with_body("plain-b")
+                .expect(1)
+                .create(),
+            on(&mut server, "/c", true).expect(0).create(),
+            on(&mut server, "/c", false)
+                .with_body("plain-c")
+                .expect(1)
+                .create(),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        let (http, sources) = (login_http(&server.url()), Sources::default());
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        let base = server.url();
+        for (name, body) in [("a", "plain-a"), ("b", "plain-b"), ("c", "plain-c")] {
+            assert_eq!(
+                ask(&mut net, Way::Fetch, A, &base, name).as_deref(),
+                Some(body),
+                "{name}"
+            );
+        }
+        mocks.iter().for_each(|mock| mock.assert());
+        // 먼저 일어난 거절(403)의 글이 남습니다. 뒤에 온 401은 글을 바꾸지 않습니다.
+        assert_eq!(
+            status_of(&net, "github-token").error.as_deref(),
+            Some("토큰으로 읽지 못함 (403)")
+        );
+    }
+
+    // 거절의 상태와 그때 github-token의 줄에 남는 글입니다.
+    const REFUSALS: [(usize, &str); 2] =
+        [(401, "토큰이 거절됨"), (403, "토큰으로 읽지 못함 (403)")];
+
+    #[test]
+    fn a_refused_ask_whose_second_answer_is_404_is_remembered_as_absent() {
+        for way in WAYS {
+            for (status, text) in REFUSALS {
+                let mut server = mockito::Server::new();
+                let mocks = [
+                    on(&mut server, "/a", true)
+                        .with_status(status)
+                        .expect(1)
+                        .create(),
+                    on(&mut server, "/a", false)
+                        .with_status(404)
+                        .expect(1)
+                        .create(),
+                ];
+                let dir = tempfile::tempdir().unwrap();
+                let cache = Cache::new(dir.path().into(), t0());
+                let (http, sources) = (login_http(&server.url()), Sources::default());
+                let mut net = Net::new(&http, &cache, &sources, false, t0());
+                let (base, case) = (server.url(), format!("{way:?} {status}"));
+                assert_eq!(ask_a(&mut net, way, &base), no_body(way), "{case}");
+                if way == Way::Quiet {
+                    assert_eq!(net.statuses.len(), 1, "{case}: {:?}", net.statuses);
+                } else {
+                    // 다시 물은 요청의 404는 "없음"이라 github의 기록은 성공입니다.
+                    assert!(status_of(&net, "github").ok, "{case}");
+                }
+                assert_eq!(
+                    status_of(&net, "github-token").error.as_deref(),
+                    Some(text),
+                    "{case}"
+                );
+                assert_eq!(
+                    (cache.limit_until("github"), cache.limit_until(LOGIN_LIMIT)),
+                    (None, None),
+                    "{case}"
+                );
+                assert!(!net.down.contains("github"), "{case}");
+                if way == Way::Fetch {
+                    // 없다는 답을 기억해, 같은 열쇠를 다시 물어도 요청 없이 없음입니다.
+                    assert!(net.not_found.contains("github/a"), "{case}");
+                    assert_eq!(ask(&mut net, way, A, &base, "a"), None, "{case}");
+                }
+                if way == Way::Capped {
+                    assert!(!net.last_limited(), "{case}");
+                }
+                // 두 mock은 한 번씩만 불렸습니다.
+                mocks.iter().for_each(|mock| mock.assert());
+            }
+        }
+    }
+
+    #[test]
+    fn a_403_on_the_second_ask_is_a_plain_failure_and_is_not_counted() {
+        for way in WAYS {
+            let mut server = mockito::Server::new();
+            let mocks = [
+                on(&mut server, "/a", true)
+                    .with_status(403)
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/a", false)
+                    .with_status(403)
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/b", true)
+                    .with_body("login")
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/b", false).expect(0).create(),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().into(), t0());
+            let (http, sources) = (login_http(&server.url()), Sources::default());
+            let mut net = Net::new(&http, &cache, &sources, false, t0());
+            let base = server.url();
+            assert_eq!(ask_a(&mut net, way, &base), no_body(way), "{way:?}");
+            // 다시 물은 요청이 받은 403은 세지 않습니다. 토큰이 살아 있어 다음 물음에 실리고, 또 다시 묻지도 않습니다.
+            assert_eq!(
+                ask(&mut net, way, A, &base, "b").as_deref(),
+                Some("login"),
+                "{way:?}"
+            );
+            mocks.iter().for_each(|mock| mock.assert());
+            assert_eq!(
+                status_of(&net, "github-token").error.as_deref(),
+                Some("토큰으로 읽지 못함 (403)"),
+                "{way:?}"
+            );
+            if way == Way::Quiet {
+                assert_eq!(net.statuses.len(), 1, "{way:?}: {:?}", net.statuses);
+            } else {
+                // 다시 물은 요청의 403은 github의 보통 실패입니다.
+                assert_eq!(
+                    status_of(&net, "github").error.as_deref(),
+                    Some("응답 오류 (403)"),
+                    "{way:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_ask_whose_second_ask_cannot_connect_takes_the_source_down() {
+        for way in WAYS {
+            for (status, text) in REFUSALS {
+                let mut server = mockito::Server::new();
+                let mocks = [
+                    on(&mut server, "/a", true)
+                        .with_status(status)
+                        .expect(1)
+                        .create(),
+                    // 토큰을 싣지 않은 요청은 넘겨 보내기를 지금처럼 따라가, 닫힌 포트에서 연결 실패로 끝납니다.
+                    on(&mut server, "/a", false)
+                        .with_status(302)
+                        .with_header("location", "http://127.0.0.1:9/a")
+                        .expect(1)
+                        .create(),
+                    on(&mut server, "/b", true).expect(0).create(),
+                    on(&mut server, "/b", false).expect(0).create(),
+                ];
+                let dir = tempfile::tempdir().unwrap();
+                let cache = Cache::new(dir.path().into(), t0());
+                let (http, sources) = (login_http(&server.url()), Sources::default());
+                let mut net = Net::new(&http, &cache, &sources, false, t0());
+                let (base, case) = (server.url(), format!("{way:?} {status}"));
+                assert_eq!(ask_a(&mut net, way, &base), no_body(way), "{case}");
+                assert_eq!(
+                    status_of(&net, "github-token").error.as_deref(),
+                    Some(text),
+                    "{case}"
+                );
+                if way == Way::Quiet {
+                    // 조용한 길은 github의 줄과 차단 목록을 건드리지 않습니다.
+                    assert_eq!(net.statuses.len(), 1, "{case}: {:?}", net.statuses);
+                    assert!(!net.down.contains("github"), "{case}");
+                } else {
+                    assert!(net.down.contains("github"), "{case}");
+                    assert_eq!(
+                        status_of(&net, "github").error.as_deref(),
+                        Some("연결 실패"),
+                        "{case}"
+                    );
+                    // 차단된 출처로는 토큰이 살아 있어도(첫 403 뒤) 보내지 않습니다.
+                    assert_eq!(ask(&mut net, way, A, &base, "b"), None, "{case}");
+                    assert_eq!(
+                        status_of(&net, "github").error.as_deref(),
+                        Some("연결 실패 (이후 요청 생략)"),
+                        "{case}"
+                    );
+                }
+                mocks.iter().for_each(|mock| mock.assert());
+            }
+        }
+    }
+
+    #[test]
+    fn a_token_with_scopes_is_dropped_after_its_answer_is_used() {
+        for way in WAYS {
+            let mut server = mockito::Server::new();
+            let mocks = [
+                on(&mut server, "/a", true)
+                    .with_header("x-oauth-scopes", "repo")
+                    .with_body("scoped")
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/b", true).expect(0).create(),
+                on(&mut server, "/b", false)
+                    .with_body("plain-b")
+                    .expect(1)
+                    .create(),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().into(), t0());
+            let (http, sources) = (login_http(&server.url()), Sources::default());
+            let mut net = Net::new(&http, &cache, &sources, false, t0());
+            let base = server.url();
+            // 권한 머리가 달린 응답이어도 받은 본문은 그대로 씁니다.
+            assert_eq!(
+                ask(&mut net, way, A, &base, "a").as_deref(),
+                Some("scoped"),
+                "{way:?}"
+            );
+            // 그 뒤 요청은 붙여도 되는 물음이어도 토큰 없이 갑니다.
+            assert_eq!(
+                ask(&mut net, way, A, &base, "b").as_deref(),
+                Some("plain-b"),
+                "{way:?}"
+            );
+            mocks.iter().for_each(|mock| mock.assert());
+            assert_eq!(
+                status_of(&net, "github-token").error.as_deref(),
+                Some("권한이 있는 토큰임"),
+                "{way:?}"
+            );
+            if way != Way::Quiet {
+                assert!(status_of(&net, "github").ok, "{way:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_or_empty_scopes_header_keeps_the_token() {
+        // (가) 권한 머리가 없습니다. (나) 권한 머리의 값이 비어 있습니다.
+        for scopes in [None, Some("")] {
+            let mut server = mockito::Server::new();
+            let a = on(&mut server, "/a", true).with_body("one").expect(1);
+            let a = match scopes {
+                Some(scopes) => a.with_header("x-oauth-scopes", scopes),
+                None => a,
+            };
+            let mocks = [
+                a.create(),
+                on(&mut server, "/b", true)
+                    .with_body("two")
+                    .expect(1)
+                    .create(),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().into(), t0());
+            let (http, sources) = (login_http(&server.url()), Sources::default());
+            let mut net = Net::new(&http, &cache, &sources, false, t0());
+            let base = server.url();
+            assert_eq!(
+                ask(&mut net, Way::Fetch, A, &base, "a").as_deref(),
+                Some("one"),
+                "{scopes:?}"
+            );
+            assert_eq!(
+                ask(&mut net, Way::Fetch, A, &base, "b").as_deref(),
+                Some("two"),
+                "{scopes:?}"
+            );
+            mocks.iter().for_each(|mock| mock.assert());
+            assert!(status_of(&net, "github-token").ok, "{scopes:?}");
+        }
+    }
+
+    #[test]
+    fn a_limit_on_the_quiet_second_ask_is_kept_under_the_plain_key() {
+        let until = t0() + chrono::Duration::minutes(30);
+        for (status, text) in REFUSALS {
+            let mut server = mockito::Server::new();
+            let mocks = [
+                on(&mut server, "/a", true)
+                    .with_status(status)
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/a", false)
+                    .with_status(403)
+                    .with_header("x-ratelimit-remaining", "0")
+                    .with_header("x-ratelimit-reset", &until.timestamp().to_string())
+                    .expect(1)
+                    .create(),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().into(), t0());
+            let (http, sources) = (login_http(&server.url()), Sources::default());
+            let mut net = Net::new(&http, &cache, &sources, false, t0());
+            assert_eq!(
+                ask_a(&mut net, Way::Quiet, &server.url()),
+                no_body(Way::Quiet),
+                "{status}"
+            );
+            mocks.iter().for_each(|mock| mock.assert());
+            assert_eq!(
+                (cache.limit_until("github"), cache.limit_until(LOGIN_LIMIT)),
+                (Some(until), None),
+                "{status}"
+            );
+            assert_eq!(
+                (net.is_limited("github"), net.is_limited(LOGIN_LIMIT)),
+                (true, false),
+                "{status}"
+            );
+            assert_eq!(net.statuses.len(), 1, "{status}: {:?}", net.statuses);
+            assert_eq!(
+                status_of(&net, "github-token").error.as_deref(),
+                Some(text),
+                "{status}"
+            );
+            assert!(net.warnings.is_empty(), "{status}");
+        }
+    }
+
+    #[test]
+    fn the_second_ask_of_a_capped_ask_keeps_the_cap() {
+        for (status, text) in REFUSALS {
+            let mut server = mockito::Server::new();
+            let mocks = [
+                on(&mut server, "/a", true)
+                    .with_status(status)
+                    .expect(1)
+                    .create(),
+                on(&mut server, "/a", false)
+                    .with_body("x".repeat(11))
+                    .expect(1)
+                    .create(),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::new(dir.path().into(), t0());
+            let (http, sources) = (login_http(&server.url()), Sources::default());
+            let mut net = Net::new(&http, &cache, &sources, false, t0());
+            let url = format!("{}/a", server.url());
+            let got = net.get_result_capped_with(Login::Allowed, "github", &url, 10);
+            assert!(matches!(got, Err(NetError::TooLarge)), "{status}: {got:?}");
+            mocks.iter().for_each(|mock| mock.assert());
+            assert_eq!(
+                status_of(&net, "github").error.as_deref(),
+                Some("응답이 너무 큼"),
+                "{status}"
+            );
+            assert_eq!(
+                status_of(&net, "github-token").error.as_deref(),
+                Some(text),
+                "{status}"
+            );
+            assert!(!net.down.contains("github"), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_plain_capped_401_or_403_is_not_asked_again() {
+        for status in [401, 403] {
+            // (가) 토큰 없는 클라이언트에 Login::Allowed (나) 토큰이 든 클라이언트에 Login::Never
+            for with_token in [false, true] {
+                let mut server = mockito::Server::new();
+                let a = server
+                    .mock("GET", "/a")
+                    .match_header("authorization", mockito::Matcher::Missing)
+                    .with_status(status)
+                    .expect(1)
+                    .create();
+                let dir = tempfile::tempdir().unwrap();
+                let cache = Cache::new(dir.path().into(), t0());
+                let http = if with_token {
+                    login_http(&server.url())
+                } else {
+                    Http::new().unwrap()
+                };
+                let sources = Sources::default();
+                let mut net = Net::new(&http, &cache, &sources, false, t0());
+                let login = if with_token { N } else { A };
+                assert_eq!(
+                    ask(&mut net, Way::Capped, login, &server.url(), "a"),
+                    None,
+                    "{status} {with_token}"
+                );
+                a.assert();
+                assert_eq!(net.statuses.len(), 1, "{status}: {:?}", net.statuses);
+                assert_eq!(
+                    status_of(&net, "github").error,
+                    Some(format!("응답 오류 ({status})")),
+                    "{status} {with_token}"
+                );
+            }
+        }
     }
 }

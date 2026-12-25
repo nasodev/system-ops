@@ -7,4 +7,4 @@ import type { ProgramProblem } from "./ProgramProblem";
 import type { ProgramStatus } from "./ProgramStatus";
 import type { Updatable } from "./Updatable";
 
-export type ProgramVersion = { name: string, status: ProgramStatus, problem: ProgramProblem | null, version: string | null, latest: string | null, readAt: string | null, file: string | null, real: string | null, install: Install | null, others: Array<OtherCopy>, ended?: ProgramEnded, aheadOf?: AheadOf, updatable?: Updatable, latestMissed?: boolean, };
+export type ProgramVersion = { name: string, status: ProgramStatus, problem: ProgramProblem | null, version: string | null, latest: string | null, readAt: string | null, file: string | null, real: string | null, install: Install | null, others: Array<OtherCopy>, ended?: ProgramEnded, aheadOf?: AheadOf, updatable?: Updatable, latestMissed?: boolean, vulnMissed?: boolean, };

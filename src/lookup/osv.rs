@@ -132,16 +132,7 @@ pub fn query_packages(net: &mut Net, packages: &[Package]) -> HashMap<PackageKey
     let url = format!("{}/v1/querybatch", net.sources.osv);
     // chunks: 목록을 최대 500개씩 나눠서 차례로 줍니다.
     for chunk in missing.chunks(BATCH_SIZE) {
-        let queries: Vec<serde_json::Value> = chunk
-            .iter()
-            .map(|p| {
-                serde_json::json!({
-                    "package": {"name": p.name, "ecosystem": p.ecosystem.osv_name()},
-                    "version": p.version,
-                })
-            })
-            .collect();
-        let body = serde_json::json!({ "queries": queries });
+        let body = batch_request(chunk);
         let Some(text) = net.post(SOURCE, &url, &body) else {
             // 오류는 post가 이미 기록했습니다. 404면 ok로 남았으니 여기서 실패로 바꿉니다.
             net.record_not_found(SOURCE);
@@ -154,15 +145,13 @@ pub fn query_packages(net: &mut Net, packages: &[Package]) -> HashMap<PackageKey
             continue;
         };
         // zip: results[i]를 i번째 질의와 짝지어 줍니다.
-        for (package, (ids, truncated)) in chunk.iter().zip(per_query.results) {
+        for (package, answered) in chunk.iter().zip(per_query.results) {
+            let Answered { ids, truncated, .. } = answered;
             if truncated {
                 // 일부만 읽은 목록은 이번 실행에서만 쓰고, 24시간 캐시에는 남기지 않습니다.
                 net.record_failure(SOURCE, TRUNCATED.to_string());
             } else {
-                let cached = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string());
-                if let Err(e) = net.cache.put(&query_cache_key(package), &cached) {
-                    net.warn(format!("경고: 캐시를 쓰지 못했습니다: {e:#}"));
-                }
+                put_ids(net, package, &ids);
             }
             found.insert(package.key(), ids);
         }
@@ -172,15 +161,50 @@ pub fn query_packages(net: &mut Net, packages: &[Package]) -> HashMap<PackageKey
     found
 }
 
+// querybatch 요청의 본문입니다. 밖으로 나가는 글(이름, 생태계, 버전뿐)은 여기서만 정합니다.
+fn batch_request(chunk: &[&Package]) -> serde_json::Value {
+    let queries: Vec<serde_json::Value> = chunk
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "package": {"name": p.name, "ecosystem": p.ecosystem.osv_name()},
+                "version": p.version,
+            })
+        })
+        .collect();
+    serde_json::json!({ "queries": queries })
+}
+
+// 패키지 하나의 id 목록을 캐시에 씁니다. 쓰지 못하면 경고만 남깁니다.
+fn put_ids(net: &mut Net, package: &Package, ids: &[String]) {
+    let cached = serde_json::to_string(ids).unwrap_or_else(|_| "[]".to_string());
+    if let Err(e) = net.cache.put(&query_cache_key(package), &cached) {
+        net.warn(format!("경고: 캐시를 쓰지 못했습니다: {e:#}"));
+    }
+}
+
+// 질의 하나의 답입니다. dropped와 odd는 ask_vulns만 읽습니다.
+#[derive(Debug, PartialEq)]
+struct Answered {
+    // 모양이 맞는 취약점 id입니다.
+    ids: Vec<String>,
+    // 뒷부분이 더 있어(next_page_token) 일부만 받았습니다.
+    truncated: bool,
+    // vulns의 원소 가운데 모양이 달라 버린 것이 있습니다.
+    dropped: bool,
+    // 결과가 객체가 아니거나, vulns가 있는데 배열이 아닙니다(null 포함).
+    odd: bool,
+}
+
 // querybatch 응답을 읽은 결과입니다.
 struct Batch {
-    // 질의마다 (취약점 id 목록, 일부만 받았는지)
-    results: Vec<(Vec<String>, bool)>,
+    // 질의마다의 답입니다. 질의의 차례와 같습니다.
+    results: Vec<Answered>,
     // 응답에 나온 취약점 id → modified
     modified: HashMap<String, String>,
 }
 
-// querybatch 응답에서 질의마다 (취약점 id 목록, 일부만 받았는지)를 꺼냅니다.
+// querybatch 응답에서 질의마다의 답을 꺼냅니다.
 // next_page_token이 있으면 뒷부분이 더 있다는 뜻이라 일부만 받은 것으로 봅니다.
 // 결과 개수가 질의 개수와 다르면 어느 결과가 어느 질의 것인지 알 수 없어 None입니다.
 // 응답에 `modified`가 있으면 id별로 함께 꺼냅니다.
@@ -196,8 +220,10 @@ fn parse_batch(text: &str, expected: usize) -> Option<Batch> {
         .map(|result| {
             // vulns가 없으면 취약점 없음입니다. 주소에 쓸 수 없는 모양의 id는 버립니다.
             let mut ids = Vec::new();
+            let mut dropped = false;
             for vuln in result["vulns"].as_array().into_iter().flatten() {
                 let Some(id) = vuln["id"].as_str().filter(|id| is_valid_id(id)) else {
+                    dropped = true;
                     continue;
                 };
                 ids.push(id.to_string());
@@ -205,7 +231,13 @@ fn parse_batch(text: &str, expected: usize) -> Option<Batch> {
                     modified.insert(id.to_string(), value.to_string());
                 }
             }
-            (ids, !result["next_page_token"].is_null())
+            Answered {
+                ids,
+                truncated: !result["next_page_token"].is_null(),
+                dropped,
+                // get: 열쇠가 없으면 None입니다. 열쇠가 있고 값이 null인 것과 가립니다.
+                odd: !result.is_object() || result.get("vulns").is_some_and(|v| !v.is_array()),
+            }
         })
         .collect();
     Some(Batch {
@@ -433,6 +465,30 @@ fn build_group(members: &[&Vuln]) -> VulnGroup {
     }
 }
 
+// 패키지 하나의 id 목록과 받아 둔 상세로 묶음을 짓습니다.
+fn groups_of(
+    package: &Package,
+    ids: &[String],
+    details: &HashMap<String, Option<serde_json::Value>>,
+) -> Vec<VulnGroup> {
+    let vulns: Vec<Vuln> = ids
+        .iter()
+        .map(|id| match details.get(id) {
+            Some(Some(json)) => {
+                parse_vuln(json, package.ecosystem, &package.name, &package.version)
+            }
+            // 상세를 받지 못해도 취약점이 있다는 사실은 남깁니다. (심각도는 알 수 없음)
+            _ => Vuln {
+                id: id.clone(),
+                aliases: Vec::new(),
+                severity: VulnSeverity::Unknown,
+                fixed: Vec::new(),
+            },
+        })
+        .collect();
+    group_by_alias(vulns)
+}
+
 // 패키지마다 취약점을 찾아 별칭으로 합친 목록을 돌려줍니다. 취약점이 없는 패키지는 담지 않습니다.
 pub fn lookup_vulns(net: &mut Net, packages: &[Package]) -> HashMap<PackageKey, Vec<VulnGroup>> {
     let ids_by_package = query_packages(net, packages);
@@ -454,22 +510,7 @@ pub fn lookup_vulns(net: &mut Net, packages: &[Package]) -> HashMap<PackageKey, 
         let Some(ids) = ids_by_package.get(&package.key()) else {
             continue;
         };
-        let vulns: Vec<Vuln> = ids
-            .iter()
-            .map(|id| match details.get(id) {
-                Some(Some(json)) => {
-                    parse_vuln(json, package.ecosystem, &package.name, &package.version)
-                }
-                // 상세를 받지 못해도 취약점이 있다는 사실은 남깁니다. (심각도는 알 수 없음)
-                _ => Vuln {
-                    id: id.clone(),
-                    aliases: Vec::new(),
-                    severity: VulnSeverity::Unknown,
-                    fixed: Vec::new(),
-                },
-            })
-            .collect();
-        let groups = group_by_alias(vulns);
+        let groups = groups_of(package, ids, &details);
         if !groups.is_empty() {
             result.insert(package.key(), groups);
         }
@@ -477,10 +518,173 @@ pub fn lookup_vulns(net: &mut Net, packages: &[Package]) -> HashMap<PackageKey, 
     result
 }
 
+// 꾸러미 하나를 OSV에 물은 답입니다. 묻지 못한 것이 "없음"으로 보이지 않게 넷으로 가릅니다.
+#[derive(Clone, Debug, PartialEq)]
+pub enum VulnAnswer {
+    // 있음. 묶음은 비어 있지 않습니다.
+    Found(Vec<VulnGroup>),
+    // 없음. OSV가 빈 목록으로 답했습니다.
+    Clean,
+    // 묻지 못함. 지난 캐시의 번호로 지은 묶음입니다. (없으면 빈 목록)
+    NotAsked(Vec<VulnGroup>),
+    // 일부만 읽음. 읽은 번호로 지은 묶음입니다. (빈 목록일 수 있음)
+    Partial(Vec<VulnGroup>),
+}
+
+impl VulnAnswer {
+    // 아는 취약점의 묶음입니다. Clean은 빈 목록입니다.
+    pub fn groups(&self) -> &[VulnGroup] {
+        match self {
+            VulnAnswer::Found(groups)
+            | VulnAnswer::NotAsked(groups)
+            | VulnAnswer::Partial(groups) => groups,
+            VulnAnswer::Clean => &[],
+        }
+    }
+
+    // 다 확인하지 못했으면 참입니다.
+    pub fn missed(&self) -> bool {
+        matches!(self, VulnAnswer::NotAsked(_) | VulnAnswer::Partial(_))
+    }
+}
+
+// ask_vulns가 꾸러미 하나의 번호 목록을 어디까지 읽었는지입니다. 값은 읽은 번호입니다.
+enum Listed {
+    // 묻지 못함. 지난 캐시의 번호입니다.
+    NotAsked(Vec<String>),
+    // 잘렸거나 버린 번호가 있음
+    Partial(Vec<String>),
+    // 다 읽음
+    Whole(Vec<String>),
+}
+
+impl Listed {
+    fn ids(&self) -> &[String] {
+        match self {
+            Listed::NotAsked(ids) | Listed::Partial(ids) | Listed::Whole(ids) => ids,
+        }
+    }
+}
+
+// 묻지 못한 꾸러미입니다. 지난 캐시에 번호가 있으면 나이를 보지 않고 그것을 씁니다.
+fn not_asked(net: &Net, package: &Package) -> Listed {
+    let mut old = HashMap::new();
+    use_stale_ids(net, &[package], &mut old);
+    Listed::NotAsked(old.remove(&package.key()).unwrap_or_default())
+}
+
+// 꾸러미마다 취약점을 물어 네 갈래로 답합니다. 비공개 꾸러미는 묻지 않고 답에도 넣지 않습니다.
+// lookup_vulns와 달리 번호 목록은 24시간 안의 캐시가 있어도 새로 묻고, 캐시는 묻지 못했을 때만 봅니다.
+// 다 읽은 목록만(빈 목록도) 캐시에 씁니다. 오프라인이 아니면 missed()인 답이 있을 때 조회 기록도 실패입니다.
+pub fn ask_vulns(net: &mut Net, packages: &[Package]) -> HashMap<PackageKey, VulnAnswer> {
+    let mut seen: HashSet<PackageKey> = HashSet::new();
+    let asked: Vec<&Package> = packages
+        .iter()
+        .filter(|package| !package.private && seen.insert(package.key()))
+        .collect();
+    // asked와 같은 차례로 담습니다.
+    let listed = if net.offline {
+        list_offline(net, &asked)
+    } else {
+        list_online(net, &asked)
+    };
+    // 여러 꾸러미가 같은 번호를 가져도 상세는 한 번만 받습니다.
+    let mut details: HashMap<String, Option<serde_json::Value>> = HashMap::new();
+    for id in listed.iter().flat_map(|one| one.ids()) {
+        if !details.contains_key(id) {
+            let detail = fetch_own_detail(net, id);
+            details.insert(id.clone(), detail);
+        }
+    }
+    let mut answers = HashMap::new();
+    for (package, one) in asked.into_iter().zip(listed) {
+        let groups = groups_of(package, one.ids(), &details);
+        let answer = match one {
+            Listed::NotAsked(_) => VulnAnswer::NotAsked(groups),
+            Listed::Partial(_) => VulnAnswer::Partial(groups),
+            Listed::Whole(ids) if ids.is_empty() => VulnAnswer::Clean,
+            Listed::Whole(ids) if ids.iter().any(|id| details[id].is_none()) => {
+                VulnAnswer::Partial(groups)
+            }
+            Listed::Whole(_) => VulnAnswer::Found(groups),
+        };
+        answers.insert(package.key(), answer);
+    }
+    answers
+}
+
+// 오프라인이면 지난 캐시만 봅니다. 캐시로 다 채워도 묻지 못한 것입니다.
+// Net::post는 오프라인이면 늘 오프라인 기록을 남기므로 부르지 않습니다.
+fn list_offline(net: &mut Net, asked: &[&Package]) -> Vec<Listed> {
+    let mut absent = false;
+    let mut listed = Vec::new();
+    for package in asked {
+        let ids = read_cached_ids(net, &query_cache_key(package));
+        absent |= ids.is_none();
+        listed.push(Listed::NotAsked(ids.unwrap_or_default()));
+    }
+    if absent {
+        net.record_offline(SOURCE);
+    }
+    listed
+}
+
+// 번호 목록을 500개씩 새로 묻습니다. 묻기 전에는 캐시를 읽지 않습니다.
+fn list_online(net: &mut Net, asked: &[&Package]) -> Vec<Listed> {
+    let url = format!("{}/v1/querybatch", net.sources.osv);
+    let mut listed = Vec::new();
+    for chunk in asked.chunks(BATCH_SIZE) {
+        let Some(text) = net.post(SOURCE, &url, &batch_request(chunk)) else {
+            // 오류는 post가 이미 기록했습니다. 404면 ok로 남았으니 여기서 실패로 바꿉니다.
+            net.record_not_found(SOURCE);
+            listed.extend(chunk.iter().map(|package| not_asked(net, package)));
+            continue;
+        };
+        let Some(batch) = parse_batch(&text, chunk.len()) else {
+            net.record_failure(SOURCE, PARSE_FAILED.to_string());
+            listed.extend(chunk.iter().map(|package| not_asked(net, package)));
+            continue;
+        };
+        for (package, answered) in chunk.iter().zip(batch.results) {
+            // 목록이 비었는지는 여기서 보지 않습니다. 잘렸는데 번호가 없는 답은 "없음"이 아닙니다.
+            listed.push(if answered.odd {
+                net.record_failure(SOURCE, PARSE_FAILED.to_string());
+                not_asked(net, package)
+            } else if answered.truncated || answered.dropped {
+                // 기록에는 첫 실패의 글만 남으므로 잘린 것을 먼저 적습니다.
+                if answered.truncated {
+                    net.record_failure(SOURCE, TRUNCATED.to_string());
+                }
+                if answered.dropped {
+                    net.record_failure(SOURCE, PARSE_FAILED.to_string());
+                }
+                Listed::Partial(answered.ids)
+            } else {
+                put_ids(net, package, &answered.ids);
+                Listed::Whole(answered.ids)
+            });
+        }
+        // 이번 응답에서 알게 된 modified입니다. 상세 캐시가 아직 맞는지 볼 때 씁니다.
+        net.osv_modified.extend(batch.modified);
+    }
+    listed
+}
+
+// fetch_vuln으로 상세를 받되, id가 물은 번호와 다르면(없거나 빈 글 포함) 받지 못한 것으로 봅니다.
+fn fetch_own_detail(net: &mut Net, id: &str) -> Option<serde_json::Value> {
+    let json = fetch_vuln(net, id)?;
+    if json["id"].as_str() == Some(id) {
+        return Some(json);
+    }
+    net.record_failure(SOURCE, PARSE_FAILED.to_string());
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Sources;
+    use crate::net::LookupStatus;
     use crate::net::cache::Cache;
     use crate::net::http::Http;
     use chrono::{TimeZone, Utc};
@@ -850,6 +1054,66 @@ mod tests {
 
     fn batch_body(modified: &str) -> String {
         json!({"results": [{"vulns": [{"id": "GHSA-1", "modified": modified}]}]}).to_string()
+    }
+
+    // 상세 하나의 본문입니다. npm 꾸러미 name이 fixed에서 고쳐졌다고 답합니다.
+    fn demo_detail(id: &str, severity: &str, name: &str, fixed: &str) -> String {
+        json!({"id": id, "database_specific": {"severity": severity}, "affected": [{
+            "package": {"ecosystem": "npm", "name": name},
+            "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": fixed}]}]}]})
+        .to_string()
+    }
+
+    // 번호 하나로 된 묶음입니다. CVE와 악성 이름은 없습니다.
+    fn demo_group(id: &str, severity: VulnSeverity, fixed: Option<&str>) -> VulnGroup {
+        VulnGroup {
+            display_id: id.into(),
+            ids: vec![id.into()],
+            cves: vec![],
+            malicious: vec![],
+            severity,
+            fixed: fixed.map(str::to_string),
+        }
+    }
+
+    // ask_vulns의 시험이 함께 쓰는 꾸러미 둘과 그 캐시 열쇠, codex의 취약점 하나입니다.
+    const CODEX_KEY: &str = "osv/q/npm/@openai/codex@0.179.0";
+    const PM2_KEY: &str = "osv/q/npm/pm2@5.4.0";
+    const DETAIL_KEY: &str = "osv/v/GHSA-demo-0001";
+
+    fn codex_pkg() -> Package {
+        npm("@openai/codex", "0.179.0")
+    }
+
+    fn pm2_pkg() -> Package {
+        npm("pm2", "5.4.0")
+    }
+
+    fn codex_detail() -> String {
+        demo_detail("GHSA-demo-0001", "HIGH", "@openai/codex", "0.180.1")
+    }
+
+    fn codex_group() -> VulnGroup {
+        demo_group("GHSA-demo-0001", VulnSeverity::High, Some("0.180.1"))
+    }
+
+    // codex의 번호 목록과 상세를 fixture의 때로 캐시에 적습니다.
+    fn put_old_codex(fx: &Fixture) {
+        fx.cache.put(CODEX_KEY, r#"["GHSA-demo-0001"]"#).unwrap();
+        fx.cache.put(DETAIL_KEY, &codex_detail()).unwrap();
+    }
+
+    // 같은 폴더를 다른 때로 여는 캐시입니다.
+    fn cache_at(fx: &Fixture, now: chrono::DateTime<Utc>) -> Cache {
+        Cache::new(fx._dir.path().into(), now)
+    }
+
+    // 조회 기록이 실패 한 줄뿐임을 보고 그 오류 글을 돌려줍니다.
+    fn only_error(net: &Net) -> String {
+        assert_eq!(net.statuses.len(), 1);
+        assert_eq!(net.statuses[0].source, "osv");
+        assert!(!net.statuses[0].ok);
+        net.statuses[0].error.clone().unwrap()
     }
 
     #[test]
@@ -1325,5 +1589,802 @@ mod tests {
         assert_eq!(groups[0].display_id, "GHSA-aaaa");
         assert_eq!(groups[0].severity, VulnSeverity::Unknown);
         assert!(!net.statuses[0].ok);
+    }
+
+    #[test]
+    fn query_packages_reads_odd_results_as_empty_lists() {
+        let mut server = mockito::Server::new();
+        server
+            .mock("POST", "/v1/querybatch")
+            .with_body(
+                r#"{"results":["oops",{"vulns":"x"},{"vulns":[{"id":"GHSA-demo-0001"},{"id":"../x"},7]},{"vulns":null}]}"#,
+            )
+            .create();
+        let fx = fixture(&server, t0());
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        let names = ["demo-a", "demo-b", "demo-c", "demo-d"];
+        let packages = names.map(|name| npm(name, "1.0.0"));
+        let found = query_packages(&mut net, &packages);
+        assert_eq!(found.len(), 4);
+        let expected = [vec![], vec![], vec!["GHSA-demo-0001".to_string()], vec![]];
+        let cached = ["[]", "[]", r#"["GHSA-demo-0001"]"#, "[]"];
+        for (i, package) in packages.iter().enumerate() {
+            assert_eq!(found[&package.key()], expected[i], "{}", package.name);
+            let key = format!("osv/q/npm/{}@1.0.0", package.name);
+            assert_eq!(fx.cache.get_any_age(&key).as_deref(), Some(cached[i]));
+        }
+        assert_eq!(net.statuses.len(), 1);
+        assert!(net.statuses[0].ok);
+    }
+
+    #[test]
+    fn lookup_vulns_whole_answer_is_pinned() {
+        let mut server = mockito::Server::new();
+        let batch = server
+            .mock("POST", "/v1/querybatch")
+            .match_body(Matcher::Json(json!({"queries": [
+                {"package": {"name": "demo-tool", "ecosystem": "npm"}, "version": "1.2.3"},
+                {"package": {"name": "demo-lib", "ecosystem": "PyPI"}, "version": "2.0.0"},
+                {"package": {"name": "demo-clean", "ecosystem": "npm"}, "version": "1.0.0"},
+            ]})))
+            .with_body(
+                r#"{"results":[{"vulns":[{"id":"GHSA-demo-0001","modified":"2099-01-01T00:00:00Z"},{"id":"GHSA-demo-0002"}]},{"vulns":[{"id":"GHSA-demo-0002"}]},{}]}"#,
+            )
+            .expect(1)
+            .create();
+        let first = server
+            .mock("GET", "/v1/vulns/GHSA-demo-0001")
+            .with_body(demo_detail("GHSA-demo-0001", "HIGH", "demo-tool", "1.2.9"))
+            .expect(1)
+            .create();
+        // 두 꾸러미가 함께 가진 번호도 한 번만 받습니다.
+        let second = server
+            .mock("GET", "/v1/vulns/GHSA-demo-0002")
+            .with_status(500)
+            .expect(1)
+            .create();
+        let fx = fixture(&server, t0());
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        let tool = npm("demo-tool", "1.2.3");
+        let lib = pkg(Ecosystem::PyPI, "demo-lib", "2.0.0", false);
+        let packages = [
+            tool.clone(),
+            lib.clone(),
+            npm("demo-clean", "1.0.0"),
+            pkg(Ecosystem::Npm, "demo-private", "1.0.0", true),
+        ];
+        let found = lookup_vulns(&mut net, &packages);
+        batch.assert();
+        first.assert();
+        second.assert();
+        let unread = demo_group("GHSA-demo-0002", VulnSeverity::Unknown, None);
+        let expected = HashMap::from([
+            (
+                tool.key(),
+                vec![
+                    demo_group("GHSA-demo-0001", VulnSeverity::High, Some("1.2.9")),
+                    unread.clone(),
+                ],
+            ),
+            (lib.key(), vec![unread]),
+        ]);
+        assert_eq!(found, expected);
+        let cached = |key: &str| fx.cache.get_any_age(key);
+        assert_eq!(
+            cached("osv/q/npm/demo-tool@1.2.3").as_deref(),
+            Some(r#"["GHSA-demo-0001","GHSA-demo-0002"]"#)
+        );
+        assert_eq!(
+            cached("osv/q/PyPI/demo-lib@2.0.0").as_deref(),
+            Some(r#"["GHSA-demo-0002"]"#)
+        );
+        assert_eq!(cached("osv/q/npm/demo-clean@1.0.0").as_deref(), Some("[]"));
+        assert_eq!(cached("osv/q/npm/demo-private@1.0.0"), None);
+        assert_eq!(
+            net.statuses,
+            vec![LookupStatus {
+                source: "osv".into(),
+                ok: false,
+                error: Some("응답 오류 (500)".into()),
+                at: t0(),
+                cached: false,
+            }]
+        );
+        assert_eq!(
+            net.osv_modified,
+            HashMap::from([(
+                "GHSA-demo-0001".to_string(),
+                "2099-01-01T00:00:00Z".to_string()
+            )])
+        );
+        assert!(net.warnings.is_empty());
+    }
+
+    #[test]
+    fn parse_batch_tells_filtered_ids_and_odd_results() {
+        // (결과, ids, truncated, dropped, odd)
+        let rows: [(&str, &[&str], bool, bool, bool); 9] = [
+            ("{}", &[], false, false, false),
+            (
+                r#"{"vulns":[{"id":"GHSA-demo-0001","modified":"2099-01-01T00:00:00Z"}]}"#,
+                &["GHSA-demo-0001"],
+                false,
+                false,
+                false,
+            ),
+            (
+                r#"{"vulns":[{"id":"GHSA-demo-0002"},{"id":"../x"}]}"#,
+                &["GHSA-demo-0002"],
+                false,
+                true,
+                false,
+            ),
+            (r#"{"vulns":[{"id":7},7,{}]}"#, &[], false, true, false),
+            (r#"{"next_page_token":"t"}"#, &[], true, false, false),
+            (r#"{"vulns":"x"}"#, &[], false, false, true),
+            (r#"{"vulns":null}"#, &[], false, false, true),
+            (r#""oops""#, &[], false, false, true),
+            (
+                r#"{"vulns":{"id":"GHSA-demo-0003"},"next_page_token":"t"}"#,
+                &[],
+                true,
+                false,
+                true,
+            ),
+        ];
+        let text = format!(r#"{{"results":[{}]}}"#, rows.map(|row| row.0).join(","));
+        let batch = parse_batch(&text, 9).unwrap();
+        assert_eq!(batch.results.len(), 9);
+        for ((shown, ids, truncated, dropped, odd), answered) in rows.iter().zip(&batch.results) {
+            let expected = Answered {
+                ids: ids.iter().map(|id| id.to_string()).collect(),
+                truncated: *truncated,
+                dropped: *dropped,
+                odd: *odd,
+            };
+            assert_eq!(answered, &expected, "{shown}");
+        }
+        assert_eq!(
+            batch.modified,
+            HashMap::from([(
+                "GHSA-demo-0001".to_string(),
+                "2099-01-01T00:00:00Z".to_string()
+            )])
+        );
+        assert!(parse_batch(&text, 8).is_none());
+        assert!(parse_batch("not json", 1).is_none());
+        assert!(parse_batch(r#"{"results":{}}"#, 1).is_none());
+    }
+
+    #[test]
+    fn ask_vulns_answers_found_and_clean_and_caches_both() {
+        let mut server = mockito::Server::new();
+        let batch = server
+            .mock("POST", "/v1/querybatch")
+            .match_body(Matcher::Json(json!({"queries": [
+                {"package": {"name": "@openai/codex", "ecosystem": "npm"}, "version": "0.179.0"},
+                {"package": {"name": "pm2", "ecosystem": "npm"}, "version": "5.4.0"},
+            ]})))
+            .with_body(r#"{"results":[{"vulns":[{"id":"GHSA-demo-0001"}]},{}]}"#)
+            .expect(1)
+            .create();
+        let detail = server
+            .mock("GET", "/v1/vulns/GHSA-demo-0001")
+            .with_body(demo_detail(
+                "GHSA-demo-0001",
+                "HIGH",
+                "@openai/codex",
+                "0.180.1",
+            ))
+            .expect(1)
+            .create();
+        let fx = fixture(&server, t0());
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        let (codex, pm2) = (npm("@openai/codex", "0.179.0"), npm("pm2", "5.4.0"));
+        let answers = ask_vulns(&mut net, &[codex.clone(), pm2.clone()]);
+        batch.assert();
+        detail.assert();
+        assert_eq!(answers.len(), 2);
+        let high = demo_group("GHSA-demo-0001", VulnSeverity::High, Some("0.180.1"));
+        assert_eq!(answers[&codex.key()], VulnAnswer::Found(vec![high]));
+        assert_eq!(answers[&pm2.key()], VulnAnswer::Clean);
+        assert!(answers.values().all(|answer| !answer.missed()));
+        let cached = |key: &str| fx.cache.get_any_age(key);
+        assert_eq!(
+            cached("osv/q/npm/@openai/codex@0.179.0").as_deref(),
+            Some(r#"["GHSA-demo-0001"]"#)
+        );
+        assert_eq!(cached("osv/q/npm/pm2@5.4.0").as_deref(), Some("[]"));
+        assert!(net.statuses.len() == 1 && net.statuses[0].ok && !net.statuses[0].cached);
+    }
+
+    #[test]
+    fn ask_vulns_asks_even_when_the_cache_is_fresh() {
+        let mut server = mockito::Server::new();
+        let batch = server
+            .mock("POST", "/v1/querybatch")
+            .with_body(r#"{"results":[{}]}"#)
+            .expect(1)
+            .create();
+        let detail = server
+            .mock("GET", "/v1/vulns/GHSA-demo-0001")
+            .with_body(codex_detail())
+            .expect(0)
+            .create();
+        let fx = fixture(&server, t0());
+        fx.cache.put(PM2_KEY, r#"["GHSA-demo-0001"]"#).unwrap();
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        let answers = ask_vulns(&mut net, &[pm2_pkg()]);
+        batch.assert();
+        detail.assert();
+        assert_eq!(answers[&pm2_pkg().key()], VulnAnswer::Clean);
+        assert_eq!(fx.cache.get_any_age(PM2_KEY).as_deref(), Some("[]"));
+        assert!(net.statuses[0].ok && !net.statuses[0].cached);
+    }
+
+    #[test]
+    fn ask_vulns_asks_a_repeated_package_once_and_leaves_private_ones_out() {
+        let mut server = mockito::Server::new();
+        let public = server
+            .mock("POST", "/v1/querybatch")
+            .match_body(Matcher::Json(json!({"queries": [
+                {"package": {"name": "pm2", "ecosystem": "npm"}, "version": "5.4.0"},
+            ]})))
+            .with_body(r#"{"results":[{}]}"#)
+            .expect(1)
+            .create();
+        // 비공개 이름이 들어간 요청이 오면 이 mock이 받아서 expect(0)이 깨집니다.
+        let leaked = server
+            .mock("POST", "/v1/querybatch")
+            .match_body(Matcher::Regex("demo-private".into()))
+            .with_body(r#"{"results":[]}"#)
+            .expect(0)
+            .create();
+        let fx = fixture(&server, t0());
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        let private = pkg(Ecosystem::Npm, "demo-private", "1.0.0", true);
+        let answers = ask_vulns(&mut net, &[pm2_pkg(), pm2_pkg(), private.clone()]);
+        public.assert();
+        leaked.assert();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[&pm2_pkg().key()], VulnAnswer::Clean);
+        assert!(!answers.contains_key(&private.key()));
+        assert_eq!(fx.cache.get_any_age("osv/q/npm/demo-private@1.0.0"), None);
+    }
+
+    #[test]
+    fn ask_vulns_with_nothing_to_ask_sends_and_records_nothing() {
+        let mut server = mockito::Server::new();
+        let batch = server
+            .mock("POST", "/v1/querybatch")
+            .with_body(r#"{"results":[]}"#)
+            .expect(0)
+            .create();
+        let fx = fixture(&server, t0());
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        assert!(ask_vulns(&mut net, &[]).is_empty());
+        let private = pkg(Ecosystem::Npm, "demo-private", "1.0.0", true);
+        assert!(ask_vulns(&mut net, &[private]).is_empty());
+        batch.assert();
+        assert!(net.statuses.is_empty());
+        assert!(net.warnings.is_empty());
+    }
+
+    #[test]
+    fn ask_vulns_is_chunked_by_500() {
+        let mut server = mockito::Server::new();
+        // 질의의 이름을 보고 답합니다: demo-500에만 취약점 하나, 나머지는 빈 결과입니다.
+        let batch = server
+            .mock("POST", "/v1/querybatch")
+            .with_body_from_request(|request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                let queries = body["queries"].as_array().unwrap();
+                assert!(queries.len() <= 500);
+                let results: Vec<serde_json::Value> = queries
+                    .iter()
+                    .map(|query| match query["package"]["name"].as_str() {
+                        Some("demo-500") => json!({"vulns": [{"id": "GHSA-demo-0001"}]}),
+                        _ => json!({}),
+                    })
+                    .collect();
+                json!({ "results": results }).to_string().into_bytes()
+            })
+            .expect(2)
+            .create();
+        let detail = demo_500_detail(&mut server);
+        let fx = fixture(&server, t0());
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        let packages = packages_0_to_500();
+        let answers = ask_vulns(&mut net, &packages);
+        batch.assert();
+        detail.assert();
+        assert_eq!(answers.len(), 501);
+        assert_eq!(answers[&packages[499].key()], VulnAnswer::Clean);
+        assert_eq!(answers[&packages[500].key()], demo_500_found());
+        assert!(
+            packages[..500]
+                .iter()
+                .all(|package| answers[&package.key()] == VulnAnswer::Clean)
+        );
+    }
+
+    // 첫 묶음의 요청만 실패하면 첫 500개만 묻지 못한 것이고, 둘째 묶음의 답은 제 꾸러미에 붙습니다.
+    #[test]
+    fn a_failed_first_chunk_does_not_shift_the_answers_of_the_second() {
+        let mut server = mockito::Server::new();
+        let first = server
+            .mock("POST", "/v1/querybatch")
+            .match_body(Matcher::Regex(r#""demo-0""#.into()))
+            .with_status(500)
+            .expect(1)
+            .create();
+        let second = server
+            .mock("POST", "/v1/querybatch")
+            .match_body(Matcher::Regex(r#""demo-500""#.into()))
+            .with_body(r#"{"results":[{"vulns":[{"id":"GHSA-demo-0001"}]}]}"#)
+            .expect(1)
+            .create();
+        let detail = demo_500_detail(&mut server);
+        let fx = fixture(&server, t0());
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        let packages = packages_0_to_500();
+        let answers = ask_vulns(&mut net, &packages);
+        first.assert();
+        second.assert();
+        detail.assert();
+        assert_eq!(answers.len(), 501);
+        for package in &packages[..500] {
+            assert_eq!(
+                answers[&package.key()],
+                VulnAnswer::NotAsked(vec![]),
+                "{}",
+                package.name
+            );
+        }
+        assert_eq!(answers[&packages[500].key()], demo_500_found());
+        assert_eq!(only_error(&net), "응답 오류 (500)");
+    }
+
+    // 한 번에 묻는 500개를 하나 넘긴 꾸러미들입니다(demo-0부터 demo-500까지). demo-500만 둘째 묶음에 듭니다.
+    fn packages_0_to_500() -> Vec<Package> {
+        (0..=500)
+            .map(|i| npm(&format!("demo-{i}"), "1.0.0"))
+            .collect()
+    }
+
+    // demo-500의 취약점 하나의 상세입니다. 한 번 불려야 합니다.
+    fn demo_500_detail(server: &mut mockito::ServerGuard) -> mockito::Mock {
+        server
+            .mock("GET", "/v1/vulns/GHSA-demo-0001")
+            .with_body(demo_detail("GHSA-demo-0001", "HIGH", "demo-500", "1.0.1"))
+            .expect(1)
+            .create()
+    }
+
+    fn demo_500_found() -> VulnAnswer {
+        let high = demo_group("GHSA-demo-0001", VulnSeverity::High, Some("1.0.1"));
+        VulnAnswer::Found(vec![high])
+    }
+
+    #[test]
+    fn ask_vulns_that_could_not_ask_answers_from_the_old_cache() {
+        let packages = [codex_pkg(), pm2_pkg()];
+        let hour = t0() + chrono::Duration::hours(1);
+        let month = t0() + chrono::Duration::days(30);
+        let check =
+            |case: &str, net: &Net, answers: &HashMap<PackageKey, VulnAnswer>, error: &str| {
+                assert_eq!(answers.len(), 2, "{case}");
+                let (codex, pm2) = (&answers[&packages[0].key()], &answers[&packages[1].key()]);
+                assert_eq!(*codex, VulnAnswer::NotAsked(vec![codex_group()]), "{case}");
+                assert_eq!(*pm2, VulnAnswer::NotAsked(vec![]), "{case}");
+                assert!(codex.missed() && pm2.missed(), "{case}");
+                assert_eq!(net.cache.saved_at(CODEX_KEY), Some(t0()), "{case}");
+                assert_eq!(net.cache.get_any_age(PM2_KEY), None, "{case}");
+                assert_eq!(only_error(net), error, "{case}");
+            };
+
+        // 연결 실패, 이어서 그 때문에 막힌 출처입니다. (닫힌 포트)
+        let server = mockito::Server::new();
+        let mut fx = fixture(&server, t0());
+        fx.sources.osv = "http://127.0.0.1:9".into();
+        put_old_codex(&fx);
+        let cache = cache_at(&fx, hour);
+        let mut net = Net::new(&fx.http, &cache, &fx.sources, false, hour);
+        let answers = ask_vulns(&mut net, &packages);
+        check("연결", &net, &answers, "연결 실패");
+        let answers = ask_vulns(&mut net, &packages);
+        check("차단", &net, &answers, "연결 실패 (이후 요청 생략)");
+
+        // 답은 왔지만 쓸 수 없는 갈래입니다.
+        // 한 시간 뒤면 상세 캐시가 살아 있어 상세를 묻지 않고, 30일 뒤면 새로 받습니다.
+        for (case, status, body, now, error) in [
+            ("상태 코드", 500, "", month, "응답 오류 (500)"),
+            ("404", 404, "", hour, "찾을 수 없습니다 (404)"),
+            ("한도", 429, "", hour, "요청 한도가 참"),
+            (
+                "읽지 못한 본문",
+                200,
+                "not json",
+                hour,
+                "응답 형식을 읽지 못했습니다",
+            ),
+            (
+                "수가 다름",
+                200,
+                r#"{"results":[{}]}"#,
+                hour,
+                "응답 형식을 읽지 못했습니다",
+            ),
+        ] {
+            let mut server = mockito::Server::new();
+            let batch = server
+                .mock("POST", "/v1/querybatch")
+                .with_status(status)
+                .with_body(body)
+                .expect(1)
+                .create();
+            let detail = server
+                .mock("GET", "/v1/vulns/GHSA-demo-0001")
+                .with_body(codex_detail())
+                .expect(usize::from(now == month))
+                .create();
+            let fx = fixture(&server, t0());
+            put_old_codex(&fx);
+            let cache = cache_at(&fx, now);
+            let mut net = Net::new(&fx.http, &cache, &fx.sources, false, now);
+            let answers = ask_vulns(&mut net, &packages);
+            batch.assert();
+            detail.assert();
+            check(case, &net, &answers, error);
+        }
+
+        // 앞선 조회가 한도에 걸려 이미 막힌 출처입니다. 묶음 요청은 앞의 하나뿐입니다.
+        let mut server = mockito::Server::new();
+        let batch = server
+            .mock("POST", "/v1/querybatch")
+            .with_status(429)
+            .expect(1)
+            .create();
+        let fx = fixture(&server, t0());
+        put_old_codex(&fx);
+        let cache = cache_at(&fx, hour);
+        let mut net = Net::new(&fx.http, &cache, &fx.sources, false, hour);
+        assert!(lookup_vulns(&mut net, &[npm("demo-lib", "1.0.0")]).is_empty());
+        let answers = ask_vulns(&mut net, &packages);
+        batch.assert();
+        check("이미 찬 한도", &net, &answers, "요청 한도가 참");
+
+        // 이미 지난 시한입니다. 상세도 건너뛰고 읽어 둔 것으로 읽습니다.
+        let mut server = mockito::Server::new();
+        let batch = server
+            .mock("POST", "/v1/querybatch")
+            .with_body(r#"{"results":[{},{}]}"#)
+            .expect(0)
+            .create();
+        let detail = server
+            .mock("GET", Matcher::Any)
+            .with_body("{}")
+            .expect(0)
+            .create();
+        let fx = fixture(&server, t0());
+        put_old_codex(&fx);
+        let cache = cache_at(&fx, month);
+        let mut net = Net::new(&fx.http, &cache, &fx.sources, false, month);
+        net.deadline = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        let answers = ask_vulns(&mut net, &packages);
+        batch.assert();
+        detail.assert();
+        check("시한", &net, &answers, "시간 제한으로 생략");
+    }
+
+    #[test]
+    fn ask_vulns_answers_partial_for_a_cut_or_filtered_list_and_does_not_cache_it() {
+        const CUT: &str = "결과가 많아 일부만 읽었습니다";
+        const FILTERED: &str = "응답 형식을 읽지 못했습니다";
+        for (result, groups, error) in [
+            (
+                r#"{"vulns":[{"id":"GHSA-demo-0001"}],"next_page_token":"t"}"#,
+                vec![codex_group()],
+                CUT,
+            ),
+            (r#"{"next_page_token":"t"}"#, vec![], CUT),
+            (
+                r#"{"vulns":[{"id":"GHSA-demo-0001"},{"id":"../x"}]}"#,
+                vec![codex_group()],
+                FILTERED,
+            ),
+            (r#"{"vulns":[{"id":"../x"},{"id":""},7]}"#, vec![], FILTERED),
+            (
+                r#"{"vulns":[{"id":"GHSA-demo-0001"},{"id":"a/b"}],"next_page_token":"t"}"#,
+                vec![codex_group()],
+                CUT,
+            ),
+        ] {
+            let mut server = mockito::Server::new();
+            server
+                .mock("POST", "/v1/querybatch")
+                .with_body(format!(r#"{{"results":[{result}]}}"#))
+                .create();
+            server
+                .mock("GET", "/v1/vulns/GHSA-demo-0001")
+                .with_body(codex_detail())
+                .create();
+            let fx = fixture(&server, t0());
+            fx.cache.put(CODEX_KEY, r#"["GHSA-demo-0009"]"#).unwrap();
+            let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+            let answers = ask_vulns(&mut net, &[codex_pkg()]);
+            let answer = &answers[&codex_pkg().key()];
+            assert_eq!(*answer, VulnAnswer::Partial(groups), "{result}");
+            assert!(answer.missed(), "{result}");
+            assert_eq!(
+                fx.cache.get_any_age(CODEX_KEY).as_deref(),
+                Some(r#"["GHSA-demo-0009"]"#),
+                "{result}"
+            );
+            assert_eq!(only_error(&net), error, "{result}");
+        }
+    }
+
+    #[test]
+    fn ask_vulns_reads_an_odd_result_as_not_asked_for_that_package_only() {
+        let mut server = mockito::Server::new();
+        let batch = server
+            .mock("POST", "/v1/querybatch")
+            .with_body(
+                r#"{"results":["oops",{"vulns":"x","next_page_token":"t"},{},{"vulns":null}]}"#,
+            )
+            .expect(1)
+            .create();
+        let fx = fixture(&server, t0());
+        put_old_codex(&fx);
+        let hour = t0() + chrono::Duration::hours(1);
+        let cache = cache_at(&fx, hour);
+        let mut net = Net::new(&fx.http, &cache, &fx.sources, false, hour);
+        let (tool, null) = (npm("demo-tool", "1.2.3"), npm("demo-null", "1.0.0"));
+        let packages = [codex_pkg(), pm2_pkg(), tool.clone(), null.clone()];
+        let answers = ask_vulns(&mut net, &packages);
+        batch.assert();
+        assert_eq!(answers.len(), 4);
+        assert_eq!(
+            answers[&codex_pkg().key()],
+            VulnAnswer::NotAsked(vec![codex_group()])
+        );
+        // 잘림 표시가 함께 있어도 일부만 읽은 것이 아니라 묻지 못한 것입니다.
+        assert_eq!(answers[&pm2_pkg().key()], VulnAnswer::NotAsked(vec![]));
+        assert_eq!(answers[&tool.key()], VulnAnswer::Clean);
+        assert_eq!(answers[&null.key()], VulnAnswer::NotAsked(vec![]));
+        assert_eq!(
+            cache.get_any_age("osv/q/npm/demo-tool@1.2.3").as_deref(),
+            Some("[]")
+        );
+        assert_eq!(cache.get_any_age(PM2_KEY), None);
+        assert_eq!(cache.get_any_age("osv/q/npm/demo-null@1.0.0"), None);
+        assert_eq!(cache.saved_at(CODEX_KEY), Some(t0()));
+        assert_eq!(only_error(&net), "응답 형식을 읽지 못했습니다");
+    }
+
+    #[test]
+    fn ask_vulns_tells_a_missing_detail_from_one_read_from_the_old_cache() {
+        const UNREAD: &str = "응답 형식을 읽지 못했습니다";
+        let other = r#"{"id":"GHSA-demo-0003","database_specific":{"severity":"HIGH"}}"#;
+        // (상태, 본문, 옛 상세 캐시가 있는가, 다 읽은 것인가, 둘째 묶음의 심각도, 오류 글)
+        for (status, body, old, whole, severity, error) in [
+            (
+                500,
+                "",
+                false,
+                false,
+                VulnSeverity::Unknown,
+                "응답 오류 (500)",
+            ),
+            (500, "", true, true, VulnSeverity::Low, "응답 오류 (500)"),
+            (
+                404,
+                "",
+                true,
+                false,
+                VulnSeverity::Unknown,
+                "찾을 수 없습니다 (404)",
+            ),
+            (200, "not json", true, false, VulnSeverity::Unknown, UNREAD),
+            (200, "{}", false, false, VulnSeverity::Unknown, UNREAD),
+            // 다른 번호의 상세를 이 번호의 것으로 읽지 않습니다.
+            (200, other, false, false, VulnSeverity::Unknown, UNREAD),
+        ] {
+            let case = format!("{status} {body:?} {old}");
+            let mut server = mockito::Server::new();
+            server
+                .mock("POST", "/v1/querybatch")
+                .with_body(
+                    r#"{"results":[{"vulns":[{"id":"GHSA-demo-0001"},{"id":"GHSA-demo-0002"}]}]}"#,
+                )
+                .create();
+            server
+                .mock("GET", "/v1/vulns/GHSA-demo-0001")
+                .with_body(codex_detail())
+                .create();
+            server
+                .mock("GET", "/v1/vulns/GHSA-demo-0002")
+                .with_status(status)
+                .with_body(body)
+                .create();
+            let fx = fixture(&server, t0());
+            if old {
+                fx.cache
+                    .put(
+                        "osv/v/GHSA-demo-0002",
+                        r#"{"id":"GHSA-demo-0002","database_specific":{"severity":"LOW"}}"#,
+                    )
+                    .unwrap();
+            }
+            let later = t0() + chrono::Duration::days(3);
+            let cache = cache_at(&fx, later);
+            let mut net = Net::new(&fx.http, &cache, &fx.sources, false, later);
+            let answers = ask_vulns(&mut net, &[codex_pkg()]);
+            let answer = &answers[&codex_pkg().key()];
+            let groups = vec![codex_group(), demo_group("GHSA-demo-0002", severity, None)];
+            let expected = if whole {
+                VulnAnswer::Found(groups)
+            } else {
+                VulnAnswer::Partial(groups)
+            };
+            assert_eq!(*answer, expected, "{case}");
+            assert_eq!(answer.missed(), !whole, "{case}");
+            assert_eq!(
+                cache.get_any_age(CODEX_KEY).as_deref(),
+                Some(r#"["GHSA-demo-0001","GHSA-demo-0002"]"#),
+                "{case}"
+            );
+            assert_eq!(only_error(&net), error, "{case}");
+        }
+    }
+
+    #[test]
+    fn ask_vulns_offline_reads_the_old_cache_and_never_posts() {
+        let mut server = mockito::Server::new();
+        let batch = server
+            .mock("POST", "/v1/querybatch")
+            .with_body(r#"{"results":[]}"#)
+            .expect(0)
+            .create();
+        let detail = server
+            .mock("GET", Matcher::Any)
+            .with_body("{}")
+            .expect(0)
+            .create();
+        let fx = fixture(&server, t0());
+        put_old_codex(&fx);
+        fx.cache.put("osv/q/npm/demo-tool@1.2.3", "[]").unwrap();
+        let later = t0() + chrono::Duration::days(30);
+        let cache = cache_at(&fx, later);
+        let from_cache = VulnAnswer::NotAsked(vec![codex_group()]);
+
+        // 1) 모두 캐시에 있습니다. 캐시가 빈 목록이어도 "없음"이 아니라 묻지 못한 것입니다.
+        let tool = npm("demo-tool", "1.2.3");
+        let mut net = Net::new(&fx.http, &cache, &fx.sources, true, later);
+        let answers = ask_vulns(&mut net, &[codex_pkg(), tool.clone()]);
+        assert_eq!(answers[&codex_pkg().key()], from_cache);
+        assert_eq!(answers[&tool.key()], VulnAnswer::NotAsked(vec![]));
+        assert_eq!(net.statuses.len(), 1);
+        assert!(net.statuses[0].ok && net.statuses[0].cached);
+        assert_eq!(net.statuses[0].at, t0());
+        assert!(!net.statuses[0].is_offline());
+
+        // 2) 캐시에 없는 꾸러미가 있으면 오프라인 기록이 남습니다.
+        let mut net = Net::new(&fx.http, &cache, &fx.sources, true, later);
+        let answers = ask_vulns(&mut net, &[codex_pkg(), pm2_pkg()]);
+        assert_eq!(answers[&codex_pkg().key()], from_cache);
+        assert_eq!(answers[&pm2_pkg().key()], VulnAnswer::NotAsked(vec![]));
+        assert_eq!(net.statuses.len(), 1);
+        assert!(net.statuses[0].is_offline());
+        assert_eq!(cache.get_any_age(PM2_KEY), None);
+
+        // 3) 읽을 수 없는 캐시는 실패로 적고 지웁니다.
+        let null_key = "osv/q/npm/demo-null@1.0.0";
+        fx.cache.put(null_key, "not json").unwrap();
+        let null = npm("demo-null", "1.0.0");
+        let mut net = Net::new(&fx.http, &cache, &fx.sources, true, later);
+        let answers = ask_vulns(&mut net, std::slice::from_ref(&null));
+        assert_eq!(answers[&null.key()], VulnAnswer::NotAsked(vec![]));
+        assert_eq!(only_error(&net), "응답 형식을 읽지 못했습니다");
+        assert_eq!(cache.get_any_age(null_key), None);
+
+        batch.assert();
+        detail.assert();
+    }
+
+    #[test]
+    fn ask_vulns_after_lookup_vulns_asks_once_more_and_gives_the_same_groups() {
+        let mut server = mockito::Server::new();
+        let batch = server
+            .mock("POST", "/v1/querybatch")
+            .with_body(
+                r#"{"results":[{"vulns":[{"id":"GHSA-demo-0001","modified":"2099-01-01T00:00:00Z"}]}]}"#,
+            )
+            .expect(2)
+            .create();
+        let detail = server
+            .mock("GET", "/v1/vulns/GHSA-demo-0001")
+            .with_body(codex_detail())
+            .expect(1)
+            .create();
+        let fx = fixture(&server, t0());
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        let codex = codex_pkg();
+        let first = lookup_vulns(&mut net, std::slice::from_ref(&codex));
+        let second = ask_vulns(&mut net, std::slice::from_ref(&codex));
+        // 방금 쓰인 캐시가 있어도 묶음 요청은 한 번 더 나가고, 상세는 다시 받지 않습니다.
+        batch.assert();
+        detail.assert();
+        assert_eq!(
+            second[&codex.key()],
+            VulnAnswer::Found(first[&codex.key()].clone())
+        );
+    }
+
+    #[test]
+    fn ask_vulns_keeps_the_modified_rule_for_details() {
+        let batch = r#"{"results":[{"vulns":[{"id":"GHSA-demo-0001","modified":"2099-02-02T00:00:00Z"}]}]}"#;
+        let changed = r#"{"id":"GHSA-demo-0001","modified":"2099-02-02T00:00:00Z","database_specific":{"severity":"HIGH"}}"#;
+        let expected =
+            VulnAnswer::Found(vec![demo_group("GHSA-demo-0001", VulnSeverity::High, None)]);
+
+        // 1) 24시간 안의 상세 캐시라도 modified가 다르면 새로 받습니다.
+        let mut server = mockito::Server::new();
+        server
+            .mock("POST", "/v1/querybatch")
+            .with_body(batch)
+            .create();
+        let detail = server
+            .mock("GET", "/v1/vulns/GHSA-demo-0001")
+            .with_body(changed)
+            .expect(1)
+            .create();
+        let mut fx = fixture(&server, t0());
+        fx.cache
+            .put(
+                DETAIL_KEY,
+                r#"{"id":"GHSA-demo-0001","modified":"2099-01-01T00:00:00Z","database_specific":{"severity":"LOW"}}"#,
+            )
+            .unwrap();
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        let answers = ask_vulns(&mut net, &[codex_pkg()]);
+        detail.assert();
+        assert_eq!(answers[&codex_pkg().key()], expected);
+        assert_eq!(net.osv_modified["GHSA-demo-0001"], "2099-02-02T00:00:00Z");
+
+        // 2) 열흘 뒤라도 modified가 같으면 캐시를 씁니다.
+        let mut server = mockito::Server::new();
+        server
+            .mock("POST", "/v1/querybatch")
+            .with_body(batch)
+            .create();
+        let detail = server
+            .mock("GET", "/v1/vulns/GHSA-demo-0001")
+            .with_body(changed)
+            .expect(0)
+            .create();
+        fx.sources.osv = server.url();
+        let day10 = t0() + chrono::Duration::days(10);
+        let cache = cache_at(&fx, day10);
+        let mut net = Net::new(&fx.http, &cache, &fx.sources, false, day10);
+        let answers = ask_vulns(&mut net, &[codex_pkg()]);
+        detail.assert();
+        assert_eq!(answers[&codex_pkg().key()], expected);
+    }
+
+    #[test]
+    fn vuln_answer_tells_groups_and_missed() {
+        let one = vec![codex_group()];
+        for (answer, groups, missed) in [
+            (VulnAnswer::Found(one.clone()), one.as_slice(), false),
+            (VulnAnswer::Clean, &[], false),
+            (VulnAnswer::NotAsked(one.clone()), &one, true),
+            (VulnAnswer::Partial(vec![]), &[], true),
+        ] {
+            assert_eq!(answer.groups(), groups, "{answer:?}");
+            assert_eq!(answer.missed(), missed, "{answer:?}");
+        }
     }
 }

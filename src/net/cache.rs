@@ -67,17 +67,18 @@ impl Cache {
         let _ = std::fs::remove_file(at_path);
     }
 
-    // 요청 한도에 걸린 출처가 다시 찰 때를 적습니다. 열쇠는 `_limits/<출처>`라 출처 이름의 폴더 밖에 있어
+    // 요청 한도에 걸린 한도의 열쇠가 다시 찰 때를 적습니다. 캐시 열쇠는 `_limits/<한도의 열쇠>`라 출처 이름의 폴더 밖에 있어
     // 같은 이름의 패키지나 제품의 캐시(`<출처>/<이름>`)와 겹치지 않습니다. 본문은 RFC 3339 시각의 JSON 글입니다.
-    pub fn put_limit(&self, source: &str, until: DateTime<Utc>) -> anyhow::Result<()> {
+    // 한도의 열쇠는 출처 이름이고, GitHub 토큰을 실은 요청만 github-login입니다.
+    pub fn put_limit(&self, limit: &str, until: DateTime<Utc>) -> anyhow::Result<()> {
         let body = serde_json::to_string(&until)?;
-        self.put(&limit_key(source), &body)
+        self.put(&limit_key(limit), &body)
     }
 
     // 적어 둔 다시 찰 때를 읽습니다. 그때가 지금보다 늦고 지금 + LIMIT_MAX보다 늦지 않을 때만 돌려줍니다.
     // 없거나 시각으로 읽지 못하는 본문, 이미 지난 때, 너무 먼 때(시계가 틀렸을 수 있음)는 None입니다.
-    pub fn limit_until(&self, source: &str) -> Option<DateTime<Utc>> {
-        let body = self.get_any_age(&limit_key(source))?;
+    pub fn limit_until(&self, limit: &str) -> Option<DateTime<Utc>> {
+        let body = self.get_any_age(&limit_key(limit))?;
         let until: DateTime<Utc> = serde_json::from_str(&body).ok()?;
         (until > self.now && until <= self.now + super::LIMIT_MAX).then_some(until)
     }
@@ -100,9 +101,9 @@ impl Cache {
     }
 }
 
-// 한도의 때를 적는 캐시 열쇠입니다. 출처 이름은 모두 소문자 낱말이라 `_limits`와 겹치지 않습니다.
-fn limit_key(source: &str) -> String {
-    format!("_limits/{source}")
+// 한도의 때를 적는 캐시 열쇠입니다. 한도의 열쇠는 소문자 낱말이거나 github-login이라 `_limits`와 겹치지 않습니다.
+fn limit_key(limit: &str) -> String {
+    format!("_limits/{limit}")
 }
 
 fn safe_part(part: &str) -> String {

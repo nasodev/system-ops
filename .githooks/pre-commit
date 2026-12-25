@@ -1,2 +1,9 @@
 #!/usr/bin/env bash
-exec "$(git rev-parse --show-toplevel)/scripts/check-forbidden.sh"
+root="$(git rev-parse --show-toplevel)" || exit 1
+# 토큰 꼴 검사를 먼저 돌립니다. 금지 낱말 검사는 걸린 줄을 통째로 찍으므로, 토큰이 든 줄이 그 검사에 닿지 않게 합니다.
+# 토큰 꼴 검사는 커밋하는 작업 폴더의 것을 씁니다. 이 검사가 들어오기 전의 가지를 꺼내 둔 작업 폴더에는
+# 그 스크립트가 없으니, 그때는 이 훅 곁의 것으로 같은 검사를 돌립니다(건너뛰지 않습니다).
+secrets="$root/scripts/check-secrets.sh"
+[ -x "$secrets" ] || secrets="$(dirname "$0")/../scripts/check-secrets.sh"
+"$secrets" || exit $?
+"$root/scripts/check-forbidden.sh"

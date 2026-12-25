@@ -213,7 +213,7 @@ fn agent_prompt_and_agent_guard_agree() {
     let commands: Vec<&str> = text.split('`').skip(1).step_by(2).collect();
     assert_eq!(
         (code, err.as_str(), text.lines().count(), commands.len()),
-        (Some(0), "", 23, 3)
+        (Some(0), "", 24, 3)
     );
     for command in commands {
         assert_eq!(

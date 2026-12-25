@@ -52,6 +52,7 @@ export type { ProgramEnded } from "./ProgramEnded";
 export type { ProgramProblem } from "./ProgramProblem";
 export type { ProgramStatus } from "./ProgramStatus";
 export type { ProgramVersion } from "./ProgramVersion";
+export type { ProgramVuln } from "./ProgramVuln";
 export type { ProjectKind } from "./ProjectKind";
 export type { ProjectSaved } from "./ProjectSaved";
 export type { ProjectSummary } from "./ProjectSummary";

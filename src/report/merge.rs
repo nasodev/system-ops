@@ -117,7 +117,7 @@ pub fn merge_devices(
         let last = previous.and_then(|p| p.devices.iter().find(|d| d.name == name));
         let last_results = previous.into_iter().flat_map(|p| results_of(p, name));
         let (section, carried): (DeviceSection, Vec<Finding>) = match (now, last) {
-            // 읽었으면 구역과 줄은 이번 것입니다. 지난 값을 가져온 줄의 지난 eol·outdated만 표시를 붙여 둡니다.
+            // 읽었으면 구역과 줄은 이번 것입니다. 지난 값을 가져온 줄의 지난 eol·outdated·vuln만 표시를 붙여 둡니다.
             // 떠 있는 것의 지난 결과(deploy.*)는 묻지 않았으면 표시 없이 두고, 물었는데 읽지 못했으면 모두 표시를 붙여 둡니다.
             // 떠 있는 것도 읽었으면 여기서 잇지 않습니다(이번 결과가 대신합니다).
             // 실패한 올리기의 지난 결과(program.update-failed)도 기록 칸과 같은 가름입니다: 묻지 않았으면 표시 없이, 읽지 못했으면 표시를 붙여 두고, 그 밖(읽음·없음·모르는 낱말)이면 잇지 않습니다.
@@ -129,7 +129,9 @@ pub fn merge_devices(
                     .copied()
                     .filter(|f| program_of(&f.id).is_some_and(|p| filled.iter().any(|n| n == p)))
                     .filter(|f| {
-                        f.id.starts_with("program.eol:") || f.id.starts_with("program.outdated:")
+                        f.id.starts_with("program.eol:")
+                            || f.id.starts_with("program.outdated:")
+                            || f.id.starts_with("program.vuln:")
                     })
                     .cloned()
                     .map(carry)
@@ -201,7 +203,7 @@ fn results_of<'a>(report: &'a Report, name: &'a str) -> impl Iterator<Item = &'a
         .filter(move |f| f.menu == Menu::Program && f.host.as_deref() == Some(name))
 }
 
-// 읽은 장비의 구역입니다. 구역과 줄(차례도)은 이번 것이고, 읽지 못한(unread) 줄은 같은 이름의 지난 줄에서 버전·최신·읽은 때를
+// 읽은 장비의 구역입니다. 구역과 줄(차례도)은 이번 것이고, 읽지 못한(unread) 줄은 같은 이름의 지난 줄에서 버전·최신·읽은 때와 취약점을 다 확인하지 못했다는 표시(vuln_missed)를
 // 가져옵니다. 파일을 찾지 못했으면(file이 None) 파일·실제 파일·설치 방법·다른 사본도 가져옵니다.
 // deploy는 묻지 않았으면(None) 지난 것, 읽었으면 이번 것이고, 읽지 못했으면 state·tried_at만 이번 것이고 읽은 때·두 수·두 목록은 지난 것입니다(지난 것이 없으면 없음, 0, 빈 목록).
 // update_log는 묻지 않았으면(None) 지난 것, unread가 아니면(읽음·없음) 이번 것이고, unread면 state·tried_at만 이번 것이고 읽은 때·버린 수·목록은 지난 것입니다(지난 것이 없으면 없음, 0, 빈 목록).
@@ -220,6 +222,7 @@ fn read_section(now: &DeviceSection, last: Option<&DeviceSection>) -> (DeviceSec
         row.version = old.version.clone();
         row.latest = old.latest.clone();
         row.read_at = old.read_at;
+        row.vuln_missed = old.vuln_missed;
         if row.file.is_none() {
             row.file = old.file.clone();
             row.real = old.real.clone();
@@ -283,7 +286,7 @@ mod tests {
     use super::*;
     use crate::collect::device::{AheadOf, ProgramEnded, ProgramStatus, ProgramVersion, Updatable};
     use crate::config::{Config, DeviceEntry, ItemConfig, ItemKind, KeptDevice};
-    use crate::model::{Category, DeviceKind, Finding, Menu, Scope, Severity};
+    use crate::model::{Category, DeviceKind, Finding, Menu, ProgramVuln, Scope, Severity};
     use crate::net::{LookupStatus, UsedSources};
     use crate::report::tests::{candidate, deploy_result, linked, section};
     use crate::report::{
@@ -893,19 +896,22 @@ mod tests {
         );
     }
 
-    // 읽은 장비에서 지난 값을 가져온 줄이 이어 가는 지난 결과는 지원 종료(eol)와 뒤처짐(outdated)뿐입니다.
+    // 읽은 장비에서 지난 값을 가져온 줄이 이어 가는 지난 결과는 지원 종료(eol), 뒤처짐(outdated), 취약점(vuln)뿐입니다.
     // 지난 점검의 program.unread는 그때 버전을 묻는 명령이 실패했다는 것이라, PATH를 읽지 못한 이번 줄에 이어 가면
     // 지난 까닭이 이번 까닭처럼 보입니다.
     #[test]
-    fn a_filled_row_carries_only_its_past_eol_and_outdated_results() {
+    fn a_filled_row_carries_only_its_past_eol_outdated_and_vuln_results() {
         let keep = config().device_keep_list(Scope::Company);
-        // 지난 점검(1일)에서는 버전을 묻는 명령이 실패했습니다. 줄은 그 전에 읽은 값을 가진 unread이고 결과가 셋입니다.
+        // 지난 점검(1일)에서는 버전을 묻는 명령이 실패했습니다. 줄은 그 전에 읽은 값을 가진 unread이고 결과가 넷입니다.
         let mut before = node_before();
         before.devices[0].programs[0].status = ProgramStatus::Unread;
         before.devices[0].programs[0].problem = Some(ProgramProblem::Failed);
         before
             .findings
             .push(result("unread", "demo-mac", "node", day(1)));
+        before
+            .findings
+            .push(result("vuln", "demo-mac", "node", day(1)));
         // 이번(2일)에는 PATH를 읽지 못해 찾지 않았습니다.
         let no_path = ProgramVersion {
             problem: Some(ProgramProblem::NoPath),
@@ -926,9 +932,168 @@ mod tests {
             ids(&findings),
             [
                 "program.eol:demo-mac/node",
-                "program.outdated:demo-mac/node"
+                "program.outdated:demo-mac/node",
+                "program.vuln:demo-mac/node"
             ]
         );
+    }
+
+    // demo-mac의 node 22.1.0에 있는 취약점 결과입니다.
+    fn node_vuln(at: DateTime<Utc>) -> Finding {
+        Finding {
+            category: Category::Security,
+            evidence: vec!["node 22.1.0".to_string()],
+            program_vuln: Some(ProgramVuln {
+                count: 2,
+                unfixed: 0,
+                fixed: Some("22.1.4".to_string()),
+                mark: "0a1b2c3d".to_string(),
+                malicious: false,
+            }),
+            ..result("vuln", "demo-mac", "node", at)
+        }
+    }
+
+    fn unread_node() -> ProgramVersion {
+        ProgramVersion {
+            problem: Some(ProgramProblem::Timeout),
+            ..ProgramVersion::new("node", ProgramStatus::Unread)
+        }
+    }
+
+    // 버전을 읽지 못한 날(줄만 못 읽음, 장비에 닿지 못함)이 이틀 이어져도 취약점 결과가 칸째 남고 표시는 하나입니다.
+    #[test]
+    fn a_past_vuln_result_is_carried_whole_while_the_version_is_unread() {
+        type Now = fn(DateTime<Utc>) -> DeviceSection;
+        let keep = config().device_keep_list(Scope::Company);
+        let ways: [(&str, Now); 2] = [
+            ("줄", |at| read("demo-mac", at, vec![unread_node()])),
+            ("장비", |at| {
+                DeviceSection::not_read(
+                    "demo-mac",
+                    at,
+                    DeviceState::Unreachable,
+                    DeviceReason::Timeout,
+                )
+            }),
+        ];
+        for (why, now) in ways {
+            let mut before = node_before();
+            before.findings = vec![node_vuln(day(1))];
+            for n in [2, 3] {
+                let fresh = local(day(n), vec![now(day(n))], vec![]);
+                let (devices, findings) = merge_devices(Some(&before), &fresh, Some(&keep));
+                let mut want = node_vuln(day(1));
+                want.evidence.push(NOTE.to_string());
+                assert_eq!(findings, [want], "{why} {n}일");
+                before = local(day(n), devices, findings);
+            }
+        }
+    }
+
+    // 이번에 읽은 줄은 버전이 바뀌었든 아니든 지난 취약점 결과를 잇지 않습니다. 올린 뒤에 옛 취약점이 남아 보이면 안 됩니다.
+    #[test]
+    fn a_row_read_this_time_never_carries_a_past_vuln_result() {
+        let keep = config().device_keep_list(Scope::Company);
+        let mut before = node_before();
+        before.findings = vec![node_vuln(day(1))];
+        for (why, row) in [
+            ("같은 버전", read_row("node", "22.1.0", "24.0.0", day(2))),
+            ("올린 버전", read_row("node", "24.0.0", "24.0.0", day(2))),
+            ("없어짐", ProgramVersion::new("node", ProgramStatus::Absent)),
+        ] {
+            let fresh = local(day(2), vec![read("demo-mac", day(2), vec![row])], vec![]);
+            let (_, findings) = merge_devices(Some(&before), &fresh, Some(&keep));
+            assert!(findings.is_empty(), "{why}: {findings:?}");
+        }
+    }
+
+    // 새 칸이 있는 보고서는 쓰고 읽으면 같고, 칸이 없는 옛 보고서는 거짓과 없음으로 읽힙니다.
+    #[test]
+    fn a_report_with_the_vuln_fields_reads_back_and_an_old_one_reads_as_empty() {
+        let mut report = node_before();
+        report.devices[0].programs[0].vuln_missed = true;
+        report.findings = vec![node_vuln(day(1))];
+        let mut json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["schemaVersion"], 7);
+        assert_eq!(
+            serde_json::from_value::<Report>(json.clone()).unwrap(),
+            report
+        );
+        // 두 칸을 빼면 고치기 전의 판이 쓴 보고서와 같은 꼴입니다.
+        let row = json["devices"][0]["programs"][0].as_object_mut().unwrap();
+        assert_eq!(row.remove("vulnMissed"), Some(serde_json::json!(true)));
+        let finding = json["findings"][0].as_object_mut().unwrap();
+        assert!(finding.remove("programVuln").is_some());
+        let old: Report = serde_json::from_value(json.clone()).unwrap();
+        assert!(!old.devices[0].programs[0].vuln_missed);
+        assert_eq!(old.findings[0].program_vuln, None);
+        // 거짓과 없음은 다시 쓸 때도 칸째 없습니다.
+        assert_eq!(serde_json::to_value(&old).unwrap(), json);
+    }
+
+    // vuln_missed는 이번에 읽은 줄은 이번 값, 버전을 읽지 못한 줄은 지난 줄의 값(그 버전을 마지막으로 읽은 점검의 것),
+    // 지난 줄을 통째로 두는 장비(닿지 못함, 이번에 읽지 않음)는 지난 값입니다. latest_missed는 읽지 못한 줄에서 늘 거짓입니다.
+    #[test]
+    fn an_unread_row_keeps_the_vuln_mark_of_its_last_row() {
+        let keep = config().device_keep_list(Scope::Company);
+        let node = |missed, at| ProgramVersion {
+            latest_missed: missed,
+            vuln_missed: missed,
+            ..read_row("node", "22.1.0", "24.0.0", at)
+        };
+        let unreachable = DeviceSection::not_read(
+            "demo-mac",
+            day(2),
+            DeviceState::Unreachable,
+            DeviceReason::Timeout,
+        );
+        for (why, last, now, want_latest, want_vuln) in [
+            (
+                "읽음, 이번에 참",
+                false,
+                vec![read("demo-mac", day(2), vec![node(true, day(2))])],
+                true,
+                true,
+            ),
+            (
+                "읽음, 이번에 거짓",
+                true,
+                vec![read("demo-mac", day(2), vec![node(false, day(2))])],
+                false,
+                false,
+            ),
+            (
+                "줄을 읽지 못함",
+                true,
+                vec![read("demo-mac", day(2), vec![unread_node()])],
+                false,
+                true,
+            ),
+            (
+                "줄을 읽지 못함, 지난 것이 거짓",
+                false,
+                vec![read("demo-mac", day(2), vec![unread_node()])],
+                false,
+                false,
+            ),
+            ("장비에 닿지 못함", true, vec![unreachable], true, true),
+            ("이번에 읽지 않음", true, vec![], true, true),
+        ] {
+            let before = local(
+                day(1),
+                vec![read("demo-mac", day(1), vec![node(last, day(1))])],
+                vec![],
+            );
+            let fresh = local(day(2), now, vec![]);
+            let (devices, _) = merge_devices(Some(&before), &fresh, Some(&keep));
+            let row = &devices[0].programs[0];
+            assert_eq!(
+                (row.latest_missed, row.vuln_missed),
+                (want_latest, want_vuln),
+                "{why}"
+            );
+        }
     }
 
     #[test]

@@ -490,6 +490,13 @@ impl Rig {
         self.root.join("config").join("config.toml")
     }
 
+    /// 설정 파일 옆에 권한이 mode인 토큰 파일을 둔다. 있으면 바꾼다.
+    pub fn put_token(&self, text: &str, mode: u32) {
+        let path = crate::net::token::beside(&self.cfg_path());
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
     /// 임시 데이터 폴더 `<root>/data`. 만들지 않는다.
     pub fn data_dir(&self) -> PathBuf {
         self.root.join("data")

@@ -159,6 +159,10 @@ export type ProgramRow = {
   details: string[];
   // 이름 아래의 둘째 글입니다. 지원이 끝난 줄, 설치 버전이 읽어 온 최신보다 높은 줄, 최신을 얻지 못한 줄에 붙고, 없으면 null입니다.
   remark: string | null;
+  // 취약점 줄의 글과 등급입니다. 취약점 결과가 없으면 null입니다.
+  vuln: VulnLine | null;
+  // 취약점을 다 확인하지 못한 줄인지입니다. 취약점 줄과 함께 참일 수 있습니다.
+  vulnMissed: boolean;
   // 업데이트 방식 칸의 첫 줄(의견)입니다. 그 장비의 같은 이름 프로그램 항목이 없으면 null입니다.
   opinionLine: string | null;
   // 업데이트 방식 칸의 둘째 줄(이름이 같은 가장 새 기록)입니다. 기록이 없으면 null입니다.
@@ -259,7 +263,7 @@ export function guidePlace(suggestion: string, device: string): string {
 function findingOf(
   findings: readonly Finding[],
   device: DeviceView,
-  rule: "eol" | "outdated",
+  rule: "eol" | "outdated" | "vuln",
   name: string,
 ): Finding | undefined {
   return findings.find(
@@ -356,6 +360,24 @@ export function programRemark(program: ProgramVersion): string | null {
   return null;
 }
 
+export const VULN_MISSED_TEXT = "취약점 확인 못 함";
+export const VULN_MALICIOUS_TEXT = "악성으로 알려진 버전 · 지우고 비밀값을 바꾸세요";
+export type VulnLine = { text: string; severity: Severity };
+
+// 이름 아래의 취약점 줄입니다. 결과가 없으면 null이고, 등급은 결과의 것 그대로입니다.
+// programVuln 칸이 없으면(null로 와도) 제목을 보입니다. 탭의 수에는 드는데 줄에 까닭이 없는 일을 막습니다.
+export function vulnLine(finding: Finding | undefined): VulnLine | null {
+  if (!finding) return null;
+  const line = (text: string): VulnLine => ({ text, severity: finding.severity });
+  const vuln = finding.programVuln;
+  if (!vuln) return line(finding.title);
+  if (vuln.malicious) return line(VULN_MALICIOUS_TEXT);
+  const head = `취약점 ${vuln.count}개`;
+  if (!vuln.fixed) return line(`${head} · 고친 버전 없음`);
+  const rest = vuln.unfixed > 0 ? ` (없는 것 ${vuln.unfixed}개)` : "";
+  return line(`${head} · 고친 버전 ${vuln.fixed}${rest}`);
+}
+
 // 장비 표의 줄들입니다. 그 장비 이름의 구역은 그 장비의 구분에 맞는 보고서에 있습니다.
 // 보고서가 없으면 null, 있는데 프로그램이 없으면 빈 목록입니다.
 // items는 설정의 항목(없음 줄의 글을 고름)이고, now는 지난 값의 읽은 때를 셀 때 씁니다.
@@ -369,6 +391,7 @@ export function programRows(
   if (!source) return null;
   const section = deviceSectionOf(reports, device);
   return (section?.programs ?? []).map((program) => {
+    // 취약점 결과는 섞지 않습니다. 이 값이 안내 명령과 `올리기` 단추를 정하기 때문입니다.
     const finding =
       findingOf(source.findings, device, "eol", program.name) ??
       findingOf(source.findings, device, "outdated", program.name);
@@ -389,6 +412,8 @@ export function programRows(
       note: programNote(program, item, now),
       details: programDetails(program),
       remark: programRemark(program),
+      vuln: vulnLine(findingOf(source.findings, device, "vuln", program.name)),
+      vulnMissed: program.vulnMissed === true,
       opinionLine: opinionLine(item, program),
       lastUpdate,
       lastUpdateDimmed:

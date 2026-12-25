@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # 가짜 개인 서버(Ubuntu 24.04 + sshd 컨테이너)로 다른 장비 읽기를 끝까지 확인합니다.
 #   맥 실행 파일의 check → 컨테이너를 ssh로 다른 장비로 읽음(.bashrc의 PATH, perl 감춤, 멈춤, 호스트 키, ssh 죽임, docker가 없는 서버의 떠 있는 것, 가짜 docker와 저장소를 둔 서버의 떠 있는 것, 회사 서버와 ssh 별칭이 같은 개인 서버에는 떠 있는 것을 묻지 않음)
-#   맥 실행 파일의 update → 컨테이너의 가짜 Claude 설치 프로그램을 올림(dry-run, 3일, 기록과 잠금, 실패, 잠금에 막힘, 회사 서버, 다음 점검의 기록과 실패 결과. 나온 날은 맥 쪽의 가짜 조회 fake-dates.pl)
+#   맥 실행 파일의 update → 컨테이너의 가짜 Claude 설치 프로그램을 올림(dry-run, 3일, 기록과 잠금, 실패, 잠금에 막힘, 회사 서버, 다음 점검의 기록과 실패 결과, 취약점 조회(osv)가 닫힌 포트라 실패한 것이 두 보고서에 보임. 나온 날은 맥 쪽의 가짜 조회 fake-dates.pl)
 #   맥 실행 파일의 ui → 화면 서버의 POST /api/update(알리기만은 접속 없이 거절, 올려도 됨은 올림, 기록의 길 s, 다음 점검의 길 screen)
-#   맥 실행 파일의 agent → 이 장비를 이 맥에 묶고 깨움(0) → 목록(--json) → 올리기(--allowed) → 알렸음 → 다시 깨움(10). 릴리스 실행 파일에 시험이 쓰는 환경 변수 이름이 없음
+#   맥 실행 파일의 agent → 이 장비를 이 맥에 묶고 깨움(0) → 목록(--json. 취약점 조회 실패의 알림도) → 올리기(--allowed) → 알렸음 → 다시 깨움(10). 릴리스 실행 파일에 시험이 쓰는 환경 변수 이름이 없음
 #   맥 실행 파일의 project sync → 컨테이너의 맨몸 저장소를 그 프로젝트만 읽는 임시 열쇠와 임시 홈의 known_hosts 로 받아 와 깨끗한 복사본으로 점검(받아 옴 → 원격에 커밋을 더해 다시 받아 옴 → 바뀐 것 없음 → 열쇠를 빼면 받아 오지 못함과 project.sync-failed)
+#   맥 실행 파일의 설정 폴더에 지어낸 GitHub 토큰 파일을 둠 → github_api 가 가짜 조회(api.github.com 이 아닌 주소)라 토큰을 싣지 않고 물음(요청은 받음, Authorization 머리 없음, 데이터 폴더와 남긴 출력에 토큰 없음)
 # 사용법: scripts/e2e-fake-server.sh   (인자를 받지 않습니다)
 #
 # 안전 규칙: 진짜 서버·~/.ssh·진짜 설정/데이터 폴더를 건드리지 않습니다.
@@ -189,6 +190,7 @@ carried='이번 점검에서 확인하지 못해 지난 결과를 그대로 둡�
 
 # 장비 demo-server(ssh 별칭 sysops-e2e)와 그 장비의 프로그램 항목(인자마다 하나)으로 맥의 설정을 씁니다.
 # 이 장비는 등록하지 않습니다. 조회 주소는 모두 닫힌 포트라 점검이 밖으로 나가지 않습니다.
+# osv 도 닫힌 포트라, claude 를 등록하는 13단계의 준비부터는 점검마다 취약점 조회가 실패합니다. 그 실패가 "없음"으로 보이지 않는지는 14단계와 21단계가 봅니다.
 write_mac_config() {
   local name
   cat > "$mac/config/config.toml" << 'MACCONF'
@@ -573,6 +575,11 @@ for _ in $(seq 1 50); do
 done
 [ -s "$tmp/dates.port" ] || fail "가짜 조회(fake-dates.pl)가 포트를 적지 않았습니다"
 dates_port="$(cat "$tmp/dates.port")"
+# 가짜 조회가 Authorization 머리를 알아보는지 먼저 봅니다(대소문자를 섞은 이름, 지어낸 값). 알아보지 못하면 25단계의 "한 번도 받지 않음"이 뜻을 잃습니다.
+# 본 뒤에는 기록을 지워, 25단계가 세는 것은 맥 실행 파일이 보낸 요청뿐이게 합니다.
+curl -q --silent --show-error --noproxy '*' --max-time 10 -H 'aUTHORIZATION: demo-value' -o /dev/null "http://127.0.0.1:$dates_port/repos/anthropics/claude-code/releases" || fail "가짜 조회에 요청을 보내지 못했습니다"
+[ "$(cat "$tmp/dates/requests.log")" = 'authorization yes' ] || fail "가짜 조회가 Authorization 머리를 알아보지 못했습니다"
+rm "$tmp/dates/requests.log"
 
 # 설정: 5단계의 꼴에 claude 항목 하나, github_api만 가짜 조회(나머지는 닫힌 포트 그대로).
 # 회사 서버 demo-corp은 같은 컨테이너를 가리키는 다른 별칭 sysops-e2e-corp를 지닙니다. 그 별칭은 이 걸음들의 ssh 설정에만 있습니다.
@@ -580,6 +587,10 @@ write_mac_config claude
 sed "s|^github_api = .*|github_api = \"http://127.0.0.1:$dates_port\"|" "$mac/config/config.toml" > "$tmp/config.toml.new"
 mv "$tmp/config.toml.new" "$mac/config/config.toml"
 grep -qxF "github_api = \"http://127.0.0.1:$dates_port\"" "$mac/config/config.toml" || fail "설정의 github_api 를 가짜 조회로 바꾸지 못했습니다"
+# 지어낸 GitHub 토큰을 설정 폴더에 둡니다. github_api 가 api.github.com 이 아니므로 이 토큰은 어디로도 나가지 않아야 합니다(25단계가 봅니다).
+github_token='demo-token-1'
+printf '%s\n' "$github_token" > "$mac/config/github-token"
+chmod 600 "$mac/config/github-token"
 cat >> "$mac/config/config.toml" << 'MACCONF'
 
 [[devices]]
@@ -599,11 +610,12 @@ sed 's/^Host sysops-e2e$/Host sysops-e2e-corp/' "$tmp/ssh-admin.conf" >> "$tmp/s
 [ "$(grep -cx 'Host sysops-e2e-corp' "$tmp/ssh-update.conf" || true)" = 1 ] || fail "올리기 걸음들의 ssh 설정에 별칭 sysops-e2e-corp 의 블록이 하나가 아닙니다: $(cat "$tmp/ssh-update.conf")"
 
 # 맥의 system-ops를 올리기 걸음들의 ssh 설정으로 한 번 돌립니다(인자는 그대로 넘김). 13~17단계와 19단계의 update, 21단계의 device·item·agent·update 명령, 22~24단계의 identity·project 명령이 이것으로 돕니다(받아 오는 ssh 는 이 ssh 설정을 읽지 않습니다).
-# 출력은 $tmp/up.out·.err에 남기고 들여 보이며, 종료 코드는 up_rc에 둡니다.
+# 출력은 $tmp/up.out·.err에 남기고 들여 보이며, 종료 코드는 up_rc에 둡니다. 모두 이어 붙인 것은 $tmp/up.all 입니다(25단계가 봅니다).
 mac_update() {
   local start=$SECONDS
   up_rc=0
   env -i "${mac_env[@]}" SYSTEM_OPS_SSH_CONFIG="$tmp/ssh-update.conf" "$mac_bin" "$@" > "$tmp/up.out" 2> "$tmp/up.err" || up_rc=$?
+  cat "$tmp/up.out" "$tmp/up.err" >> "$tmp/up.all"
   sed 's/^/    /' "$tmp/up.out" "$tmp/up.err"
   printf '    (종료 코드 %s, 걸린 시간 %s초)\n' "$up_rc" "$((SECONDS - start))"
 }
@@ -680,6 +692,19 @@ names="$(admin 'ls -A "$HOME/.local/state/system-ops"')" || fail "가짜 서버�
 lines="$(admin 'wc -l < "$HOME/.local/state/system-ops/updates.log"' | tr -d ' ')" || fail "가짜 서버의 updates.log 를 세지 못했습니다"
 [ "$lines" = 2 ] || fail "점검 뒤에 updates.log 가 두 줄이 아닙니다 (${lines}줄)"
 ok "다음 점검의 보고서에 기록이 보임: 읽음, 2.1.97 → 2.1.98, 길 allowed, done, 실패 결과 없음, 점검 뒤에도 상태 폴더는 lock 과 updates.log(두 줄) 그대로"
+# 취약점 조회의 주소(osv)는 닫힌 포트라 이 점검은 claude 의 취약점을 묻지 못했습니다. 묻지 못한 것이 "취약점 없음"으로 보이지 않는지 봅니다.
+# 회사 서버 demo-corp 의 claude 도 묻는 줄이라, 회사 보고서에도 같은 실패와 같은 표시가 있어야 합니다.
+# 무늬는 claude 줄 하나 안에서만 봅니다. 줄의 끝(짝 없는 })을 넘지 않아 다른 줄의 vulnMissed 에는 맞지 않습니다.
+missed_row='"name":"claude","status":"[a-z-]+","problem":null,"version":"2\.1\.98",([^{}]|\{[^{}]*\})*"vulnMissed":true'
+grep -qF '경고: 공개 정보 조회 실패 (osv)' "$tmp/log-done.err" || fail "취약점 조회가 실패했는데 점검의 표준 오류에 (osv) 경고가 없습니다: $(cat "$tmp/log-done.err")"
+[ -s "$local_json" ] || fail "회사 보고서(reports/local.json)가 없거나 비었습니다"
+corp="$(tr -d ' \n' < "$local_json")"
+for report in "$compact" "$corp"; do
+  grep -qF '"id":"lookup.failed:osv"' <<< "$report" || fail "취약점 조회가 실패했는데 lookup.failed:osv 결과가 없습니다: $report"
+  grep -Eq "$missed_row" <<< "$report" || fail "취약점을 묻지 못한 claude 2.1.98 줄에 vulnMissed 가 없습니다: $report"
+  if grep -qF '"id":"program.vuln:' <<< "$report"; then fail "묻지 못했고 읽어 둔 것도 없는데 program.vuln 결과가 있습니다: $report"; fi
+done
+ok "취약점 조회(osv)가 실패한 점검: 경고, 두 보고서의 lookup.failed:osv, 두 claude 줄의 vulnMissed, 지어낸 program.vuln 결과 없음"
 
 # ---------- 15. 3일이 안 된 버전 ----------
 step "15. 3일이 안 된 버전은 깔리지 않음"
@@ -908,6 +933,11 @@ mac_update agent list --json
 grep -qF '"upgrades":[{"device":"demo-server","item":"claude","from":"2.1.97","to":"2.1.98"}]' "$tmp/up.out" || fail "agent list --json 의 upgrades 가 demo-server claude 2.1.97 → 2.1.98 하나가 아닙니다"
 cp "$tmp/up.out" "$tmp/list.json"
 ok "agent list --json에 올릴 것"
+# 깨운 점검도 취약점을 묻지 못했으므로 목록에 조회 실패의 알림(kind lookup, word osv)이 있습니다. 아는 취약점이 없으니 vuln 알림은 없습니다.
+osv_notice='"kind":"lookup"[^}]*"word":"osv"'
+grep -Eq "$osv_notice" "$tmp/list.json" || fail "agent list --json 에 취약점 조회 실패(lookup, osv)의 알림이 없습니다: $(cat "$tmp/list.json")"
+if grep -qF '"kind":"vuln"' "$tmp/list.json"; then fail "아는 취약점이 없는데 agent list --json 에 vuln 알림이 있습니다: $(cat "$tmp/list.json")"; fi
+ok "agent list --json에 취약점 조회 실패(lookup, osv)의 알림이 있고 vuln 알림은 없음"
 
 mac_update update --allowed
 [ "$up_rc" -eq 0 ] || fail "update --allowed 가 종료 코드 $up_rc 로 끝났습니다"
@@ -1052,5 +1082,32 @@ copy_row_ok 2
 grep -Eq '"id":"project\.sync-failed:demo-copy",[^}]*"evidence":\["열쇠 파일이 없음"\]' <<< "$raw" || fail "project.sync-failed:demo-copy (근거 열쇠 파일이 없음) 결과가 없습니다: $raw"
 if grep -qF '"id":"project.copy-missing:' <<< "$compact"; then fail "받아 둔 복사본이 있는데 copy-missing 결과가 있습니다: $compact"; fi
 ok "점검: project.sync-failed:demo-copy (근거 열쇠 파일이 없음), demo-copy 는 여전히 복사본으로 점검됨(패키지 2개)"
+
+# ---------- 25. GitHub 토큰 ----------
+step "25. 다른 주소의 github_api에는 GitHub 토큰이 나가지 않는다"
+# 데이터 폴더와 남긴 출력에 $1 이 없는지 봅니다. grep 의 1(찾지 못함)만 통과이고 2(읽지 못한 파일이 있음)는 실패입니다. 찾으면 파일 이름만 알립니다.
+left_nowhere() {
+  local rc=0 hits
+  hits="$(grep -rlF -e "$1" -- "$mac/data" "$tmp"/*.out "$tmp"/*.err "$tmp/ui.body" "$tmp/up.all")" || rc=$?
+  [ "$rc" -eq 1 ] || fail "$2 (grep 종료 코드 $rc): $hits"
+}
+asked="$(grep -c '^authorization ' "$tmp/dates/requests.log" || true)"
+[ "${asked:-0}" -ge 1 ] || fail "토큰 파일을 둔 뒤 가짜 조회가 요청을 하나도 받지 않았습니다"
+ok "토큰 파일을 둔 뒤 가짜 조회가 맥 실행 파일의 요청을 받음 (${asked}번)"
+
+# 토큰 파일이 쓸 만한데 싣지 않은 것인지 봅니다. 쓸 만한 토큰을 한 번도 싣지 않았으면 github-token 이라는 출처는 어디에도 나오지 않습니다.
+left_nowhere 'github-token' "토큰을 싣지 않아야 하는데 출처 github-token 이 남았습니다"
+# 맥 실행 파일이 이 파일을 정말 읽는지는 권한을 넓혀 봅니다. 읽지 않는다면 아래의 경고가 나오지 않고, 머리가 없다는 확인은 아무것도 말하지 못합니다.
+chmod 644 "$mac/config/github-token"
+mac_check "$tmp/ssh-update.conf" token-wide
+chmod 600 "$mac/config/github-token"
+grep -qF '경고: 공개 정보 조회 실패 (github-token): 토큰 파일을 쓰지 않음 (권한이 넓음)' "$tmp/token-wide.err" || fail "권한을 넓힌 토큰 파일에 경고가 없습니다 (맥 실행 파일이 토큰 파일을 읽지 않습니다)"
+if grep -qxF 'authorization yes' "$tmp/dates/requests.log"; then fail "가짜 조회가 Authorization 머리를 받았습니다"; fi
+ok "맥 실행 파일이 토큰 파일을 읽는데도 가짜 조회는 Authorization 머리를 한 번도 받지 않음"
+
+# 찾는 글자가 토큰 파일에 있는지 먼저 봅니다. 없으면 아래의 "없음"이 뜻을 잃습니다.
+grep -qxF -- "$github_token" "$mac/config/github-token" || fail "설정 폴더의 토큰 파일이 처음에 둔 것과 다릅니다"
+left_nowhere "$github_token" "GitHub 토큰의 글자가 남았습니다"
+ok "데이터 폴더와 남긴 출력에 GitHub 토큰의 글자가 없음"
 
 printf '\nE2E 통과 (확인 %s개)\n' "$pass_count"

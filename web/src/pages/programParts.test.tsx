@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { ProgramRow, UpdateLogLook, UpdateLogRow } from "../lib/programs";
 import { RegisterGuideContext } from "../state/useRegisterGuide";
+import { programRow } from "../test/fixtures";
 import { DIMMED, NoteWithLink, ProgramTable, RegisterLink, UpdateLogGroup } from "./programParts";
 
 describe("RegisterLink", () => {
@@ -62,6 +63,8 @@ describe("ProgramTable 업데이트 방식", () => {
       note: null,
       details: [],
       remark: null,
+      vuln: null,
+      vulnMissed: false,
       opinionLine: null,
       lastUpdate: null,
       lastUpdateDimmed: false,
@@ -188,6 +191,70 @@ describe("ProgramTable 업데이트 방식", () => {
     );
     expect(screen.queryByRole("button", { name: /올리기/ })).not.toBeInTheDocument();
     expect(screen.queryByText("안내")).not.toBeInTheDocument();
+  });
+});
+
+describe("ProgramTable 취약점 줄", () => {
+  // 그 이름 줄의 첫 칸(이름)입니다.
+  function nameCell(name = "claude"): HTMLElement {
+    const row = screen.getByRole("row", { name: new RegExp(`^${name}\\b`) });
+    return within(row).getAllByRole("cell")[0];
+  }
+
+  it("draws the line with its badge and the missed text under the ended text", () => {
+    const texts = [
+      "~/.local/bin/claude",
+      "2.x는 지원이 끝났습니다.",
+      "취약점 3개 · 고친 버전 2.1.98 (없는 것 1개)",
+      "취약점 확인 못 함",
+    ];
+    render(
+      <ProgramTable
+        rows={[
+          programRow({
+            note: texts[0],
+            details: ["실제 파일 ~/.local/share/claude/versions/2.1.97"],
+            remark: texts[1],
+            vuln: { text: texts[2], severity: "high" },
+            vulnMissed: true,
+          }),
+        ]}
+      />,
+    );
+    const cell = within(nameCell());
+    const nodes = texts.map((text) => cell.getByText(text));
+    // 위에서부터 읽은 파일, 지원 종료의 글, 취약점 줄, 확인 못 함의 차례입니다.
+    for (const [index, node] of nodes.slice(1).entries()) {
+      expect(
+        nodes[index].compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      // 펼치는 상자 밖의 줄이라 접히지 않습니다.
+      expect(node.closest("details")).toBeNull();
+    }
+    const badge = cell.getByText("높음");
+    expect(badge).toHaveClass("text-sev-high");
+    // 배지는 취약점 줄 안에 있고, 두 줄은 낱말 사이에서 줄을 바꿔 표를 옆으로 밀지 않습니다.
+    const line = badge.parentElement;
+    expect(line).toContainElement(nodes[2]);
+    expect(line).not.toContainElement(nodes[3]);
+    expect(line).toHaveClass("whitespace-normal", "break-keep");
+    expect(nodes[3]).toHaveClass("whitespace-normal", "break-keep");
+  });
+
+  it("draws the malicious text with the 긴급 badge", () => {
+    const text = "악성으로 알려진 버전 · 지우고 비밀값을 바꾸세요";
+    render(<ProgramTable rows={[programRow({ vuln: { text, severity: "urgent" } })]} />);
+    const cell = within(nameCell());
+    expect(cell.getByText(text)).toBeInTheDocument();
+    expect(cell.getByText("긴급")).toHaveClass("text-sev-urgent");
+    expect(cell.queryByText("취약점 확인 못 함")).not.toBeInTheDocument();
+  });
+
+  it("draws only the missed text on a missed row and nothing on a plain row", () => {
+    render(<ProgramTable rows={[programRow({ vulnMissed: true }), programRow({ name: "gh" })]} />);
+    // 등급 배지 없이 이름과 그 글뿐입니다.
+    expect(nameCell().textContent).toBe("claude취약점 확인 못 함");
+    expect(nameCell("gh").textContent).toBe("gh");
   });
 });
 
