@@ -1,17 +1,30 @@
-//! 읽은 줄마다 올릴지와 그 까닭을 정합니다(설계 6.5의 2. 고르기). 순수 함수이고 나온 날 목록은 부르는 쪽이 넘깁니다.
+//! 읽은 줄마다 올릴지와 그 까닭을 정합니다(설계 6.5의 2. 고르기). 순수 함수이고 나온 날 목록과 취약점의 사실, npm 쪽의 두 답은 부르는 쪽이 넘깁니다.
+//! 평소 버전은 `pick`이 고르고, 3일 대기의 보안 예외는 `exception`의 판정을 그대로 따릅니다. 닫힌 예외는 평소의 올리기를 막지 않습니다.
 
 use chrono::{DateTime, SubsecRound, Utc};
 
+use crate::collect::lockfile::PackageKey;
 use crate::reach::ProgramOutcome;
 use crate::reach::classify::MODULES;
 use crate::report::Install;
 use crate::rules::program::{
     CLAUDE_REPO, Method, ProgramSource, ProgramSources, Upgrade, install_row, is_daemon,
+    vuln_key_of,
 };
 use crate::update::dates::DatesProblem;
-use crate::update::line::{Blocked, Skip};
+use crate::update::exception::{
+    Asking, Exception, Fact, Input, MIN_AGE, Usual, Why, considered, decide, wanted,
+};
+use crate::update::line::{Blocked, Closed, Note, Skip};
 use crate::update::pick::{Picked, WAIT, pick};
-use crate::update::version::{Candidate, Exact3};
+use crate::update::version::{Candidate, Exact3, Optional};
+
+/// npm 전역의 예외를 여는 장비의 npm의 아래.
+pub const NPM_FLOOR: Exact3 = Exact3 {
+    major: 11,
+    minor: 17,
+    patch: 0,
+};
 
 /// 읽기에서 온 줄 하나.
 pub struct Seen<'a> {
@@ -33,6 +46,8 @@ pub struct Go {
     pub package: String,
     pub prefix: String,
     pub before: String,
+    /// 3일 대기의 보안 예외로 고른 버전인가.
+    pub exception: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -40,6 +55,46 @@ pub enum Choice {
     Go(Go),
     Skip(Skip),
     Blocked(Blocked),
+}
+
+/// 사실을 묻는 함수의 꼴. 둘째 인자는 등급까지 셀 것인가다.
+pub type FactsAsk<'a> = dyn FnMut(&[PackageKey], bool) -> Vec<Fact<Exact3>> + 'a;
+
+/// 고르기가 넘겨받는 조회.
+pub struct Asks<'a> {
+    pub dates: &'a mut dyn FnMut(&ProgramSource) -> Result<Vec<Candidate>, DatesProblem>,
+    /// 열쇠마다의 사실(같은 길이, 같은 차례).
+    pub facts: &'a mut FactsAsk<'a>,
+    /// 그 곳의 그 버전에 선택 꾸러미가 있는가(이미 읽은 문서로 답한다).
+    pub optional: &'a mut dyn FnMut(&ProgramSource, Exact3) -> Optional,
+    /// 이 장비에서 그 꾸러미 폴더의 올리기가 쓸 npm의 판. 읽지 못하면 `None`.
+    pub npm: &'a mut dyn FnMut(&str) -> Option<Exact3>,
+}
+
+/// 예외를 여는 조건 가운데 부르는 쪽이 아는 둘. 기본값은 따지지 않음이다.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rule {
+    /// 취약점 조회의 두 주소가 기본값인가.
+    pub trusted: bool,
+    /// 이 항목의 예외 시도가 쉬는 중인가.
+    pub resting: bool,
+}
+
+/// 고른 답과 그 줄의 꼬리.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Chosen {
+    pub choice: Choice,
+    pub note: Note,
+}
+
+impl From<Choice> for Chosen {
+    // 꼬리가 없는 답이다: 예외를 따지기 전에 끝난 답이거나, 판정 뒤에 올릴 버전이 악성으로 알려져 건너뛰는 답이다.
+    fn from(choice: Choice) -> Chosen {
+        Chosen {
+            choice,
+            note: Note::default(),
+        }
+    }
 }
 
 /// ②~④를 지난 줄의 값: 고른 읽는 곳, 올리는 방법, 꾸러미 이름과 꾸러미 폴더. Claude 설치 프로그램은 뒤의 둘이 빈 글이다.
@@ -77,11 +132,14 @@ pub fn fit(
     let Upgrade::Run(method) = row.upgrade else {
         return Err(Unfit::Skip(Skip::Method(row.name)));
     };
+    // 설치 방법 표는 `NpmException`을 내지 않는다(예외의 줄이지 표의 줄이 아니다). 아래의 갈래에서는 빠뜨리지 않게 `NpmGlobal`과 묶는다.
     // ③ 읽는 곳이 깔린 것의 배포처인가. 비공개 이름(Unknown)도 여기서 걸린다.
     let detail = install.detail.as_deref();
     let same_source = match (method, &picked) {
         (Method::ClaudeNative, ProgramSource::GithubRelease(repo)) => repo == CLAUDE_REPO,
-        (Method::NpmGlobal, ProgramSource::Npm(package)) => Some(package.as_str()) == detail,
+        (Method::NpmGlobal | Method::NpmException, ProgramSource::Npm(package)) => {
+            Some(package.as_str()) == detail
+        }
         _ => false,
     };
     if !same_source {
@@ -90,7 +148,7 @@ pub fn fit(
     // ④ (npm) 꾸러미 이름과 꾸러미 폴더.
     let (package, prefix) = match method {
         Method::ClaudeNative => (String::new(), String::new()),
-        Method::NpmGlobal => {
+        Method::NpmGlobal | Method::NpmException => {
             let package = detail.unwrap_or_default();
             if !npm_name_ok(package) {
                 return Err(Unfit::Blocked(Blocked::BadValue));
@@ -109,63 +167,198 @@ pub fn fit(
     })
 }
 
-/// 줄 하나를 차례대로 보고 처음 걸린 것을 답한다. 나온 날 목록은 ⑤까지 지난 줄에서만 꼭 한 번 묻는다.
+/// 줄 하나를 차례대로 보고 처음 걸린 것을 답한다. 나온 날 목록은 ⑤까지 지난 줄에서만 꼭 한 번 묻고,
+/// 취약점의 사실은 그 목록까지 읽은 줄에서만 길어야 두 번 묻는다. 선택 꾸러미와 장비의 npm은 예외가 열리려는 npm 전역 줄에서만 묻는다.
 pub fn choose(
     seen: &Seen,
     homes: [&str; 2],
     sources: &ProgramSources,
-    dates: &mut dyn FnMut(&ProgramSource) -> Result<Vec<Candidate>, DatesProblem>,
+    private: &[String],
+    asks: &mut Asks<'_>,
+    rule: Rule,
     now: DateTime<Utc>,
-) -> Choice {
+) -> Chosen {
     // npm의 `--before`는 초까지만 적으므로, 고르기와 `--before`가 같은 순간을 쓰게 처음에 초 아래를 버린다.
     let now = now.trunc_subsecs(0);
     // ① 읽혔는가.
     let (version, place) = match seen.outcome {
-        ProgramOutcome::Absent => return Choice::Blocked(Blocked::NotFound),
-        ProgramOutcome::Unread { .. } => return Choice::Blocked(Blocked::NoVersion),
+        ProgramOutcome::Absent => return Choice::Blocked(Blocked::NotFound).into(),
+        ProgramOutcome::Unread { .. } => return Choice::Blocked(Blocked::NoVersion).into(),
         ProgramOutcome::Version { version, place } => (version, place),
     };
     let Some(real) = seen.real else {
-        return Choice::Blocked(Blocked::NoVersion);
+        return Choice::Blocked(Blocked::NoVersion).into();
     };
     // ②~④ 데몬, 설치 방법 표, 읽는 곳, 꾸러미 이름과 꾸러미 폴더(fit).
     let fitted = match fit(seen.name, &place.install, real, homes, sources) {
         Ok(f) => f,
-        Err(Unfit::Skip(s)) => return Choice::Skip(s),
-        Err(Unfit::Blocked(b)) => return Choice::Blocked(b),
+        Err(Unfit::Skip(s)) => return Choice::Skip(s).into(),
+        Err(Unfit::Blocked(b)) => return Choice::Blocked(b).into(),
     };
     // ⑤ 깔린 버전을 견줄 수 있는가. 꼬리가 붙은 버전은 꼬리를 뗀 수로 견주지 않는다.
     if seen.tail {
-        return Choice::Blocked(Blocked::Incomparable);
+        return Choice::Blocked(Blocked::Incomparable).into();
     }
     let Some(installed) = Exact3::parse(version) else {
-        return Choice::Blocked(Blocked::Incomparable);
+        return Choice::Blocked(Blocked::Incomparable).into();
     };
     // ⑥ 나온 날 목록.
-    let candidates = match dates(&fitted.source) {
+    let candidates = match (asks.dates)(&fitted.source) {
         Ok(list) => list,
         Err(problem) => {
             return Choice::Blocked(Blocked::Dates {
                 limited: problem == DatesProblem::Limited,
-            });
+            })
+            .into();
         }
     };
-    // ⑦ 고르기.
-    match pick(&candidates, installed, now) {
-        Picked::Go(to) => Choice::Go(Go {
+    // ⑦ 평소 버전.
+    let (usual, waiting) = match pick(&candidates, installed, now) {
+        Picked::Go(to) => (Some(to), None),
+        Picked::Nothing { waiting } => (None, waiting),
+    };
+    // ⑧ 묻는 열쇠와 범위. 열쇠가 없는 항목(비공개 이름 등)은 묻지 않고, 주소가 기본값이 아니면 악성 거름만 묻는다. 방법은 보지 않는다.
+    let key = vuln_key_of(seen.name, Some(&place.install), version, sources, private);
+    let asking = match &key {
+        None => Asking::Nothing,
+        Some(_) if rule.trusted => Asking::Exception,
+        Some(_) => Asking::MaliciousOnly,
+    };
+    // ⑨ 사실. 물을 것이 없을 때까지, 길어야 두 번 묻는다.
+    let list: Vec<(Exact3, DateTime<Utc>)> = candidates.iter().map(|c| (c.version, c.at)).collect();
+    let input = Input {
+        installed: &installed,
+        list: &list,
+        usual: usual.as_ref(),
+        facts: &[],
+        asking,
+        now,
+        wait: WAIT,
+        min_age: MIN_AGE,
+    };
+    let mut facts: Vec<(Exact3, Fact<Exact3>)> = Vec::new();
+    if let Some(key) = &key {
+        for _ in 0..2 {
+            let input = Input {
+                facts: &facts,
+                ..input
+            };
+            let versions = wanted(&input);
+            if versions.is_empty() {
+                break;
+            }
+            let answers = ask_facts(asks, key, &versions, considered(&input));
+            facts.extend(versions.into_iter().zip(answers));
+        }
+    }
+    // ⑩ 평소 쪽과 예외 쪽을 함께 정한다.
+    let verdict = decide(&Input {
+        facts: &facts,
+        ..input
+    });
+    // ⑪ 답.
+    let go = |to: Exact3, exception: bool| {
+        Choice::Go(Go {
             from: version.clone(),
             to,
-            method: fitted.method,
-            package: fitted.package,
-            prefix: fitted.prefix,
+            method: match fitted.method {
+                Method::ClaudeNative => Method::ClaudeNative,
+                Method::NpmGlobal | Method::NpmException if exception => Method::NpmException,
+                Method::NpmGlobal | Method::NpmException => Method::NpmGlobal,
+            },
+            package: fitted.package.clone(),
+            prefix: fitted.prefix.clone(),
             before: match fitted.method {
                 Method::ClaudeNative => String::new(),
-                Method::NpmGlobal => before_of(now),
+                Method::NpmGlobal | Method::NpmException => before_of(now),
             },
-        }),
-        Picked::Nothing { waiting } => Choice::Skip(Skip::NoNewer {
-            waiting: waiting.map(|(version, at)| (version.to_string(), at)),
-        }),
+            exception,
+        })
+    };
+    if verdict.usual == Usual::Malicious {
+        return Choice::Skip(Skip::Malicious).into();
+    }
+    let closed = match verdict.exception {
+        Exception::Open(to) => match held_back(asks, &fitted, to, rule) {
+            None => {
+                return Chosen {
+                    choice: go(to, true),
+                    note: Note {
+                        exception: true,
+                        ..Note::default()
+                    },
+                };
+            }
+            why => why,
+        },
+        Exception::Closed(why) => closed_of(why),
+    };
+    let (choice, unverified) = match (verdict.usual, usual) {
+        (Usual::Go { unverified }, Some(to)) => (go(to, false), unverified),
+        _ => (
+            Choice::Skip(Skip::NoNewer {
+                waiting: waiting.map(|(version, at)| (version.to_string(), at)),
+            }),
+            false,
+        ),
+    };
+    Chosen {
+        choice,
+        note: Note {
+            exception: false,
+            closed,
+            unverified,
+        },
+    }
+}
+
+// 고르기가 낸 예외 버전을 막는 까닭. 선택 꾸러미, 장비의 npm(둘 다 npm 전역만), 예외의 쉼의 차례로 보고 처음 걸린 것 하나다.
+// 앞에서 걸리면 뒤는 묻지 않는다: 선택 꾸러미가 있으면 장비에 닿지 않는다.
+fn held_back(asks: &mut Asks<'_>, fitted: &Fitted, to: Exact3, rule: Rule) -> Option<Closed> {
+    match fitted.method {
+        Method::ClaudeNative => {}
+        Method::NpmGlobal | Method::NpmException => {
+            if (asks.optional)(&fitted.source, to) != Optional::Absent {
+                return Some(Closed::Optional);
+            }
+            if (asks.npm)(&fitted.prefix).is_none_or(|npm| npm < NPM_FLOOR) {
+                return Some(Closed::OldNpm);
+            }
+        }
+    }
+    rule.resting.then_some(Closed::Resting)
+}
+
+// 열쇠의 버전만 바꿔 묻는다. 돌아온 수가 물은 수와 다르면 어느 답이 어느 버전의 것인지 모르므로 모두 읽지 못한 것이다.
+fn ask_facts(
+    asks: &mut Asks<'_>,
+    key: &PackageKey,
+    versions: &[Exact3],
+    grade: bool,
+) -> Vec<Fact<Exact3>> {
+    let keys: Vec<PackageKey> = versions
+        .iter()
+        .map(|version| PackageKey {
+            version: version.to_string(),
+            ..key.clone()
+        })
+        .collect();
+    let answers = (asks.facts)(&keys, grade);
+    if answers.len() == keys.len() {
+        answers
+    } else {
+        vec![Fact::Unread; keys.len()]
+    }
+}
+
+// 닫힌 까닭을 줄의 꼬리로. 따지지 않았거나, 여는 등급이 없거나, 평소 버전으로 충분하면 꼬리가 없다.
+fn closed_of(why: Why) -> Option<Closed> {
+    match why {
+        Why::NotConsidered | Why::NotNeeded | Why::UsualIsEnough => None,
+        Why::Unread => Some(Closed::Unread),
+        Why::InstalledMalicious => Some(Closed::InstalledMalicious),
+        Why::NoFix => Some(Closed::NoFix),
+        Why::FixNotClean => Some(Closed::FixNotClean),
     }
 }
 
@@ -226,6 +419,7 @@ pub fn under_a_home(prefix: &str, homes: [&str; 2]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::collect::lockfile::Ecosystem;
     use crate::config::{Config, DeviceEntry, ItemConfig, ItemKind};
     use crate::model::{DeviceKind, Scope};
     use crate::reach::Place;
@@ -313,8 +507,108 @@ mod tests {
             real,
             tail: false,
         };
-        let choice = choose(&seen, homes, src, &mut dates, now());
-        (choice, asked)
+        let mut asks = Asks {
+            dates: &mut dates,
+            facts: &mut all_clean,
+            optional: &mut no_optional,
+            npm: &mut no_npm,
+        };
+        let chosen = choose(&seen, homes, src, &[], &mut asks, Rule::default(), now());
+        (chosen.choice, asked)
+    }
+
+    // 물은 것마다 깨끗하다고 답하는 조회
+    fn all_clean(keys: &[PackageKey], _grade: bool) -> Vec<Fact<Exact3>> {
+        keys.iter().map(|_| clean()).collect()
+    }
+
+    // 불리면 안 되는 두 물음: Claude 줄과 예외가 열리지 않은 줄은 선택 꾸러미도 npm도 묻지 않는다.
+    fn no_optional(_: &ProgramSource, _: Exact3) -> Optional {
+        panic!("선택 꾸러미를 물었다")
+    }
+
+    fn no_npm(_: &str) -> Option<Exact3> {
+        panic!("장비의 npm을 물었다")
+    }
+
+    // 사실을 바꿔 넣어 Claude 줄 하나를 고른다(깔린 것은 2.1.97). 돌려주는 것: 답과, 물은 것(버전들, 등급을 세는가)의 차례.
+    fn chosen_with(
+        list: Vec<Candidate>,
+        rule: Rule,
+        private: &[&str],
+        facts: &dyn Fn(&str, bool) -> Fact<Exact3>,
+    ) -> (Chosen, Vec<(Vec<String>, bool)>) {
+        let claude = row(K::ClaudeNative, None, "2.1.97", CLAUDE);
+        let private: Vec<String> = private.iter().map(|p| p.to_string()).collect();
+        let mut asked = Vec::new();
+        let mut dates = |_: &ProgramSource| Ok::<_, DatesProblem>(list.clone());
+        let mut ask = |keys: &[PackageKey], grade: bool| -> Vec<Fact<Exact3>> {
+            for key in keys {
+                assert_eq!(
+                    (key.ecosystem, key.name.as_str()),
+                    (Ecosystem::Npm, "@anthropic-ai/claude-code")
+                );
+            }
+            asked.push((keys.iter().map(|k| k.version.clone()).collect(), grade));
+            keys.iter().map(|k| facts(&k.version, grade)).collect()
+        };
+        let seen = Seen {
+            name: "claude",
+            outcome: &claude,
+            real: Some(CLAUDE),
+            tail: false,
+        };
+        let mut asks = Asks {
+            dates: &mut dates,
+            facts: &mut ask,
+            optional: &mut no_optional,
+            npm: &mut no_npm,
+        };
+        let src = sources(&[], &[]);
+        let got = choose(&seen, HOMES, &src, &private, &mut asks, rule, now());
+        (got, asked)
+    }
+
+    fn fresh(version: &str) -> Candidate {
+        Candidate {
+            version: Exact3::parse(version).unwrap(),
+            at: now() - chrono::Duration::days(1),
+        }
+    }
+
+    fn clean() -> Fact<Exact3> {
+        Fact::Graded {
+            malicious: false,
+            fixes: vec![],
+            unknown: false,
+        }
+    }
+
+    fn open_to(fix: &str) -> Fact<Exact3> {
+        Fact::Graded {
+            malicious: false,
+            fixes: vec![Exact3::parse(fix)],
+            unknown: false,
+        }
+    }
+
+    const TRUSTED: Rule = Rule {
+        trusted: true,
+        resting: false,
+    };
+
+    // 깔린 2.1.97과 평소 2.1.98에 닿고 2.1.99에서 고쳐진 권고(설계 5절의 2번)
+    fn fixed_in_99(version: &str, _grade: bool) -> Fact<Exact3> {
+        if version == "2.1.99" {
+            clean()
+        } else {
+            open_to("2.1.99")
+        }
+    }
+
+    // 평소 버전 2.1.98로 가는가(예외가 아님)
+    fn goes_the_usual_way(got: &Chosen) -> bool {
+        matches!(&got.choice, Choice::Go(go) if go.to.to_string() == "2.1.98" && !go.exception)
     }
 
     fn ok(list: &[&str]) -> Result<Vec<Candidate>, DatesProblem> {
@@ -515,8 +809,14 @@ mod tests {
             real: Some(CLAUDE),
             tail: true,
         };
+        let mut asks = Asks {
+            dates: &mut never,
+            facts: &mut all_clean,
+            optional: &mut no_optional,
+            npm: &mut no_npm,
+        };
         assert_eq!(
-            choose(&tailed, HOMES, &src, &mut never, now()),
+            choose(&tailed, HOMES, &src, &[], &mut asks, Rule::default(), now()).choice,
             Choice::Blocked(Blocked::Incomparable)
         );
         // 꼬리가 없는 같은 줄은 지금과 같다(3일 지난 2.1.98로 올림).
@@ -525,8 +825,14 @@ mod tests {
             ..tailed
         };
         let mut dates = |_: &ProgramSource| Ok::<_, DatesProblem>(vec![old("2.1.98")]);
+        let mut asks = Asks {
+            dates: &mut dates,
+            facts: &mut all_clean,
+            optional: &mut no_optional,
+            npm: &mut no_npm,
+        };
         assert!(matches!(
-            choose(&plain, HOMES, &src, &mut dates, now()),
+            choose(&plain, HOMES, &src, &[], &mut asks, Rule::default(), now()).choice,
             Choice::Go(_)
         ));
     }
@@ -546,8 +852,14 @@ mod tests {
             real: Some(real),
             tail: true,
         };
+        let mut asks = Asks {
+            dates: &mut never,
+            facts: &mut all_clean,
+            optional: &mut no_optional,
+            npm: &mut no_npm,
+        };
         assert_eq!(
-            choose(&seen, HOMES, &src, &mut never, now()),
+            choose(&seen, HOMES, &src, &[], &mut asks, Rule::default(), now()).choice,
             Choice::Skip(Skip::Method("Homebrew 포뮬러"))
         );
     }
@@ -742,6 +1054,70 @@ mod tests {
         );
     }
 
+    // 방법 번호 3은 꾸러미 이름을 `--min-release-age-exclude=`의 값으로도 쓴다. npm은 그 값을 쉼표로 나눈 목록과 글롭으로 읽으므로,
+    // 이름 검사가 그런 글자를 받으면 그 꾸러미가 기대는 것들의 3일까지 풀린다.
+    #[test]
+    fn a_name_that_could_widen_the_exclude_list_never_passes_the_name_check() {
+        for name in [
+            "*",
+            "demo-*",
+            "demo-?",
+            "demo-[ab]",
+            "demo-{tool,dep}",
+            "!demo-tool",
+            "demo-tool,demo-dep",
+            "demo-tool, demo-dep",
+            "demo-tool=1",
+            "@demo/*",
+            "@*/tool",
+            "@demo/tool,@demo/tool-x",
+        ] {
+            assert!(!npm_name_ok(name), "{name}");
+        }
+        // 글자가 깨끗한 이름은 지금처럼 지나간다
+        assert!(npm_name_ok("demo-tool") && npm_name_ok("@demo/tool-x"));
+        // 받는 글자의 집합을 못 박는다(지금 동작 그대로, 0~255의 글자를 모두 돈다). 조각의 몸에 받는 글자는
+        // 소문자·숫자·'.'·'_'·'-'뿐이고 조각의 첫 글자는 소문자·숫자뿐이다. 맨이름, 범위, 범위 뒤의 이름이 같은 집합이다.
+        // ('@'은 이름의 맨 앞에서만, '/'는 범위와 이름 사이에서 한 번만 뜻을 가진다. 그 밖의 자리에서는 둘 다 받지 않는 글자다)
+        for code in 0..=255u8 {
+            let c = char::from(code);
+            let body = c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-');
+            let first = c.is_ascii_lowercase() || c.is_ascii_digit();
+            assert_eq!(
+                npm_name_ok(&format!("demo{c}tool")),
+                body,
+                "맨이름의 몸 {code}"
+            );
+            assert_eq!(
+                npm_name_ok(&format!("@de{c}mo/tool")),
+                body,
+                "범위의 몸 {code}"
+            );
+            assert_eq!(
+                npm_name_ok(&format!("@demo/to{c}ol")),
+                body,
+                "범위 뒤 이름의 몸 {code}"
+            );
+            assert_eq!(
+                npm_name_ok(&format!("{c}demo")),
+                first,
+                "맨이름의 첫 글자 {code}"
+            );
+            assert_eq!(
+                npm_name_ok(&format!("@{c}demo/tool")),
+                first,
+                "범위의 첫 글자 {code}"
+            );
+            assert_eq!(
+                npm_name_ok(&format!("@demo/{c}tool")),
+                first,
+                "범위 뒤 이름의 첫 글자 {code}"
+            );
+        }
+        // 길이의 위도 지금 그대로다: 214바이트까지
+        assert!(npm_name_ok(&"a".repeat(214)) && !npm_name_ok(&"a".repeat(215)));
+    }
+
     #[test]
     fn an_installed_version_that_is_not_three_parts_cannot_be_compared() {
         let claude = row(K::ClaudeNative, None, "2.1", CLAUDE);
@@ -840,6 +1216,7 @@ mod tests {
             package: "".into(),
             prefix: "".into(),
             before: "".into(),
+            exception: false,
         };
         assert_eq!(
             run(
@@ -861,6 +1238,7 @@ mod tests {
             package: "@demo/pkg".into(),
             prefix: "/opt/demo-home/.npm-global".into(),
             before: before_of(now()),
+            exception: false,
         };
         assert_eq!(
             run(
@@ -895,13 +1273,14 @@ mod tests {
                 real: Some(&real),
                 tail: false,
             };
-            choose(
-                &seen,
-                HOMES,
-                &src,
-                &mut dates,
-                t + chrono::Duration::milliseconds(900),
-            )
+            let mut asks = Asks {
+                dates: &mut dates,
+                facts: &mut all_clean,
+                optional: &mut no_optional,
+                npm: &mut no_npm,
+            };
+            let at = t + chrono::Duration::milliseconds(900);
+            choose(&seen, HOMES, &src, &[], &mut asks, Rule::default(), at).choice
         };
         let half = t - WAIT + chrono::Duration::milliseconds(500);
         assert_eq!(
@@ -919,6 +1298,7 @@ mod tests {
                 package: "demo-pkg".into(),
                 prefix: "/opt/demo-home/.npm-global".into(),
                 before: "2026-12-15T03:04:05Z".into(),
+                exception: false,
             })
         );
     }
@@ -931,5 +1311,491 @@ mod tests {
             Some("/p")
         );
         assert_eq!(prefix_of("/p/bin/a"), None);
+    }
+
+    // 설계 5절의 2번: 예외 버전으로 곧바로 간다. 묻는 것은 두 번이고 열쇠는 깔린 꾸러미 이름이다.
+    #[test]
+    fn an_open_exception_goes_with_the_flag_and_asks_twice() {
+        let list = vec![old("2.1.98"), fresh("2.1.99")];
+        let (got, asked) = chosen_with(list, TRUSTED, &[], &fixed_in_99);
+        assert_eq!(
+            got,
+            Chosen {
+                choice: Choice::Go(Go {
+                    from: "2.1.97".into(),
+                    to: Exact3::parse("2.1.99").unwrap(),
+                    method: Method::ClaudeNative,
+                    package: "".into(),
+                    prefix: "".into(),
+                    before: "".into(),
+                    exception: true,
+                }),
+                note: Note {
+                    exception: true,
+                    closed: None,
+                    unverified: false
+                },
+            }
+        );
+        let versions = |list: &[&str]| list.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        // 열쇠의 이름과 생태계는 chosen_with가 물음마다 단언한다: npm, "@anthropic-ai/claude-code"
+        assert_eq!(
+            asked,
+            [
+                (versions(&["2.1.98", "2.1.97"]), true),
+                (versions(&["2.1.99"]), true)
+            ]
+        );
+    }
+
+    // 까닭마다의 꼬리. 닫힌 예외는 평소의 올리기를 막지 않는다.
+    #[test]
+    fn a_closed_exception_goes_the_usual_way_with_its_reason() {
+        let two = || vec![old("2.1.98"), fresh("2.1.99")];
+        // clippy의 type_complexity를 피해 이름을 둔다
+        type Case<'a> = (&'a dyn Fn(&str, bool) -> Fact<Exact3>, Option<Closed>, bool);
+        let cases: [Case<'_>; 7] = [
+            // 모두 읽지 못함(5절의 16번): 까닭도 읽지 못함이고 악성 여부도 확인하지 못함
+            (&|_: &str, _: bool| Fact::Unread, Some(Closed::Unread), true),
+            // KEV만 받지 못함(Review Focus 1)
+            (
+                &|_: &str, _: bool| Fact::Ungraded { malicious: false },
+                Some(Closed::Unread),
+                false,
+            ),
+            // 깔린 버전이 악성(6번)
+            (
+                &|v: &str, _: bool| {
+                    if v == "2.1.97" {
+                        Fact::Graded {
+                            malicious: true,
+                            fixes: vec![],
+                            unknown: true,
+                        }
+                    } else {
+                        clean()
+                    }
+                },
+                Some(Closed::InstalledMalicious),
+                false,
+            ),
+            // 고친 버전이 판 목록에 없음(13번): 권고는 2.1.100에서 고쳤다고 적음
+            (
+                &|v: &str, _: bool| {
+                    if v == "2.1.99" {
+                        clean()
+                    } else {
+                        open_to("2.1.100")
+                    }
+                },
+                Some(Closed::NoFix),
+                false,
+            ),
+            // 고친 버전 자신이 깨끗하지 않음(4번)
+            (
+                &|_: &str, _: bool| open_to("2.1.99"),
+                Some(Closed::FixNotClean),
+                false,
+            ),
+            // 여는 등급이 없음(9번), 평소 버전으로 충분(5번): 꼬리 없음
+            (&|_: &str, _: bool| clean(), None, false),
+            (
+                &|v: &str, _: bool| {
+                    if v == "2.1.97" {
+                        open_to("2.1.98")
+                    } else {
+                        clean()
+                    }
+                },
+                None,
+                false,
+            ),
+        ];
+        for (facts, closed, unverified) in cases {
+            let (got, _) = chosen_with(two(), TRUSTED, &[], facts);
+            assert!(goes_the_usual_way(&got), "{got:?}");
+            assert_eq!(
+                got.note,
+                Note {
+                    exception: false,
+                    closed,
+                    unverified
+                }
+            );
+        }
+        // 평소 버전이 없으면 올릴 버전 없음의 줄에 까닭이 붙는다(3번)
+        let (got, _) = chosen_with(vec![fresh("2.1.98")], TRUSTED, &[], &|_, _| Fact::Unread);
+        assert!(matches!(
+            got.choice,
+            Choice::Skip(Skip::NoNewer { waiting: Some(_) })
+        ));
+        assert_eq!(
+            got.note,
+            Note {
+                exception: false,
+                closed: Some(Closed::Unread),
+                unverified: false
+            }
+        );
+    }
+
+    // 설계 4.1의 8: 쉬는 중이면 닫고 같은 실행에서 평소대로 간다. 조회는 그 앞에 이미 끝났다.
+    #[test]
+    fn a_resting_exception_closes_last() {
+        let rule = Rule {
+            trusted: true,
+            resting: true,
+        };
+        let two = || vec![old("2.1.98"), fresh("2.1.99")];
+        let (got, asked) = chosen_with(two(), rule, &[], &fixed_in_99);
+        assert!(goes_the_usual_way(&got), "{got:?}");
+        assert_eq!(got.note.closed, Some(Closed::Resting));
+        assert_eq!(asked.len(), 2);
+        // 다른 까닭이 먼저 걸리면 그 까닭이다(4.1의 차례에서 처음 걸린 것 하나)
+        let (got, _) = chosen_with(two(), rule, &[], &|_, _| Fact::Unread);
+        assert_eq!(got.note.closed, Some(Closed::Unread));
+    }
+
+    // 설계 5절의 7·14번: 평소 버전이 악성이면 아무것도 올리지 않고, 후보도 묻지 않고, 꼬리도 없다.
+    #[test]
+    fn a_malicious_usual_version_is_a_skip_without_a_note() {
+        for rule in [TRUSTED, Rule::default()] {
+            let (got, asked) =
+                chosen_with(vec![old("2.1.98"), fresh("2.1.99")], rule, &[], &|v, _| {
+                    if v == "2.1.98" {
+                        Fact::Ungraded { malicious: true }
+                    } else {
+                        open_to("2.1.99")
+                    }
+                });
+            assert_eq!(
+                got,
+                Chosen {
+                    choice: Choice::Skip(Skip::Malicious),
+                    note: Note::default()
+                }
+            );
+            assert_eq!(asked.len(), 1);
+        }
+    }
+
+    // 설계 5절의 11번과 4.3절: 주소가 기본값이 아니면 평소 버전의 악성 거름만 묻는다. 올릴 것이 없으면 묻지도 않는다.
+    #[test]
+    fn untrusted_addresses_ask_only_the_usual_version() {
+        let only_98 = [(vec!["2.1.98".to_string()], false)];
+        let two = vec![old("2.1.98"), fresh("2.1.99")];
+        let (got, asked) = chosen_with(two, Rule::default(), &[], &fixed_in_99);
+        assert!(goes_the_usual_way(&got), "{got:?}");
+        assert_eq!(got.note, Note::default());
+        assert_eq!(asked, only_98);
+        // 읽지 못하면 평소대로 올리되 꼬리로 알린다
+        let unread = |_: &str, _: bool| Fact::Unread;
+        let (got, _) = chosen_with(vec![old("2.1.98")], Rule::default(), &[], &unread);
+        assert!(goes_the_usual_way(&got), "{got:?}");
+        assert_eq!(
+            got.note,
+            Note {
+                exception: false,
+                closed: None,
+                unverified: true
+            }
+        );
+        // 올릴 것이 없으면 아무것도 묻지 않는다
+        let never = |_: &str, _: bool| -> Fact<Exact3> { panic!("물었다") };
+        let (got, asked) = chosen_with(vec![fresh("2.1.98")], Rule::default(), &[], &never);
+        assert!(asked.is_empty() && got.note == Note::default());
+        // 주소가 기본값이어도 더 높은 버전이 없으면 평소 버전만, 등급 없이 묻는다(KEV를 받지 않는다)
+        let (_, asked) = chosen_with(vec![old("2.1.98")], TRUSTED, &[], &|_, _| clean());
+        assert_eq!(asked, only_98);
+    }
+
+    // 묻지 않는 항목(비공개 이름)은 예외도 악성 거름도 없고 꼬리도 없다.
+    #[test]
+    fn a_row_without_a_key_is_never_asked() {
+        let two = vec![old("2.1.98"), fresh("2.1.99")];
+        let never = |_: &str, _: bool| -> Fact<Exact3> { panic!("물었다") };
+        let (got, asked) = chosen_with(two, TRUSTED, &["@anthropic-ai/"], &never);
+        assert!(goes_the_usual_way(&got), "{got:?}");
+        assert!(asked.is_empty() && got.note == Note::default());
+    }
+
+    // 조회가 물은 수와 다른 수를 답하면 물은 것 모두 읽지 못한 것이다.
+    #[test]
+    fn a_short_answer_from_the_lookup_is_read_as_unread() {
+        let claude = row(K::ClaudeNative, None, "2.1.97", CLAUDE);
+        let seen = Seen {
+            name: "claude",
+            outcome: &claude,
+            real: Some(CLAUDE),
+            tail: false,
+        };
+        // 빈 답, 하나 모자란 답, 하나 남는 답
+        for size in [0, 1, 3] {
+            let two = vec![old("2.1.98"), fresh("2.1.99")];
+            let mut dates = |_: &ProgramSource| Ok::<_, DatesProblem>(two.clone());
+            let mut facts = |_: &[PackageKey], _: bool| vec![open_to("2.1.99"); size];
+            let mut asks = Asks {
+                dates: &mut dates,
+                facts: &mut facts,
+                optional: &mut no_optional,
+                npm: &mut no_npm,
+            };
+            let src = sources(&[], &[]);
+            let got = choose(&seen, HOMES, &src, &[], &mut asks, TRUSTED, now());
+            assert!(goes_the_usual_way(&got), "{size}: {got:?}");
+            assert_eq!(
+                got.note,
+                Note {
+                    exception: false,
+                    closed: Some(Closed::Unread),
+                    unverified: true
+                },
+                "{size}"
+            );
+        }
+    }
+
+    const PREFIX: &str = "/opt/demo-home/.npm-global";
+
+    // npm 전역 줄 하나를 고른 답과 물은 것들
+    struct NpmRun {
+        got: Chosen,
+        asked: Vec<(Vec<String>, bool)>, // 사실을 물은 차례: (버전들, 등급을 세는가)
+        optional_asked: Vec<String>,     // 선택 꾸러미를 물은 버전들
+        npm_asked: Vec<String>,          // npm 판을 물은 꾸러미 폴더들
+    }
+
+    // npm 전역 줄 하나를 고른다: 이름 demo-pkg, 깔린 것 1.0.0, 읽는 곳 npm:demo-pkg, 꾸러미 폴더 PREFIX, 판 목록은 평소 1.0.1과 갓 나온 1.0.2다.
+    fn chosen_npm(
+        rule: Rule,
+        facts: &dyn Fn(&str, bool) -> Fact<Exact3>,
+        optional: Optional,
+        npm_version: Option<&str>,
+    ) -> NpmRun {
+        let (pkg, real) = npm("demo-pkg", PREFIX);
+        let src = sources(&[("demo-pkg", "npm:demo-pkg")], &[]);
+        let seen = Seen {
+            name: "demo-pkg",
+            outcome: &pkg,
+            real: Some(&real),
+            tail: false,
+        };
+        let (mut asked, mut optional_asked, mut npm_asked) = (Vec::new(), Vec::new(), Vec::new());
+        let mut dates =
+            |_: &ProgramSource| Ok::<_, DatesProblem>(vec![old("1.0.1"), fresh("1.0.2")]);
+        let mut ask = |keys: &[PackageKey], grade: bool| -> Vec<Fact<Exact3>> {
+            for key in keys {
+                assert_eq!(
+                    (key.ecosystem, key.name.as_str()),
+                    (Ecosystem::Npm, "demo-pkg")
+                );
+            }
+            asked.push((keys.iter().map(|k| k.version.clone()).collect(), grade));
+            keys.iter().map(|k| facts(&k.version, grade)).collect()
+        };
+        let mut has_optional = |source: &ProgramSource, version: Exact3| {
+            assert_eq!(*source, ProgramSource::Npm("demo-pkg".into()));
+            optional_asked.push(version.to_string());
+            optional
+        };
+        let mut npm_of = |prefix: &str| {
+            npm_asked.push(prefix.to_string());
+            npm_version.map(|v| Exact3::parse(v).unwrap())
+        };
+        let mut asks = Asks {
+            dates: &mut dates,
+            facts: &mut ask,
+            optional: &mut has_optional,
+            npm: &mut npm_of,
+        };
+        let got = choose(&seen, HOMES, &src, &[], &mut asks, rule, now());
+        NpmRun {
+            got,
+            asked,
+            optional_asked,
+            npm_asked,
+        }
+    }
+
+    // 깔린 1.0.0과 평소 1.0.1에 닿고 1.0.2에서 고쳐진 권고
+    fn fixed_in_102(version: &str, _grade: bool) -> Fact<Exact3> {
+        if version == "1.0.2" {
+            clean()
+        } else {
+            open_to("1.0.2")
+        }
+    }
+
+    // 설계 4.4절: npm 전역의 예외는 방법 번호 3으로 간다.
+    #[test]
+    fn an_open_npm_exception_goes_with_method_3() {
+        let run = chosen_npm(TRUSTED, &fixed_in_102, Optional::Absent, Some("11.17.0"));
+        assert_eq!(
+            run.got,
+            Chosen {
+                choice: Choice::Go(Go {
+                    from: "1.0.0".into(),
+                    to: Exact3::parse("1.0.2").unwrap(),
+                    method: Method::NpmException,
+                    package: "demo-pkg".into(),
+                    prefix: PREFIX.into(),
+                    before: before_of(now()),
+                    exception: true,
+                }),
+                note: Note {
+                    exception: true,
+                    closed: None,
+                    unverified: false
+                },
+            }
+        );
+        assert_eq!(
+            (run.optional_asked, run.npm_asked),
+            (vec!["1.0.2".to_string()], vec![PREFIX.to_string()])
+        );
+        // 아래의 경계: 꼭 11.17.0이면 열리고 더 높아도 열린다
+        assert_eq!(NPM_FLOOR, Exact3::parse("11.17.0").unwrap());
+        let higher = chosen_npm(TRUSTED, &fixed_in_102, Optional::Absent, Some("99.0.0"));
+        assert!(higher.got.note.exception);
+    }
+
+    // 설계 4.1의 차례 6 → 7 → 8. 처음 걸린 것 하나로 닫고 같은 실행에서 평소 버전(방법 번호 2)으로 간다.
+    #[test]
+    fn the_npm_conditions_close_in_order_and_the_usual_version_goes() {
+        let resting = Rule {
+            trusted: true,
+            resting: true,
+        };
+        let (floor, low) = (Some("11.17.0"), Some("11.16.999"));
+        for (optional, npm, rule, closed, npm_calls) in [
+            // 5절의 15번. npm은 읽지 않는다
+            (Optional::Present, floor, TRUSTED, Closed::Optional, 0),
+            // 읽지 못한 칸도 같은 글
+            (Optional::Unread, floor, TRUSTED, Closed::Optional, 0),
+            // 5절의 8번: 읽히지 않음
+            (Optional::Absent, None, TRUSTED, Closed::OldNpm, 1),
+            // 아래보다 낮음
+            (Optional::Absent, low, TRUSTED, Closed::OldNpm, 1),
+            // 셋 다 걸리면 6
+            (Optional::Present, None, resting, Closed::Optional, 0),
+            // 7이 8보다 먼저
+            (Optional::Absent, None, resting, Closed::OldNpm, 1),
+            (Optional::Absent, floor, resting, Closed::Resting, 1),
+        ] {
+            let run = chosen_npm(rule, &fixed_in_102, optional, npm);
+            assert!(
+                matches!(&run.got.choice, Choice::Go(go)
+                    if go.to.to_string() == "1.0.1" && go.method == Method::NpmGlobal && !go.exception),
+                "{optional:?} {npm:?}: {:?}",
+                run.got
+            );
+            assert_eq!(
+                run.got.note,
+                Note {
+                    exception: false,
+                    closed: Some(closed),
+                    unverified: false
+                }
+            );
+            assert_eq!(run.npm_asked.len(), npm_calls, "{optional:?} {npm:?}");
+        }
+    }
+
+    // 예외가 열리지 않은 줄은 선택 꾸러미도 npm도 묻지 않는다(Claude 줄은 chosen_with의 panic하는 가짜가 붙잡는다).
+    #[test]
+    fn optional_and_npm_are_asked_only_for_an_open_npm_exception() {
+        let run = chosen_npm(TRUSTED, &|_, _| clean(), Optional::Present, None);
+        assert!(run.optional_asked.is_empty() && run.npm_asked.is_empty());
+        assert_eq!(run.got.note, Note::default());
+        let run = chosen_npm(Rule::default(), &fixed_in_102, Optional::Present, None);
+        assert!(run.optional_asked.is_empty() && run.npm_asked.is_empty());
+        assert_eq!(run.got.note, Note::default());
+        let two = vec![old("2.1.98"), fresh("2.1.99")];
+        let (got, _) = chosen_with(two, TRUSTED, &[], &fixed_in_99);
+        assert!(got.note.exception);
+    }
+
+    // npm 전역 줄도 Claude 줄과 같은 물음을 받는다.
+    #[test]
+    fn npm_rows_are_considered_like_claude_rows() {
+        let versions = |list: &[&str]| list.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let run = chosen_npm(TRUSTED, &fixed_in_102, Optional::Absent, Some("11.17.0"));
+        assert_eq!(
+            run.asked,
+            [
+                (versions(&["1.0.1", "1.0.0"]), true),
+                (versions(&["1.0.2"]), true)
+            ]
+        );
+        let untrusted = Rule::default();
+        let run = chosen_npm(untrusted, &fixed_in_102, Optional::Absent, Some("11.17.0"));
+        assert_eq!(run.asked, [(versions(&["1.0.1"]), false)]);
+        // 평소 버전이 악성이면 npm 줄도 올리지 않는다
+        let bad = |v: &str, _: bool| {
+            if v == "1.0.1" {
+                Fact::Ungraded { malicious: true }
+            } else {
+                clean()
+            }
+        };
+        let run = chosen_npm(TRUSTED, &bad, Optional::Absent, Some("11.17.0"));
+        assert_eq!(
+            run.got,
+            Chosen {
+                choice: Choice::Skip(Skip::Malicious),
+                note: Note::default()
+            }
+        );
+    }
+
+    // 예외의 나이는 평소의 고르기와 같은 "초 아래를 버린 지금"으로 잰다.
+    #[test]
+    fn the_exception_uses_the_same_whole_second_as_the_pick() {
+        let t = now();
+        let claude = row(K::ClaudeNative, None, "2.1.97", CLAUDE);
+        let src = sources(&[], &[]);
+        // 고르는 순간이 t + 900ms일 때, 고친 버전 2.1.99가 at에 나온 목록으로 고른다
+        let released_at = |at: DateTime<Utc>| {
+            let list = vec![
+                old("2.1.98"),
+                Candidate {
+                    version: Exact3::parse("2.1.99").unwrap(),
+                    at,
+                },
+            ];
+            let seen = Seen {
+                name: "claude",
+                outcome: &claude,
+                real: Some(CLAUDE),
+                tail: false,
+            };
+            let mut dates = |_: &ProgramSource| Ok::<_, DatesProblem>(list.clone());
+            let mut facts = |keys: &[PackageKey], grade: bool| -> Vec<Fact<Exact3>> {
+                keys.iter()
+                    .map(|k| fixed_in_99(&k.version, grade))
+                    .collect()
+            };
+            let mut asks = Asks {
+                dates: &mut dates,
+                facts: &mut facts,
+                optional: &mut no_optional,
+                npm: &mut no_npm,
+            };
+            let when = t + chrono::Duration::milliseconds(900);
+            choose(&seen, HOMES, &src, &[], &mut asks, TRUSTED, when)
+        };
+        // 꼭 t에 나옴: 최소 나이가 0이라 열린다
+        let got = released_at(t);
+        assert!(
+            matches!(&got.choice, Choice::Go(go) if go.to.to_string() == "2.1.99" && go.exception),
+            "{got:?}"
+        );
+        // t + 500ms는 초 아래를 버린 지금(t)으로는 앞날이다. 버리지 않은 지금으로 재면 열려 버린다.
+        // t + 1초는 어느 쪽으로 재든 앞날이다.
+        for ms in [500, 1000] {
+            let got = released_at(t + chrono::Duration::milliseconds(ms));
+            assert!(goes_the_usual_way(&got), "{ms}: {got:?}");
+            assert_eq!(got.note.closed, Some(Closed::NoFix), "{ms}");
+        }
     }
 }

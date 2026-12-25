@@ -4,10 +4,11 @@ import type { DeviceView, Scope, UpdateBranch } from "../types";
 import { DEVICE_KIND_LABEL } from "./devices";
 import type { ProgramRow } from "./programs";
 
-// 화면의 글입니다(설계 7.6의 글자 그대로).
+// 화면의 글입니다(설계 7.6의 글자 그대로. PICKED_LATER만은 보안 예외의 설계 4.6절이 고친 글입니다).
 export const UPDATE_LABEL = "올리기";
 export const CONFIRM_TITLE = "프로그램 올리기";
-export const PICKED_LATER = "나온 지 3일이 지난 가장 새 버전. 누른 뒤에 정합니다";
+export const PICKED_LATER =
+  "나온 지 3일이 지난 가장 새 버전(급한 취약점을 고친 버전은 3일을 기다리지 않음). 누른 뒤에 정합니다";
 export const RUNNING_TEXT =
   "올리는 중입니다. 몇 분 걸릴 수 있습니다. 이 탭을 닫아도 올리기는 계속 돕니다.";
 export const OTHER_RUNNING_TITLE = "다른 올리기가 끝난 뒤에 누르세요";

@@ -39,6 +39,8 @@ pub enum Skip {
     Resting {
         hint: bool,
     },
+    /// 올릴 버전(평소 버전)이 악성으로 알려졌다. 그 실행에서는 그 항목에 아무것도 올리지 않는다.
+    Malicious,
 }
 
 /// 하지 못한 까닭.
@@ -88,18 +90,50 @@ pub enum What {
     Busy,
 }
 
+/// 예외를 따졌는데 열지 않은 까닭. 글은 고정이다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Closed {
+    Unread,
+    InstalledMalicious,
+    NoFix,
+    FixNotClean,
+    /// 예외 버전이 선택 꾸러미를 적었거나 그 칸을 읽지 못했다(npm 전역만).
+    Optional,
+    /// 장비의 npm이 `choose::NPM_FLOOR`보다 낮거나 읽히지 않았다(npm 전역만).
+    OldNpm,
+    Resting,
+}
+
+/// 줄의 꼬리로 갈 것. 기본값은 꼬리 없음이다.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Note {
+    /// 예외로 올렸거나 올릴 것이다.
+    pub exception: bool,
+    /// 예외를 따졌는데 열지 않은 까닭.
+    pub closed: Option<Closed>,
+    /// 올릴 버전의 악성 여부를 물었는데 읽지 못했다.
+    pub unverified: bool,
+}
+
 /// 터미널의 한 줄. `name`이 `None`이면 장비 줄이다.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Line {
     pub device: String,
     pub name: Option<String>,
     pub what: What,
+    pub note: Note,
 }
 
 pub const NONE_ALLOWED: &str = "올려도 됨인 프로그램이 없습니다";
 
 // 쉬는 항목의 괄호 안 글.
 const REST_TEXT: &str = "지난번에 올리지 못해 72시간 동안 쉼";
+
+/// 예외로 올린 줄과 올릴 줄의 꼬리.
+pub const EXCEPTION_TAIL: &str = "보안 패치라 3일을 기다리지 않음";
+
+/// 악성 여부를 확인하지 못한 채 올리는 줄의 꼬리.
+pub const UNVERIFIED_TAIL: &str = "취약점 조회를 읽지 못해 악성 여부는 확인하지 못함";
 
 pub fn notify_count(n: usize) -> Option<String> {
     (n > 0).then(|| format!("의견이 알리기만인 프로그램 {n}개는 올리지 않았습니다"))
@@ -158,7 +192,8 @@ pub fn device_skip_text(skip: &Skip) -> Option<&'static str> {
         | Skip::Kind
         | Skip::Changed
         | Skip::NotifyOnly
-        | Skip::Resting { .. } => None,
+        | Skip::Resting { .. }
+        | Skip::Malicious => None,
     }
 }
 
@@ -197,6 +232,7 @@ where
         Skip::Changed => "설정이 바뀜".to_string(),
         Skip::NotifyOnly => "의견이 알리기만".to_string(),
         Skip::Resting { .. } => REST_TEXT.to_string(),
+        Skip::Malicious => "올릴 버전이 악성으로 알려짐".to_string(),
     }
 }
 
@@ -230,6 +266,50 @@ fn failure_text(why: &Failure) -> String {
     }
 }
 
+fn closed_text(why: Closed) -> &'static str {
+    match why {
+        Closed::Unread => "취약점 조회를 읽지 못함",
+        Closed::InstalledMalicious => "깔린 버전이 악성으로 알려짐",
+        Closed::NoFix => "권고가 적은 고친 버전을 고를 수 없음",
+        Closed::FixNotClean => "고친 버전에도 급한 취약점이나 악성 기록이 있음",
+        Closed::Optional => "선택 꾸러미가 있는 꾸러미라 예외로 올리지 않음",
+        Closed::OldNpm => "장비의 npm이 11.17.0보다 낮거나 읽히지 않음",
+        Closed::Resting => "지난번 예외 시도가 실패해 20시간 동안 쉼",
+    }
+}
+
+fn closed_tail(why: Closed) -> String {
+    format!("보안 예외는 열지 않음: {}", closed_text(why))
+}
+
+impl Note {
+    // `올림`과 `올릴 것` 뒤에 새로 여는 괄호. 꼬리가 없으면 빈 글이다.
+    // 조회를 읽지 못했다는 말이 두 번 나올 때는 미확인 글만 남긴다. 이 규칙은 미확인 글을 찍는 이 두 줄에서만 듣는다.
+    fn after_upgrade(self) -> String {
+        if self.exception {
+            return format!(" ({EXCEPTION_TAIL})");
+        }
+        let closed = self
+            .closed
+            .filter(|why| !(self.unverified && *why == Closed::Unread))
+            .map(closed_tail);
+        let unverified = self.unverified.then(|| UNVERIFIED_TAIL.to_string());
+        let tails: Vec<String> = closed.into_iter().chain(unverified).collect();
+        if tails.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", tails.join(". "))
+        }
+    }
+
+    // `올릴 버전 없음`과 쉼의 줄에서 이미 있는 괄호 안에 잇는 글. 올리는 것이 없는 줄이라 예외를 열지 않은 까닭만 본다.
+    fn inside_brackets(self) -> String {
+        self.closed
+            .map(|why| format!(". {}", closed_tail(why)))
+            .unwrap_or_default()
+    }
+}
+
 impl Line {
     pub fn branch(&self) -> Branch {
         match &self.what {
@@ -254,12 +334,21 @@ impl Line {
         Tz::Offset: Display,
     {
         match &self.what {
-            What::Done { from, to } => format!("{from} → {to} 올림"),
-            What::Planned { from, to } => format!("{from} → {to} 올릴 것"),
+            What::Done { from, to } => format!("{from} → {to} 올림{}", self.note.after_upgrade()),
+            What::Planned { from, to } => {
+                format!("{from} → {to} 올릴 것{}", self.note.after_upgrade())
+            }
+            // 까닭은 명령의 앞에 둔다. 명령 뒤에 글을 이으면 복사한 명령에 섞인다.
             What::Skip(Skip::Resting { hint: true }) => format!(
-                "올리지 않음 ({REST_TEXT}. 지금 하려면 system-ops update program {} --device {})",
+                "올리지 않음 ({REST_TEXT}{}. 지금 하려면 system-ops update program {} --device {})",
+                self.note.inside_brackets(),
                 shown_name(self.name.as_deref().unwrap_or_default()),
                 shown_name(&self.device)
+            ),
+            What::Skip(skip @ (Skip::NoNewer { .. } | Skip::Resting { hint: false })) => format!(
+                "올리지 않음 ({}{})",
+                skip_text(skip, tz),
+                self.note.inside_brackets()
             ),
             What::Skip(skip) => format!("올리지 않음 ({})", skip_text(skip, tz)),
             What::Blocked(blocked) => format!("하지 못함 ({})", blocked_text(blocked)),
@@ -319,6 +408,7 @@ mod tests {
             device: device.into(),
             name: Some(name.into()),
             what,
+            note: Note::default(),
         }
     }
     fn dev(device: &str, what: What) -> Line {
@@ -326,6 +416,7 @@ mod tests {
             device: device.into(),
             name: None,
             what,
+            note: Note::default(),
         }
     }
     fn sk(skip: Skip) -> What {
@@ -759,5 +850,265 @@ mod tests {
             )
         );
         assert_eq!(NONE_ALLOWED, "올려도 됨인 프로그램이 없습니다");
+    }
+
+    fn noted(name: &str, what: What, note: Note) -> Line {
+        Line {
+            note,
+            ..on("demo-mini", name, what)
+        }
+    }
+    fn done() -> What {
+        What::Done {
+            from: "3.1.0".into(),
+            to: "3.2.0".into(),
+        }
+    }
+    fn planned() -> What {
+        What::Planned {
+            from: "3.1.0".into(),
+            to: "3.2.0".into(),
+        }
+    }
+    fn closed(why: Closed) -> Note {
+        Note {
+            closed: Some(why),
+            ..Note::default()
+        }
+    }
+
+    // 설계 4.6절의 줄, 글자 그대로.
+    #[test]
+    fn the_exception_tail_is_the_approved_text() {
+        let note = Note {
+            exception: true,
+            ..Note::default()
+        };
+        let up = |what| noted("codex", what, note).printed();
+        assert_eq!(
+            up(What::Done {
+                from: "0.179.0".into(),
+                to: "0.180.1".into()
+            }),
+            "demo-mini codex: 0.179.0 → 0.180.1 올림 (보안 패치라 3일을 기다리지 않음)"
+        );
+        assert_eq!(
+            up(What::Planned {
+                from: "0.179.0".into(),
+                to: "0.180.1".into()
+            }),
+            "demo-mini codex: 0.179.0 → 0.180.1 올릴 것 (보안 패치라 3일을 기다리지 않음)"
+        );
+    }
+
+    #[test]
+    fn every_closed_reason_prints_its_fixed_words() {
+        for (why, words) in [
+            (Closed::Unread, "취약점 조회를 읽지 못함"),
+            (Closed::InstalledMalicious, "깔린 버전이 악성으로 알려짐"),
+            (Closed::NoFix, "권고가 적은 고친 버전을 고를 수 없음"),
+            (
+                Closed::FixNotClean,
+                "고친 버전에도 급한 취약점이나 악성 기록이 있음",
+            ),
+            (
+                Closed::Optional,
+                "선택 꾸러미가 있는 꾸러미라 예외로 올리지 않음",
+            ),
+            (
+                Closed::OldNpm,
+                "장비의 npm이 11.17.0보다 낮거나 읽히지 않음",
+            ),
+            (Closed::Resting, "지난번 예외 시도가 실패해 20시간 동안 쉼"),
+        ] {
+            assert_eq!(
+                noted("demo-tool", done(), closed(why)).printed(),
+                format!("demo-mini demo-tool: 3.1.0 → 3.2.0 올림 (보안 예외는 열지 않음: {words})")
+            );
+            assert_eq!(
+                noted("demo-tool", planned(), closed(why)).text(),
+                format!("3.1.0 → 3.2.0 올릴 것 (보안 예외는 열지 않음: {words})")
+            );
+        }
+    }
+
+    // 괄호가 이미 있는 줄에는 그 안에 마침표 뒤로 붙는다.
+    #[test]
+    fn a_closed_reason_goes_inside_the_brackets_of_a_nothing_newer_line() {
+        let when: DateTime<Utc> = "2026-12-18T18:00:00Z".parse().unwrap();
+        let waiting = sk(Skip::NoNewer {
+            waiting: Some(("2.1.99".into(), when)),
+        });
+        assert_eq!(
+            noted("claude", waiting, closed(Closed::Unread)).text_in(&kst()),
+            "올리지 않음 (올릴 버전 없음: 2.1.99는 12월 19일 03:00부터. 보안 예외는 열지 않음: 취약점 조회를 읽지 못함)"
+        );
+        assert_eq!(
+            noted(
+                "claude",
+                sk(Skip::NoNewer { waiting: None }),
+                closed(Closed::NoFix)
+            )
+            .text(),
+            "올리지 않음 (올릴 버전 없음. 보안 예외는 열지 않음: 권고가 적은 고친 버전을 고를 수 없음)"
+        );
+        // 올릴 버전이 없는 줄에는 악성 여부의 꼬리가 붙지 않는다(올리는 것이 없다)
+        let both = Note {
+            unverified: true,
+            ..closed(Closed::NoFix)
+        };
+        assert_eq!(
+            noted("claude", sk(Skip::NoNewer { waiting: None }), both).text(),
+            "올리지 않음 (올릴 버전 없음. 보안 예외는 열지 않음: 권고가 적은 고친 버전을 고를 수 없음)"
+        );
+        // 겹침 규칙(둘 다 읽지 못함이면 미확인 글 하나만)은 올림·올릴 것의 것이다. 이 줄에서는 까닭이 그대로 남는다
+        // (미확인 글은 여기에 찍히지 않으므로, 그 규칙을 따르면 꼬리가 통째로 사라진다).
+        let unread_twice = Note {
+            unverified: true,
+            ..closed(Closed::Unread)
+        };
+        assert_eq!(
+            noted("claude", sk(Skip::NoNewer { waiting: None }), unread_twice).text(),
+            "올리지 않음 (올릴 버전 없음. 보안 예외는 열지 않음: 취약점 조회를 읽지 못함)"
+        );
+    }
+
+    #[test]
+    fn the_unverified_tail_is_the_fixed_text() {
+        let note = Note {
+            unverified: true,
+            ..Note::default()
+        };
+        assert_eq!(
+            noted("demo-tool", done(), note).printed(),
+            "demo-mini demo-tool: 3.1.0 → 3.2.0 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)"
+        );
+        assert_eq!(
+            noted("demo-tool", planned(), note).text(),
+            "3.1.0 → 3.2.0 올릴 것 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)"
+        );
+    }
+
+    // Review Focus 5: 겹침 규칙. 미확인 글을 찍는 두 줄(올림, 올릴 것)에서만 듣는다.
+    #[test]
+    fn two_tails_keep_the_exception_reason_first_and_one_tail_when_both_say_unread() {
+        let both = |why| Note {
+            unverified: true,
+            ..closed(why)
+        };
+        assert_eq!(
+            noted("demo-tool", done(), both(Closed::Unread)).text(),
+            "3.1.0 → 3.2.0 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)"
+        );
+        assert_eq!(
+            noted("demo-tool", planned(), both(Closed::Unread)).text(),
+            "3.1.0 → 3.2.0 올릴 것 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)"
+        );
+        assert_eq!(
+            noted("demo-tool", done(), both(Closed::InstalledMalicious)).text(),
+            "3.1.0 → 3.2.0 올림 (보안 예외는 열지 않음: 깔린 버전이 악성으로 알려짐. 취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)"
+        );
+        // 예외로 올린 줄에는 예외의 꼬리 하나뿐이다
+        let all = Note {
+            exception: true,
+            closed: Some(Closed::NoFix),
+            unverified: true,
+        };
+        assert_eq!(
+            noted("demo-tool", done(), all).text(),
+            "3.1.0 → 3.2.0 올림 (보안 패치라 3일을 기다리지 않음)"
+        );
+    }
+
+    // 평소의 72시간 쉼 줄에도 예외를 열지 않은 까닭이 붙는다. 터미널의 꼴에서는 "지금 하려면 …"의 앞이다.
+    #[test]
+    fn a_closed_reason_goes_before_the_hint_of_a_rest_line() {
+        let rest = |hint| sk(Skip::Resting { hint });
+        assert_eq!(
+            noted("claude", rest(false), closed(Closed::Unread)).printed(),
+            "demo-mini claude: 올리지 않음 (지난번에 올리지 못해 72시간 동안 쉼. 보안 예외는 열지 않음: 취약점 조회를 읽지 못함)"
+        );
+        assert_eq!(
+            noted("claude", rest(true), closed(Closed::Resting)).printed(),
+            "demo-mini claude: 올리지 않음 (지난번에 올리지 못해 72시간 동안 쉼. 보안 예외는 열지 않음: 지난번 예외 시도가 실패해 20시간 동안 쉼. 지금 하려면 system-ops update program claude --device demo-mini)"
+        );
+        // 쉼의 줄은 note.closed만 본다: 예외의 꼬리와 미확인 꼬리는 붙지 않는다(올리는 것이 없다)
+        let loud = Note {
+            exception: true,
+            closed: Some(Closed::NoFix),
+            unverified: true,
+        };
+        assert_eq!(
+            noted("claude", rest(false), loud).text(),
+            "올리지 않음 (지난번에 올리지 못해 72시간 동안 쉼. 보안 예외는 열지 않음: 권고가 적은 고친 버전을 고를 수 없음)"
+        );
+        // 겹침 규칙(둘 다 읽지 못함이면 미확인 글 하나만)은 여기서 듣지 않는다: 평소가 쉬는 항목에서 조회를 읽지 못한 날의 값이
+        // 바로 closed: Unread + unverified: true이고, 그 규칙을 따르면 이 줄의 꼬리가 통째로 사라진다. 까닭은 그대로 남는다.
+        let unread_twice = Note {
+            unverified: true,
+            ..closed(Closed::Unread)
+        };
+        assert_eq!(
+            noted("claude", rest(false), unread_twice).text(),
+            "올리지 않음 (지난번에 올리지 못해 72시간 동안 쉼. 보안 예외는 열지 않음: 취약점 조회를 읽지 못함)"
+        );
+        assert_eq!(
+            noted("claude", rest(true), unread_twice).text(),
+            "올리지 않음 (지난번에 올리지 못해 72시간 동안 쉼. 보안 예외는 열지 않음: 취약점 조회를 읽지 못함. 지금 하려면 system-ops update program claude --device demo-mini)"
+        );
+        // 까닭이 없으면 두 꼴 모두 지금 글자 그대로다
+        let no_reason = Note {
+            exception: true,
+            closed: None,
+            unverified: true,
+        };
+        for hint in [false, true] {
+            let plain = on("demo-mini", "claude", rest(hint));
+            assert_eq!(
+                noted("claude", rest(hint), no_reason).printed(),
+                plain.printed()
+            );
+        }
+    }
+
+    // 꼬리가 찍히는 줄은 넷뿐이다(올림, 올릴 것, 올릴 버전 없음, 72시간 쉼). 그 밖의 줄은 note가 무엇이든 지금 글자 그대로다.
+    #[test]
+    fn other_lines_never_carry_a_tail() {
+        let loud = Note {
+            exception: true,
+            closed: Some(Closed::Unread),
+            unverified: true,
+        };
+        for what in [
+            fail(Failure::Code(7)),
+            What::Failed {
+                why: Failure::Timeout,
+                said: Some("demo said".into()),
+            },
+            What::Unknown,
+            bl(Blocked::NoVersion),
+            sk(Skip::Changed),
+            sk(Skip::NotifyOnly),
+            sk(Skip::Malicious),
+        ] {
+            let plain = on("demo-mini", "demo-tool", what.clone());
+            assert_eq!(noted("demo-tool", what, loud).printed(), plain.printed());
+        }
+    }
+
+    #[test]
+    fn a_malicious_target_is_a_skip_with_its_own_words_and_code_4_when_direct() {
+        let line = on("demo-mini", "demo-tool", sk(Skip::Malicious));
+        assert_eq!(
+            line.printed(),
+            "demo-mini demo-tool: 올리지 않음 (올릴 버전이 악성으로 알려짐)"
+        );
+        assert_eq!(exit_code(std::slice::from_ref(&line), true), 4);
+        let notify = on("demo-mini", "demo-tool", sk(Skip::NotifyOnly));
+        assert_eq!(
+            exit_code(std::slice::from_ref(&line), false),
+            exit_code(std::slice::from_ref(&notify), false)
+        );
+        assert_eq!(device_skip_text(&Skip::Malicious), None);
     }
 }

@@ -67,7 +67,8 @@ describe("update", () => {
   });
 
   it("the confirm text names the kind, the scope and the way in", () => {
-    const picked = "나온 지 3일이 지난 가장 새 버전. 누른 뒤에 정합니다";
+    const picked =
+      "나온 지 3일이 지난 가장 새 버전(급한 취약점을 고친 버전은 3일을 기다리지 않음). 누른 뒤에 정합니다";
     const mini = deviceView({
       name: "demo-mini",
       kind: "pc",

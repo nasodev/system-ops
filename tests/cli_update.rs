@@ -199,7 +199,7 @@ fn the_update_rig_starts_bound() {
     assert!(
         o.status.code() == Some(0)
             && out(&o)
-                .starts_with("이 장비: demo-book\ndemo-book claude: 2.1.97 → 2.1.98 올릴 것\n"),
+                .starts_with("이 장비: demo-book\ndemo-book claude: 2.1.97 → 2.1.98 올릴 것 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)\n"),
         "{}\n{}",
         out(&o),
         err(&o)
@@ -406,7 +406,7 @@ fn a_direct_upgrade_prints_the_line_and_ends_with_0() {
         (o.status.code(), out(&o)),
         (
             Some(0),
-            "이 장비: demo-book\ndemo-book claude: 2.1.97 → 2.1.98 올림\n".to_string()
+            "이 장비: demo-book\ndemo-book claude: 2.1.97 → 2.1.98 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)\n".to_string()
         ),
         "{}",
         err(&o)
@@ -421,7 +421,7 @@ fn allowed_upgrades_allow_items_and_prints_the_count_of_notify() {
     let o = run(&rig, &["update", "--allowed"]);
     assert_eq!(
         out(&o),
-        "이 장비: demo-book\ndemo-book claude: 2.1.97 → 2.1.98 올림\n의견이 알리기만인 프로그램 1개는 올리지 않았습니다\n"
+        "이 장비: demo-book\ndemo-book claude: 2.1.97 → 2.1.98 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)\n의견이 알리기만인 프로그램 1개는 올리지 않았습니다\n"
     );
     assert_eq!(
         (o.status.code(), route(&rig), rig.ssh_calls()),
@@ -541,7 +541,7 @@ fn dry_run_changes_nothing_and_prints_what_would_go() {
         (o.status.code(), out(&o)),
         (
             Some(0),
-            "이 장비: demo-book\ndemo-book claude: 2.1.97 → 2.1.98 올릴 것\n".to_string()
+            "이 장비: demo-book\ndemo-book claude: 2.1.97 → 2.1.98 올릴 것 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)\n".to_string()
         )
     );
     assert_eq!(rig.args(), ["--version"]);

@@ -228,7 +228,7 @@ fq_up() {
   fqu_n="$1"
   case "$#" in 13) ;; *) fq_rec "up i=$fqu_n st=bad z=1"; return ;; esac
   fqu_e=
-  case "$6" in 1 | 2) ;; *) fqu_e=1 ;; esac
+  case "$6" in 1 | 2 | 3) ;; *) fqu_e=1 ;; esac
   case "${13}" in d | a | s) ;; *) fqu_e=1 ;; esac
   # 16진 낱말 열은 x로 시작하고, x를 뗀 나머지가 0-9a-f뿐이며 짝수 길이입니다.
   for fqu_w in "$2" "$3" "$4" "$5" "$7" "$8" "$9" "${10}" "${11}" "${12}"; do
@@ -269,7 +269,7 @@ fq_up() {
   esac
   fqu_pkg= fqu_p= fqu_t=
   case "$6" in
-  2)
+  2 | 3)
     # 꾸러미는 영문 소문자나 숫자나 @로 시작하고, 꾸러미 폴더는 /로 시작하고, 때는 고정 꼴 그대로입니다.
     fqu_h="${8#x}"
     fqu_pkg=$(fq_unhex "$fqu_h")
@@ -318,7 +318,7 @@ fq_up() {
   # fq_find가 fq_f를 바꾸므로 옮겨 두었다가 되돌립니다. 올린 뒤의 --version은 위에서 찾은 fq_f를 다시 돌립니다.
   fqu_path="$FQ_PR" fqu_nw=- fqu_npm=
   case "$6" in
-  2)
+  2 | 3)
     fqu_pb="$fqu_p/bin"
     case "$fqu_pb" in *:*) fqu_pb= ;; esac
     if [ -n "$fqu_pb" ] && [ -f "$fqu_pb/npm" ] && [ -x "$fqu_pb/npm" ]; then
@@ -347,12 +347,14 @@ fq_up() {
   fqu_l="${#fqu_ls}"
   case "$((fqu_l + 1 > @LM@))" in 1) fq_rec "up i=$fqu_n st=nolog z=1"; return ;; esac
   { printf '%s\n' "$fqu_ls" >>"$FQ_LOG"; } 2>/dev/null || { fqu_nolog=1; fq_rec "up i=$fqu_n st=nolog z=1"; return; }
-  # 명령 줄은 설치 방법 표의 두 줄입니다. 표가 찍는 글을 그대로 옮긴 것이고, 시험이 표와 글자 그대로 같은지 봅니다. 인자를 다시 짓는 줄은 이 둘뿐입니다.
+  # 명령 줄은 설치 방법 표의 두 줄과 예외의 한 줄입니다. 예외의 줄(3)은 3일 대기의 보안 예외로 고른 npm 전역 버전에만 쓰고, 2의 줄에 그 꾸러미 하나를 나이 검사에서 빼는 낱말 하나가 더 붙습니다.
+  # 셋 모두 코드의 표가 찍는 글을 그대로 옮긴 것이고, 시험이 표와 글자 그대로 같은지 봅니다. 인자를 다시 짓는 줄은 이 셋뿐입니다.
   # Claude 설치 프로그램은 찾은 링크가 아니라 위에서 다시 확인한 실제 경로의 파일을 돌립니다.
   # 모르는 방법 번호는 값을 다시 보는 걸음이 이미 막았지만 여기서도 막습니다. 인자를 다시 짓지 못한 채 돌리면 이 항목 줄의 낱말들이 명령과 인자가 됩니다.
   case "$6" in
   1) set -- "$fqu_r" install "$fqu_vn" ;;
   2) set -- "$fqu_npm" install -g --prefix "$fqu_p" "--before=$fqu_t" --replace-registry-host=never -- "$fqu_pkg@$fqu_vn" ;;
+  3) set -- "$fqu_npm" install -g --prefix "$fqu_p" "--before=$fqu_t" "--min-release-age-exclude=$fqu_pkg" --replace-registry-host=never -- "$fqu_pkg@$fqu_vn" ;;
   *) fq_rec "up i=$fqu_n st=bad z=1"; return ;;
   esac
   # 그 명령을 돌립니다. PATH는 위에서 정한 것이고, 제한은 @TU@초 뒤 TERM, 그 @TG@초 뒤 KILL입니다. 표준 입력은 글을 부르는 줄이 물려준 /dev/null입니다.

@@ -9,7 +9,7 @@ use crate::update::choose::{Unfit, fit};
 use crate::update::line::Skip;
 use crate::update::target::refuse_device;
 
-/// 거절의 까닭을 보고서의 낱말로 옮긴다. 늘 그런 일곱 까닭만 낱말이 있고, 그 밖의 다섯(`NoNewer`, `Kind`, `Changed`, `NotifyOnly`, `Resting`)은 `None`이다.
+/// 거절의 까닭을 보고서의 낱말로 옮긴다. 늘 그런 일곱 까닭만 낱말이 있고, 그 밖의 여섯(`NoNewer`, `Kind`, `Changed`, `NotifyOnly`, `Resting`, `Malicious`)은 `None`이다.
 pub fn reason_of(skip: &Skip) -> Option<NoUpdateReason> {
     match skip {
         Skip::Method(_) => Some(NoUpdateReason::Method),
@@ -23,7 +23,8 @@ pub fn reason_of(skip: &Skip) -> Option<NoUpdateReason> {
         | Skip::Kind
         | Skip::Changed
         | Skip::NotifyOnly
-        | Skip::Resting { .. } => None,
+        | Skip::Resting { .. }
+        | Skip::Malicious => None,
     }
 }
 
@@ -177,6 +178,7 @@ mod tests {
             (Skip::Kind, None),
             (Skip::Changed, None),
             (Skip::NotifyOnly, None),
+            (Skip::Malicious, None),
         ];
         for (skip, want) in words {
             assert_eq!(reason_of(&skip), want, "{skip:?}");

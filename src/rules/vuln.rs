@@ -162,6 +162,13 @@ pub fn grade<'a>(
     }
 }
 
+// 3일 대기의 보안 예외를 여는 등급인지입니다. 심각도가 높음·심각이거나 KEV에 오른 CVE가 있으면 참입니다.
+// grade와 달리 EPSS는 보지 않고, 악성 기록만으로는 열지 않습니다.
+pub fn opens(group: &VulnGroup, kev: &HashSet<String>) -> bool {
+    matches!(group.severity, VulnSeverity::High | VulnSeverity::Critical)
+        || group.cves.iter().any(|cve| kev.contains(cve))
+}
+
 // 근거의 줄입니다. 차례: 취약점의 수와 번호, (있으면) 악성, 고칠 버전, (있으면) KEV, (있으면) EPSS.
 // 무엇의 취약점인지를 적는 첫 줄은 부르는 쪽이 붙입니다.
 pub fn vuln_lines(groups: &[VulnGroup], grade: &Grade) -> Vec<String> {
@@ -1153,5 +1160,65 @@ mod tests {
         assert_eq!(highest_fixed(&mixed()), Some("1.10.0"));
         assert_eq!(highest_fixed(&[high("GHSA-demo-0001", None)]), None);
         assert_eq!(highest_fixed(&[]), None);
+    }
+
+    #[test]
+    fn opens_on_high_and_critical_only() {
+        let none = HashSet::new();
+        let of = |severity| {
+            opens(
+                &group("GHSA-demo-0001", &[], severity, Some("3.1.1")),
+                &none,
+            )
+        };
+        assert!(of(VulnSeverity::High) && of(VulnSeverity::Critical));
+        assert!(
+            !of(VulnSeverity::Moderate) && !of(VulnSeverity::Low) && !of(VulnSeverity::Unknown)
+        );
+    }
+
+    #[test]
+    fn opens_on_a_kev_listed_cve_whatever_the_severity() {
+        let kev: HashSet<String> = ["CVE-2099-0001".to_string()].into();
+        for severity in [
+            VulnSeverity::Unknown,
+            VulnSeverity::Low,
+            VulnSeverity::Moderate,
+        ] {
+            assert!(opens(
+                &group("GHSA-demo-0001", &["CVE-2099-0001"], severity, None),
+                &kev
+            ));
+            assert!(!opens(
+                &group("GHSA-demo-0002", &["CVE-2099-0002"], severity, None),
+                &kev
+            ));
+        }
+    }
+
+    // 알리기 쪽은 EPSS만 높아도 긴급이지만 예외는 그것으로 열리지 않는다(설계 5절의 9번).
+    #[test]
+    fn a_high_epss_alone_is_urgent_for_the_notice_but_does_not_open() {
+        let groups = [group(
+            "GHSA-demo-0001",
+            &["CVE-2099-0002"],
+            VulnSeverity::Moderate,
+            Some("3.1.1"),
+        )];
+        let epss: HashMap<String, f64> = [("CVE-2099-0002".to_string(), 0.9)].into();
+        assert_eq!(
+            grade(&groups, &HashSet::new(), &epss).severity,
+            Severity::Urgent
+        );
+        assert!(!opens(&groups[0], &HashSet::new()));
+    }
+
+    #[test]
+    fn a_malicious_record_alone_does_not_open() {
+        let bad = VulnGroup {
+            malicious: vec!["MAL-2099-0001".into()],
+            ..group("MAL-2099-0001", &[], VulnSeverity::Unknown, None)
+        };
+        assert!(!opens(&bad, &HashSet::new()));
     }
 }

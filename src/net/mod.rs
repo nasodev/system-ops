@@ -6,6 +6,7 @@
 // 한도는 한도의 열쇠마다 따로 기억합니다. 열쇠는 출처 이름이고, GitHub 토큰을 실은 요청만 github-login입니다. 차단기와 조회 기록은 어느 쪽이든 출처 이름을 씁니다.
 // 한 실행에서 같은 캐시 열쇠로는 요청을 한 번만 보냅니다. 다시 물으면 읽어 둔 값으로 답합니다.
 // get_quiet_with만 다릅니다. 오프라인과 시한과 한도는 똑같이 지키지만, 기록·차단기·캐시를 건드리지 않습니다. 요청은 한 번만 보내고, 토큰을 실은 요청이 거절된 때만 아래 줄대로 토큰 없이 한 번 더 보냅니다. 토큰을 실은 요청이 응답을 받으면 github-token의 기록만은 이 길에서도 남깁니다.
+// fetch_fresh도 다릅니다. 조회 캐시를 읽지도 쓰지도 않고 이번 실행에서 망으로 받은 것만 주며, 이미 물은 열쇠를 fetch 쪽과 따로 기억합니다.
 // GitHub 토큰을 실은 요청이 거절되면(401, 한도 표시 없는 403) 같은 주소를 토큰 없이 한 번 다시 묻고, 거절은 github-token의 기록에 남깁니다.
 // 401, 둘째 403, 권한이 붙은 토큰(x-oauth-scopes) 뒤에는 그 실행이 끝날 때까지 토큰을 싣지 않습니다.
 
@@ -184,6 +185,8 @@ pub struct Net<'a> {
     not_found: HashSet<String>,
     // 이 실행에서 받았지만 캐시에 쓰지 못한 본문입니다(열쇠 → 본문). 다시 물으면 캐시보다 먼저 이것으로 답합니다.
     unsaved: HashMap<String, String>,
+    // fetch_fresh가 이 실행에서 이미 물은 열쇠와 그때의 답입니다(받은 본문, 받지 못했으면 None). 그 함수만 읽고 적습니다.
+    fresh: HashMap<String, Option<String>>,
     // 윗값 있는 물음(get_result_capped_with)이 마지막으로 쓴 한도 열쇠입니다. 오프라인이나 건너뛰기로 보내지 않은 물음의 것도 남습니다.
     // 그런 물음이 아직 없었으면 None입니다. last_limited가 이 열쇠를 봅니다.
     last_limit: Option<String>,
@@ -216,6 +219,7 @@ impl<'a> Net<'a> {
             limited: HashMap::new(),
             not_found: HashSet::new(),
             unsaved: HashMap::new(),
+            fresh: HashMap::new(),
             last_limit: None,
             token_off: false,
             plain_403: 0,
@@ -335,6 +339,28 @@ impl<'a> Net<'a> {
         self.require(source, body)
     }
 
+    // 이번 실행에서 망으로 받은 본문만 돌려주는 GET입니다. 토큰을 싣지 않습니다.
+    // 조회 캐시를 읽지도 쓰지도 지우지도 않습니다. 어느 실패도(404 포함) 캐시의 본문으로 돌아가지 않고 None입니다.
+    // key는 이 실행에서 이미 물은 것을 다시 찾는 이름일 뿐입니다. 다시 물으면 보내지 않고 그때의 답(받지 못했으면 None)을 줍니다.
+    // 오프라인이거나 건너뛴 요청(한도, 차단된 출처, 지난 시한)은 보내지 않은 것이라 기억하지 않습니다.
+    // fetch 쪽의 장부(requested, not_found, unsaved)는 건드리지 않습니다.
+    // 요청 한도의 기억(`_limits/…`)은 지금처럼 읽고 적습니다.
+    pub fn fetch_fresh(&mut self, source: &str, key: &str, url: &str) -> Option<String> {
+        if let Some(answer) = self.fresh.get(key) {
+            return answer.clone();
+        }
+        if self.offline {
+            self.record_offline(source);
+            return None;
+        }
+        let answer = match self.request_get(Login::Never, source, url) {
+            Err(NetError::Skipped) => return None,
+            result => result.ok(),
+        };
+        self.fresh.insert(key.to_string(), answer.clone());
+        answer
+    }
+
     fn require(&mut self, source: &str, body: Option<String>) -> Option<String> {
         if body.is_none() && !self.offline {
             self.record_not_found(source);
@@ -421,7 +447,7 @@ impl<'a> Net<'a> {
         self.is_limited(&limit)
     }
 
-    // 요청을 보내고 결과를 출처 기록에 남깁니다. fetch와 get이 함께 씁니다.
+    // 요청을 보내고 결과를 출처 기록에 남깁니다. fetch, fetch_fresh, get이 함께 씁니다.
     fn request_get(&mut self, login: Login, source: &str, url: &str) -> Result<String, NetError> {
         let carried = self.sends_token(login, url);
         let limit = limit_key(carried, source);
@@ -1275,6 +1301,173 @@ mod tests {
             Some("live")
         );
         live.assert();
+    }
+
+    // 캐시에 그 열쇠의 싱싱한 본문이 있어도 그것을 돌려주지 않고 망으로 받는다. 같은 Net의 두 번째는 받은 것을 다시 준다(요청은 한 번).
+    // 받은 것은 캐시에 적지 않는다: 있던 글은 그대로이고, 없던 열쇠는 생기지 않는다.
+    #[test]
+    fn fetch_fresh_returns_only_what_this_run_received() {
+        let mut server = mockito::Server::new();
+        let live = server
+            .mock("GET", "/kev")
+            .with_body("new")
+            .expect(2)
+            .create();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        cache.put("kev/catalog", "cached").unwrap();
+        let http = Http::new().unwrap();
+        let sources = Sources::default();
+        let url = format!("{}/kev", server.url());
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        assert_eq!(
+            net.fetch_fresh("kev", "kev/catalog", &url).as_deref(),
+            Some("new")
+        );
+        assert_eq!(
+            net.fetch_fresh("kev", "kev/catalog", &url).as_deref(),
+            Some("new")
+        );
+        assert_eq!(cache.get_any_age("kev/catalog").as_deref(), Some("cached")); // 캐시의 글은 그대로다
+        assert_eq!(cache.saved_at("kev/catalog"), Some(t0())); // 적어 둔 때도 그대로다
+        // 캐시에 없던 열쇠: 받은 뒤에도 생기지 않는다(빈 폴더에 파일이 하나도 생기지 않는다). 다른 Net이라 요청은 한 번 더 나간다.
+        let empty = tempfile::tempdir().unwrap();
+        let bare = Cache::new(empty.path().into(), t0());
+        let mut other = Net::new(&http, &bare, &sources, false, t0());
+        assert_eq!(
+            other.fetch_fresh("kev", "kev/catalog", &url).as_deref(),
+            Some("new")
+        );
+        assert_eq!(bare.get_any_age("kev/catalog"), None);
+        assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0);
+        live.assert();
+    }
+
+    // 실패하면 캐시가 있어도 None이고, 같은 실행에서 다시 보내지 않는다.
+    #[test]
+    fn fetch_fresh_never_falls_back_to_the_cache() {
+        let mut server = mockito::Server::new();
+        let broken = server
+            .mock("GET", "/kev")
+            .with_status(500)
+            .expect(1)
+            .create();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        cache.put("kev/catalog", "cached").unwrap();
+        let http = Http::new().unwrap();
+        let sources = Sources::default();
+        let url = format!("{}/kev", server.url());
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        assert_eq!(net.fetch_fresh("kev", "kev/catalog", &url), None);
+        assert_eq!(net.fetch_fresh("kev", "kev/catalog", &url), None);
+        broken.assert();
+        assert_eq!(cache.get_any_age("kev/catalog").as_deref(), Some("cached")); // 캐시는 그대로다
+        // 닫힌 포트, 지난 시한, 오프라인도 None이다. 뒤의 둘은 요청이 나가지 않는다.
+        let idle = server.mock("GET", "/idle").expect(0).create();
+        let idle_url = format!("{}/idle", server.url());
+        let mut closed = Net::new(&http, &cache, &sources, false, t0());
+        assert_eq!(
+            closed.fetch_fresh("kev", "kev/catalog", "http://127.0.0.1:9/kev"),
+            None
+        );
+        let mut late = Net::new(&http, &cache, &sources, false, t0());
+        late.deadline = Some(Instant::now() - std::time::Duration::from_secs(1));
+        assert_eq!(late.fetch_fresh("kev", "kev/catalog", &idle_url), None);
+        let mut offline = Net::new(&http, &cache, &sources, true, t0());
+        assert_eq!(offline.fetch_fresh("kev", "kev/catalog", &idle_url), None);
+        idle.assert();
+    }
+
+    #[test]
+    fn fetch_fresh_reads_404_as_nothing_and_does_not_ask_again() {
+        let mut server = mockito::Server::new();
+        let gone = server
+            .mock("GET", "/v1/vulns/GHSA-demo-0001")
+            .with_status(404)
+            .expect(1)
+            .create();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        let http = Http::new().unwrap();
+        let sources = Sources::default();
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        let url = format!("{}/v1/vulns/GHSA-demo-0001", server.url());
+        assert_eq!(net.fetch_fresh("osv", "osv/v/GHSA-demo-0001", &url), None);
+        assert_eq!(net.fetch_fresh("osv", "osv/v/GHSA-demo-0001", &url), None);
+        gone.assert();
+    }
+
+    // 토큰을 든 클라이언트로, 토큰이 허용된 주소에 물어도 머리가 실리지 않는다.
+    #[test]
+    fn fetch_fresh_sends_no_login() {
+        let mut server = mockito::Server::new();
+        let bare = server
+            .mock("GET", "/v1/vulns/GHSA-demo-0001")
+            .match_header("authorization", mockito::Matcher::Missing)
+            .with_body("{}")
+            .expect(1)
+            .create();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        let http = login_http(&server.url());
+        let sources = Sources::default();
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        let url = format!("{}/v1/vulns/GHSA-demo-0001", server.url());
+        assert_eq!(
+            net.fetch_fresh("osv", "osv/v/GHSA-demo-0001", &url)
+                .as_deref(),
+            Some("{}")
+        );
+        bare.assert();
+    }
+
+    // 알리기 쪽의 받기는 그대로다: 같은 Net에서 fetch_fresh가 무엇을 받았든 fetch는 제 캐시와 제 장부만 본다.
+    #[test]
+    fn the_other_fetches_are_unchanged_beside_fetch_fresh() {
+        let mut server = mockito::Server::new();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().into(), t0());
+        let http = Http::new().unwrap();
+        let sources = Sources::default();
+        let mut net = Net::new(&http, &cache, &sources, false, t0());
+        // (가) 싱싱한 캐시가 있는 열쇠: fetch_fresh는 망의 것을, 뒤의 fetch는 캐시의 것을 준다. 요청은 한 번이고 캐시는 그대로다.
+        cache.put("kev/catalog", "cached").unwrap();
+        let live = server
+            .mock("GET", "/kev")
+            .with_body("new")
+            .expect(1)
+            .create();
+        let url = format!("{}/kev", server.url());
+        assert_eq!(
+            net.fetch_fresh("kev", "kev/catalog", &url).as_deref(),
+            Some("new")
+        );
+        assert_eq!(
+            net.fetch("kev", "kev/catalog", &url).as_deref(),
+            Some("cached")
+        );
+        live.assert();
+        assert_eq!(cache.get_any_age("kev/catalog").as_deref(), Some("cached"));
+        // (나) 캐시에 없는 열쇠: fetch_fresh가 받은 뒤에도 캐시에는 없고, fetch는 스스로 받아 제 캐시에 적는다
+        //      (fetch_fresh가 그 열쇠를 fetch의 장부에 "물은 것"으로 적지 않았다). 요청은 둘이다.
+        let again = server
+            .mock("GET", "/other")
+            .with_body("body")
+            .expect(2)
+            .create();
+        let other_url = format!("{}/other", server.url());
+        assert_eq!(
+            net.fetch_fresh("kev", "demo/other", &other_url).as_deref(),
+            Some("body")
+        );
+        assert_eq!(cache.get_any_age("demo/other"), None);
+        assert_eq!(
+            net.fetch("kev", "demo/other", &other_url).as_deref(),
+            Some("body")
+        );
+        assert_eq!(cache.get_any_age("demo/other").as_deref(), Some("body"));
+        again.assert();
     }
 
     #[test]

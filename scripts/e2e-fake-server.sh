@@ -6,6 +6,7 @@
 #   맥 실행 파일의 agent → 이 장비를 이 맥에 묶고 깨움(0) → 목록(--json. 취약점 조회 실패의 알림도) → 올리기(--allowed) → 알렸음 → 다시 깨움(10). 릴리스 실행 파일에 시험이 쓰는 환경 변수 이름이 없음
 #   맥 실행 파일의 project sync → 컨테이너의 맨몸 저장소를 그 프로젝트만 읽는 임시 열쇠와 임시 홈의 known_hosts 로 받아 와 깨끗한 복사본으로 점검(받아 옴 → 원격에 커밋을 더해 다시 받아 옴 → 바뀐 것 없음 → 열쇠를 빼면 받아 오지 못함과 project.sync-failed)
 #   맥 실행 파일의 설정 폴더에 지어낸 GitHub 토큰 파일을 둠 → github_api 가 가짜 조회(api.github.com 이 아닌 주소)라 토큰을 싣지 않고 물음(요청은 받음, Authorization 머리 없음, 데이터 폴더와 남긴 출력에 토큰 없음)
+#   맥 실행 파일의 update → 3일 대기의 보안 예외: 취약점 조회(osv)가 닫혀 있어도 올리고 줄의 꼬리로 알림(13·14·17·18·21단계), 가짜 조회가 악성이라고 답한 버전은 깔리지 않음(26단계), 조회 주소가 기본값이 아니면 급한 취약점이 있어도 예외가 열리지 않고 깔린 버전은 묻지도 않음(27단계)
 # 사용법: scripts/e2e-fake-server.sh   (인자를 받지 않습니다)
 #
 # 안전 규칙: 진짜 서버·~/.ssh·진짜 설정/데이터 폴더를 건드리지 않습니다.
@@ -187,6 +188,9 @@ mac_env=(
 )
 # 닿지 못하거나 읽지 못한 장비의 지난 결과 증거 끝에 붙는 표시입니다(src/report.rs의 CARRIED_NOTE).
 carried='이번 점검에서 확인하지 못해 지난 결과를 그대로 둡니다'
+# 올릴 버전의 악성 여부를 물었는데 읽지 못한 올림·올릴 것 줄에 붙는 꼬리입니다(src/update/line.rs의 UNVERIFIED_TAIL).
+# 25단계까지는 osv 가 닫힌 포트라 그 두 줄마다 붙습니다. 주소가 기본값이 아니라 예외의 꼬리는 나오지 않습니다.
+unverified='취약점 조회를 읽지 못해 악성 여부는 확인하지 못함'
 
 # 장비 demo-server(ssh 별칭 sysops-e2e)와 그 장비의 프로그램 항목(인자마다 하나)으로 맥의 설정을 씁니다.
 # 이 장비는 등록하지 않습니다. 조회 주소는 모두 닫힌 포트라 점검이 밖으로 나가지 않습니다.
@@ -609,7 +613,7 @@ cp "$tmp/ssh-admin.conf" "$tmp/ssh-update.conf"
 sed 's/^Host sysops-e2e$/Host sysops-e2e-corp/' "$tmp/ssh-admin.conf" >> "$tmp/ssh-update.conf"
 [ "$(grep -cx 'Host sysops-e2e-corp' "$tmp/ssh-update.conf" || true)" = 1 ] || fail "올리기 걸음들의 ssh 설정에 별칭 sysops-e2e-corp 의 블록이 하나가 아닙니다: $(cat "$tmp/ssh-update.conf")"
 
-# 맥의 system-ops를 올리기 걸음들의 ssh 설정으로 한 번 돌립니다(인자는 그대로 넘김). 13~17단계와 19단계의 update, 21단계의 device·item·agent·update 명령, 22~24단계의 identity·project 명령이 이것으로 돕니다(받아 오는 ssh 는 이 ssh 설정을 읽지 않습니다).
+# 맥의 system-ops를 올리기 걸음들의 ssh 설정으로 한 번 돌립니다(인자는 그대로 넘김). 13~17단계와 19단계의 update, 21단계의 device·item·agent·update 명령, 22~24단계의 identity·project 명령, 26·27단계의 update 가 이것으로 돕니다(받아 오는 ssh 는 이 ssh 설정을 읽지 않습니다).
 # 출력은 $tmp/up.out·.err에 남기고 들여 보이며, 종료 코드는 up_rc에 둡니다. 모두 이어 붙인 것은 $tmp/up.all 입니다(25단계가 봅니다).
 mac_update() {
   local start=$SECONDS
@@ -651,21 +655,21 @@ env -i "${mac_env[@]}" "$mac_bin" item edit program claude --device demo-server 
 step "13. dry-run은 아무것도 바꾸지 않음"
 mac_update update --allowed --dry-run
 [ "$up_rc" -eq 0 ] || fail "update --allowed --dry-run 이 종료 코드 $up_rc 로 끝났습니다"
-grep -qxF 'demo-server claude: 2.1.97 → 2.1.98 올릴 것' "$tmp/up.out" || fail "dry-run 의 줄이 2.1.97 → 2.1.98 올릴 것이 아닙니다: $(cat "$tmp/up.out")"
+grep -qxF "demo-server claude: 2.1.97 → 2.1.98 올릴 것 ($unverified)" "$tmp/up.out" || fail "dry-run 의 줄이 꼬리(악성 여부 미확인)가 붙은 2.1.97 → 2.1.98 올릴 것이 아닙니다: $(cat "$tmp/up.out")"
 args="$(admin 'cat "$HOME/fq-claude.args"')" || fail "가짜 Claude 의 인자 기록을 읽지 못했습니다"
 if grep -qF install <<< "$args"; then fail "dry-run 뒤의 인자 기록에 install 이 있습니다: $args"; fi
 grep -qxF -- '--version' <<< "$args" || fail "dry-run 뒤의 인자 기록에 --version 이 없습니다 (읽기가 돌지 않았습니다): $args"
 admin 'test ! -e "$HOME/.local/state/system-ops"' || fail "dry-run 뒤에 가짜 서버에 ~/.local/state/system-ops 가 생겼습니다"
-ok "dry-run: 종료 코드 0, 2.1.97 → 2.1.98 올릴 것, 버전만 읽고 install 은 부르지 않음, 상태 폴더 없음"
+ok "dry-run: 종료 코드 0, 2.1.97 → 2.1.98 올릴 것(꼬리: 악성 여부는 확인하지 못함), 버전만 읽고 install 은 부르지 않음, 상태 폴더 없음"
 
 # ---------- 14. 올림 ----------
 step "14. 3일 지난 새 버전이 깔리고 기록 두 줄이 남고 잠금이 풀림"
 mac_update update --allowed
 [ "$up_rc" -eq 0 ] || fail "update --allowed 가 종료 코드 $up_rc 로 끝났습니다"
-grep -qxF 'demo-server claude: 2.1.97 → 2.1.98 올림' "$tmp/up.out" || fail "올린 줄이 2.1.97 → 2.1.98 올림이 아닙니다: $(cat "$tmp/up.out")"
+grep -qxF "demo-server claude: 2.1.97 → 2.1.98 올림 ($unverified)" "$tmp/up.out" || fail "올린 줄이 꼬리(악성 여부 미확인)가 붙은 2.1.97 → 2.1.98 올림이 아닙니다: $(cat "$tmp/up.out")"
 args="$(admin 'cat "$HOME/fq-claude.args"')" || fail "가짜 Claude 의 인자 기록을 읽지 못했습니다"
 grep -qxF 'install 2.1.98' <<< "$args" || fail "인자 기록에 install 2.1.98 이 없습니다: $args"
-ok "update --allowed: 종료 코드 0, 2.1.97 → 2.1.98 올림, 가짜 Claude 가 install 2.1.98 을 받음"
+ok "update --allowed: 취약점 조회가 닫혀 있어도 종료 코드 0, 2.1.97 → 2.1.98 올림(꼬리: 악성 여부는 확인하지 못함), 가짜 Claude 가 install 2.1.98 을 받음"
 admin 'cat "$HOME/.local/state/system-ops/updates.log"' > "$tmp/updates.log" || fail "가짜 서버의 updates.log 를 읽지 못했습니다"
 lines="$(wc -l < "$tmp/updates.log" | tr -d ' ')"
 [ "$lines" = 2 ] || fail "updates.log 가 두 줄이 아닙니다 (${lines}줄): $(cat "$tmp/updates.log")"
@@ -764,8 +768,8 @@ wait "$check_pid" || rc=$?
 check_pid=""
 sed 's/^/    /' "$tmp/up1.out" "$tmp/up1.err"
 [ "$rc" -eq 0 ] || fail "첫 올리기가 종료 코드 $rc 로 끝났습니다"
-grep -qxF 'demo-server claude: 2.1.97 → 2.1.98 올림' "$tmp/up1.out" || fail "첫 올리기의 줄이 2.1.97 → 2.1.98 올림이 아닙니다: $(cat "$tmp/up1.out")"
-ok "~/fq-hold 를 지우면 첫 올리기가 종료 코드 0, 2.1.97 → 2.1.98 올림"
+grep -qxF "demo-server claude: 2.1.97 → 2.1.98 올림 ($unverified)" "$tmp/up1.out" || fail "첫 올리기의 줄이 꼬리(악성 여부 미확인)가 붙은 2.1.97 → 2.1.98 올림이 아닙니다: $(cat "$tmp/up1.out")"
+ok "~/fq-hold 를 지우면 첫 올리기가 종료 코드 0, 2.1.97 → 2.1.98 올림(꼬리: 악성 여부는 확인하지 못함)"
 mac_check "$tmp/ssh-update.conf" log-again
 if grep -qF 'program.update-failed' <<< "$compact"; then fail "다시 올린 뒤의 점검에 실패 결과가 남았습니다: $compact"; fi
 ok "다시 올린 뒤의 점검에서 실패 결과가 사라짐"
@@ -819,10 +823,10 @@ log_before="$(admin 'wc -l < "$HOME/.local/state/system-ops/updates.log"' | tr -
 ui_post "$ui_body"
 [ "$ui_code" = 200 ] || fail "올려도 됨인 항목의 요청이 200 이 아니라 $ui_code 입니다: $ui_text"
 grep -Eq '^ *\{' "$tmp/ui.body" || fail "올린 답의 몸이 공백과 JSON 값 하나가 아닙니다: $ui_text"
-[ "$ui_text" = '{"branch":"done","text":"2.1.97 → 2.1.98 올림"}' ] || fail "올려도 됨인 항목의 답이 2.1.97 → 2.1.98 올림이 아닙니다: $ui_text"
+[ "$ui_text" = '{"branch":"done","text":"2.1.97 → 2.1.98 올림 ('"$unverified"')"}' ] || fail "올려도 됨인 항목의 답이 꼬리(악성 여부 미확인)가 붙은 2.1.97 → 2.1.98 올림이 아닙니다: $ui_text"
 installs_after="$(admin 'grep -cx "install 2.1.98" "$HOME/fq-claude.args"' || true)"
 [ "$installs_after" -eq "$((installs_before + 1))" ] || fail "화면의 올리기 뒤 가짜 Claude 가 받은 install 2.1.98 이 한 번 늘지 않았습니다 ($installs_before → $installs_after)"
-ok "화면 서버의 POST /api/update: 의견이 올려도 됨이면 200 done, 2.1.97 → 2.1.98 올림, 가짜 Claude 가 install 2.1.98 을 한 번 더 받음"
+ok "화면 서버의 POST /api/update: 의견이 올려도 됨이면 200 done, 2.1.97 → 2.1.98 올림(꼬리: 악성 여부는 확인하지 못함), 가짜 Claude 가 install 2.1.98 을 한 번 더 받음"
 
 # 화면 서버를 Ctrl-C 한 번(INT)으로 끝냅니다. 도는 올리기가 없으니 곧바로 0 으로 끝나야 합니다.
 kill -INT "$ui_pid" || fail "화면 서버가 이미 끝나 있습니다: $(ui_shown)"
@@ -941,11 +945,11 @@ ok "agent list --json에 취약점 조회 실패(lookup, osv)의 알림이 있�
 
 mac_update update --allowed
 [ "$up_rc" -eq 0 ] || fail "update --allowed 가 종료 코드 $up_rc 로 끝났습니다"
-grep -qxF 'demo-server claude: 2.1.97 → 2.1.98 올림' "$tmp/up.out" || fail "update --allowed 의 줄이 2.1.97 → 2.1.98 올림이 아닙니다"
+grep -qxF "demo-server claude: 2.1.97 → 2.1.98 올림 ($unverified)" "$tmp/up.out" || fail "update --allowed 의 줄이 꼬리(악성 여부 미확인)가 붙은 2.1.97 → 2.1.98 올림이 아닙니다"
 # 보내기 전에 쓴 시도의 기록은 올림으로 끝나 지워집니다(파일은 남습니다). 파일은 14단계의 update --allowed 때부터 있으므로, 이 걸음이 기록을 썼는지는 아래의 claude 줄이 남지 않았다는 확인으로만 봅니다.
 [ -f "$mac/data/allowed-attempts.json" ] || fail "update --allowed 뒤에 시도의 기록 파일(allowed-attempts.json)이 없습니다"
 if grep -qF '"claude"' "$mac/data/allowed-attempts.json"; then fail "올린 뒤에도 시도의 기록에 claude 가 남았습니다"; fi
-ok "update --allowed가 올림"
+ok "update --allowed가 올림(꼬리: 악성 여부는 확인하지 못함)"
 
 mac_update agent told
 [ "$up_rc" -eq 0 ] || fail "agent told 가 종료 코드 $up_rc 로 끝났습니다"
@@ -1109,5 +1113,58 @@ ok "맥 실행 파일이 토큰 파일을 읽는데도 가짜 조회는 Authoriz
 grep -qxF -- "$github_token" "$mac/config/github-token" || fail "설정 폴더의 토큰 파일이 처음에 둔 것과 다릅니다"
 left_nowhere "$github_token" "GitHub 토큰의 글자가 남았습니다"
 ok "데이터 폴더와 남긴 출력에 GitHub 토큰의 글자가 없음"
+
+# ---------- 26·27단계의 준비 (확인 없음) ----------
+# 여기부터 설정의 osv 도 가짜 조회입니다. 앞의 걸음들은 osv 가 닫힌 포트인 것에 기대므로(14·21단계의 조회 실패, 올린 줄의 꼬리) 두 걸음을 끝에 둡니다. kev 는 닫힌 채입니다.
+# 번호와 권고는 모두 지어낸 것입니다. 상세의 칸은 src/lookup/osv.rs 시험의 demo_detail 이 짓는 꼴입니다.
+sed "s|^osv = .*|osv = \"http://127.0.0.1:$dates_port\"|" "$mac/config/config.toml" > "$tmp/config.toml.new"
+mv "$tmp/config.toml.new" "$mac/config/config.toml"
+grep -qxF "osv = \"http://127.0.0.1:$dates_port\"" "$mac/config/config.toml" || fail "설정의 osv 를 가짜 조회로 바꾸지 못했습니다"
+mkdir -p "$tmp/dates/osv"
+# 가짜 조회가 claude 의 버전 $1 에 권고 $2 하나가 닿는다고 답하게 합니다.
+osv_says() {
+  printf '{"vulns":[{"id":"%s","modified":"2026-12-01T00:00:00Z"}]}\n' "$2" > "$tmp/dates/osv/$1.json"
+}
+# 21단계가 올린 가짜 Claude 를 2.1.97 로 되돌립니다(16단계와 같은 꼴. ~/fq-fail 은 두지 않습니다).
+admin 'ln -sf "$HOME/.local/share/claude/versions/2.1.97" "$HOME/.local/bin/claude" && rm "$HOME/.local/share/claude/versions/2.1.98"' || fail "가짜 Claude 를 2.1.97 로 되돌리지 못했습니다"
+
+# ---------- 26. 악성으로 알려진 버전 ----------
+step "26. 올릴 버전이 악성으로 알려졌으면 깔리지 않는다"
+osv_says 2.1.98 MAL-2099-0001
+cat > "$tmp/dates/osv/v-MAL-2099-0001.json" << 'ADVISORY'
+{"id":"MAL-2099-0001","modified":"2026-12-01T00:00:00Z","affected":[{"package":{"ecosystem":"npm","name":"@anthropic-ai/claude-code"},"ranges":[{"type":"SEMVER","events":[{"introduced":"0"}]}]}]}
+ADVISORY
+installs_before="$(admin 'grep -cx "install 2.1.98" "$HOME/fq-claude.args"' || true)"
+mac_update update program claude --device demo-server
+[ "$up_rc" -eq 4 ] || fail "올릴 버전이 악성인 올리기가 종료 코드 4 가 아니라 $up_rc 로 끝났습니다"
+grep -qxF 'demo-server claude: 올리지 않음 (올릴 버전이 악성으로 알려짐)' "$tmp/up.out" || fail "올릴 버전이 악성인 줄이 올리지 않음 (올릴 버전이 악성으로 알려짐)이 아닙니다: $(cat "$tmp/up.out")"
+installs_after="$(admin 'grep -cx "install 2.1.98" "$HOME/fq-claude.args"' || true)"
+# 앞의 걸음들이 2.1.98 을 깔았으므로 0 이면 기록을 읽지 못한 것이고, 그때의 "같음"은 뜻이 없습니다.
+[ "${installs_before:-0}" -ge 1 ] || fail "가짜 Claude 의 인자 기록에서 앞의 걸음들이 남긴 install 2.1.98 을 세지 못했습니다"
+[ "$installs_after" = "$installs_before" ] || fail "악성으로 알려진 2.1.98 의 install 을 가짜 Claude 가 받았습니다 ($installs_before → $installs_after)"
+ok "가짜 조회가 2.1.98 을 악성이라고 답함: 종료 코드 4, 올리지 않음 (올릴 버전이 악성으로 알려짐), 가짜 Claude 가 install 2.1.98 을 더 받지 않음"
+
+# ---------- 27. 기본값이 아닌 조회 주소 ----------
+step "27. 주소가 기본값이 아니면 급한 취약점이 있어도 예외는 열리지 않는다"
+# 26단계에서 아무것도 깔리지 않아 가짜 Claude 는 2.1.97 그대로입니다. 깔린 2.1.97 에도 올릴 2.1.98 에도 높음의 권고가 닿고, 고친 버전 2.1.99 는 하루 된 버전입니다.
+# 주소 검사가 깨지면 깔린 2.1.97 도 묻습니다(아래의 물은 버전이 2.1.98 하나라는 확인이 그것을 봅니다). 가짜 조회는 기본 주소가 아니므로 평소 버전의 악성 여부만 묻고 평소대로 올려야 합니다.
+rm "$tmp/dates/osv-asked.log" "$tmp/dates/osv/v-MAL-2099-0001.json" || fail "26단계의 물음 기록과 악성 자료를 치우지 못했습니다"
+osv_says 2.1.97 GHSA-demo-0001
+osv_says 2.1.98 GHSA-demo-0001
+cat > "$tmp/dates/osv/v-GHSA-demo-0001.json" << 'ADVISORY'
+{"id":"GHSA-demo-0001","modified":"2026-12-01T00:00:00Z","database_specific":{"severity":"HIGH"},"affected":[{"package":{"ecosystem":"npm","name":"@anthropic-ai/claude-code"},"ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"2.1.99"}]}]}]}
+ADVISORY
+mac_update update program claude --device demo-server
+[ "$up_rc" -eq 0 ] || fail "주소가 기본값이 아닌 올리기가 종료 코드 $up_rc 로 끝났습니다"
+grep -qxF 'demo-server claude: 2.1.97 → 2.1.98 올림' "$tmp/up.out" || fail "주소가 기본값이 아닌 올리기의 줄이 꼬리 없는 2.1.97 → 2.1.98 올림이 아닙니다: $(cat "$tmp/up.out")"
+ok "가짜 조회가 급한 취약점을 답해도 평소대로 올림: 종료 코드 0, 2.1.97 → 2.1.98 올림(조회를 읽었으므로 꼬리 없음)"
+asked="$(cat "$tmp/dates/osv-asked.log")" || fail "가짜 조회가 취약점의 물음을 받지 않았습니다"
+[ "$asked" = 2.1.98 ] || fail "가짜 조회에 물은 버전이 2.1.98 하나가 아닙니다: $asked"
+# 아래는 3일이 안 된 2.1.99 가 깔리지 않았다는 것만 봅니다. kev 가 닫혀 있어 주소 검사가 깨져도 깔리지 않으므로, 주소 검사는 위의 물은 버전이 봅니다.
+args="$(admin 'cat "$HOME/fq-claude.args"')" || fail "가짜 Claude 의 인자 기록을 읽지 못했습니다"
+if grep -qF 'install 2.1.99' <<< "$args"; then fail "인자 기록에 install 2.1.99 가 있습니다: $args"; fi
+ok "예외는 열리지 않음: 물은 버전은 2.1.98 하나(깔린 2.1.97 도 고친 2.1.99 도 묻지 않음), install 2.1.99 를 부르지 않음"
+if grep -qxF 'authorization yes' "$tmp/dates/requests.log"; then fail "가짜 조회가 Authorization 머리를 받았습니다"; fi
+ok "취약점을 묻는 요청에도 Authorization 머리가 없음"
 
 printf '\nE2E 통과 (확인 %s개)\n' "$pass_count"

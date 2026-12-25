@@ -183,7 +183,7 @@ fn put_ids(net: &mut Net, package: &Package, ids: &[String]) {
     }
 }
 
-// 질의 하나의 답입니다. dropped와 odd는 ask_vulns만 읽습니다.
+// 질의 하나의 답입니다. dropped와 odd는 ask_vulns와 ask_strict만 읽습니다.
 #[derive(Debug, PartialEq)]
 struct Answered {
     // 모양이 맞는 취약점 id입니다.
@@ -680,13 +680,124 @@ fn fetch_own_detail(net: &mut Net, id: &str) -> Option<serde_json::Value> {
     None
 }
 
+// 엄격한 조회가 버전 하나에 주는 답입니다. 올리기(3일 대기의 예외와 악성 거름)가 씁니다.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Strict {
+    // 끝까지 읽음. 거둬들인 권고를 뺀 묶음입니다. (없으면 빈 목록)
+    Read(Vec<VulnGroup>),
+    // 읽지 못함. 하나라도 빠졌거나 모양이 다르면 이것입니다.
+    Unread,
+}
+
+// 열쇠마다 취약점을 물어 같은 길이, 같은 차례로 답합니다. 일부만 읽은 답은 없고, 읽지 못했으면 Unread입니다.
+// ask_vulns와 달리 이번 실행에서 망으로 받은 것만 씁니다. 조회 캐시는 읽지도 쓰지도 지우지도 않습니다.
+// (캐시에는 어느 서버의 답인지가 없어, 주소가 기본값이 아니던 때의 본문이 섞일 수 있습니다)
+// 인증을 붙이지 않는 받기(post, fetch_fresh)만 부릅니다.
+// 비공개 이름(묻지 않을 열쇠)은 여기서 가리지 않습니다. 부르는 쪽이 걸러서 넘깁니다.
+// 읽었는지는 받은 값으로만 가립니다. 404는 조회 기록(statuses)에 성공으로 남기 때문입니다.
+pub fn ask_strict(net: &mut Net, keys: &[PackageKey]) -> Vec<Strict> {
+    let mut answers = Vec::new();
+    for chunk in keys.chunks(BATCH_SIZE) {
+        match strict_ids(net, chunk) {
+            Some(per_key) => {
+                for (key, ids) in chunk.iter().zip(per_key) {
+                    answers.push(strict_answer(net, key, &ids));
+                }
+            }
+            None => answers.extend(chunk.iter().map(|_| Strict::Unread)),
+        }
+    }
+    answers
+}
+
+// 묶음 물음 하나를 보내 열쇠마다의 번호 목록을 받습니다.
+// 보내지 못했거나, 풀지 못했거나, 어느 결과든 잘렸거나 모양이 다르면 묶음 전체가 None입니다.
+fn strict_ids(net: &mut Net, chunk: &[PackageKey]) -> Option<Vec<Vec<String>>> {
+    // batch_request가 받는 꼴로 옮깁니다. 그 함수는 이름, 생태계, 버전만 읽습니다.
+    let packages: Vec<Package> = chunk
+        .iter()
+        .map(|key| Package {
+            ecosystem: key.ecosystem,
+            name: key.name.clone(),
+            version: key.version.clone(),
+            source: String::new(),
+            private: false,
+        })
+        .collect();
+    let url = format!("{}/v1/querybatch", net.sources.osv);
+    let body = batch_request(&packages.iter().collect::<Vec<_>>());
+    let text = net.post(SOURCE, &url, &body)?;
+    let results = parse_batch(&text, chunk.len())?.results;
+    let whole = results
+        .iter()
+        .all(|one| !one.truncated && !one.dropped && !one.odd);
+    whole.then(|| results.into_iter().map(|one| one.ids).collect())
+}
+
+// 버전 하나에 닿는 권고의 상세를 모두 받아 묶습니다. 하나라도 읽지 못하면 Unread입니다.
+fn strict_answer(net: &mut Net, key: &PackageKey, ids: &[String]) -> Strict {
+    let mut vulns = Vec::new();
+    let mut unread = false;
+    for id in ids {
+        match fetch_advisory(net, id) {
+            Some(Advisory::Alive(json)) => {
+                vulns.push(parse_vuln(&json, key.ecosystem, &key.name, &key.version));
+            }
+            Some(Advisory::Withdrawn) => {}
+            None => unread = true,
+        }
+    }
+    if unread {
+        Strict::Unread
+    } else {
+        Strict::Read(group_by_alias(vulns))
+    }
+}
+
+// 끝까지 읽은 권고의 상세입니다.
+enum Advisory {
+    Alive(serde_json::Value),
+    // 거둬들인 권고입니다. 없는 것으로 칩니다.
+    Withdrawn,
+}
+
+// 권고의 상세를 이번 실행에서 받아 읽습니다. 받지 못했거나, 객체가 아니거나, id가 물은 번호와 다르거나,
+// aliases의 모양이 다르거나, withdrawn을 때로 읽지 못하면 None입니다. 거둬들임으로 잘못 읽으면 깨끗해 보이므로 모르는 꼴은 읽지 못한 것입니다.
+// 같은 번호를 다시 물으면 fetch_fresh가 요청 없이 앞의 답을 줍니다. 여기의 열쇠는 그 기억의 이름이고 캐시와는 상관없습니다.
+fn fetch_advisory(net: &mut Net, id: &str) -> Option<Advisory> {
+    let url = format!("{}/v1/vulns/{id}", net.sources.osv);
+    let body = net.fetch_fresh(SOURCE, &format!("osv/v/{id}"), &url)?;
+    let json: serde_json::Value = serde_json::from_str(&body).ok()?;
+    // 객체가 아니면 ["id"]가 null이라 여기서 함께 걸립니다.
+    if json["id"].as_str() != Some(id) {
+        return None;
+    }
+    // parse_vuln은 글자가 아닌 별칭을 말없이 버립니다. 버린 것이 KEV에 오른 번호일 수 있어 여기서 먼저 봅니다.
+    // 칸이 없어도 null입니다. (아래의 withdrawn도 같습니다)
+    let aliases = &json["aliases"];
+    let whole = aliases
+        .as_array()
+        .is_some_and(|list| list.iter().all(|one| one.is_string()));
+    if !aliases.is_null() && !whole {
+        return None;
+    }
+    if json["withdrawn"].is_null() {
+        return Some(Advisory::Alive(json));
+    }
+    let at = json["withdrawn"].as_str()?;
+    chrono::DateTime::parse_from_rfc3339(at).ok()?;
+    Some(Advisory::Withdrawn)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Sources;
+    use crate::lookup::priority::kev_strict;
     use crate::net::LookupStatus;
     use crate::net::cache::Cache;
     use crate::net::http::Http;
+    use crate::net::token;
     use chrono::{TimeZone, Utc};
     use mockito::Matcher;
     use serde_json::json;
@@ -2385,6 +2496,573 @@ mod tests {
         ] {
             assert_eq!(answer.groups(), groups, "{answer:?}");
             assert_eq!(answer.missed(), missed, "{answer:?}");
+        }
+    }
+
+    fn tool(version: &str) -> PackageKey {
+        PackageKey {
+            ecosystem: Ecosystem::Npm,
+            name: "demo-tool".into(),
+            version: version.into(),
+        }
+    }
+
+    const M1: &str = "2026-11-01T00:00:00.000000Z";
+
+    // 폴더 아래 모든 파일의 (폴더에서 본 길, 글)을 길의 차례로 모은다(.json과 .at 모두). 캐시 폴더의 앞뒤를 견주는 데 쓴다.
+    fn files_of(dir: &std::path::Path) -> Vec<(std::path::PathBuf, String)> {
+        let mut files = Vec::new();
+        let mut folders = vec![dir.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    files.push((path.strip_prefix(dir).unwrap().to_path_buf(), text));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    // 결과마다 (번호, modified)들을 적은 묶음 답
+    fn strict_batch(per_version: &[&[(&str, &str)]]) -> String {
+        let results: Vec<_> = per_version
+            .iter()
+            .map(|hits| {
+                let vulns: Vec<_> = hits
+                    .iter()
+                    .map(|(id, m)| json!({"id": id, "modified": m}))
+                    .collect();
+                json!({"vulns": vulns})
+            })
+            .collect();
+        json!({"results": results}).to_string()
+    }
+
+    // demo_detail에 modified(와 더할 칸)를 넣은 상세
+    fn strict_detail(
+        id: &str,
+        severity: &str,
+        fixed: &str,
+        modified: &str,
+        more: serde_json::Value,
+    ) -> String {
+        let mut detail: serde_json::Value =
+            serde_json::from_str(&demo_detail(id, severity, "demo-tool", fixed)).unwrap();
+        detail["modified"] = json!(modified);
+        for (key, value) in more.as_object().into_iter().flatten() {
+            detail[key] = value.clone();
+        }
+        detail.to_string()
+    }
+
+    // 표의 바탕: 버전마다 차례대로 답한다. 묻는 몸은 알리기 쪽과 같은 꼴이다.
+    // 묶음 답의 항목에 modified가 없어도 같은 답이다(항목에서 읽는 것은 id뿐이고 상세는 늘 받는다).
+    #[test]
+    fn strict_reads_the_groups_of_each_version_in_order() {
+        for body in [
+            strict_batch(&[&[("GHSA-demo-0001", M1)], &[]]),
+            r#"{"results":[{"vulns":[{"id":"GHSA-demo-0001"}]},{"vulns":[]}]}"#.to_string(),
+        ] {
+            let mut server = mockito::Server::new();
+            let batch = server
+                .mock("POST", "/v1/querybatch")
+                .match_body(Matcher::Json(json!({"queries": [
+                    {"package": {"name": "demo-tool", "ecosystem": "npm"}, "version": "3.1.0"},
+                    {"package": {"name": "demo-tool", "ecosystem": "npm"}, "version": "3.1.1"},
+                ]})))
+                .with_body(&body)
+                .expect(1)
+                .create();
+            let detail = server
+                .mock("GET", "/v1/vulns/GHSA-demo-0001")
+                .with_body(strict_detail(
+                    "GHSA-demo-0001",
+                    "HIGH",
+                    "3.1.1",
+                    M1,
+                    json!({}),
+                ))
+                .expect(1)
+                .create();
+            let fx = fixture(&server, t0());
+            let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+            assert_eq!(
+                ask_strict(&mut net, &[tool("3.1.0"), tool("3.1.1")]),
+                [
+                    Strict::Read(vec![demo_group(
+                        "GHSA-demo-0001",
+                        VulnSeverity::High,
+                        Some("3.1.1")
+                    )]),
+                    Strict::Read(vec![]),
+                ],
+                "{body}"
+            );
+            batch.assert();
+            detail.assert();
+        }
+    }
+
+    // 같은 번호가 여러 버전에 닿아도 상세 요청은 한 번이고, 받지 못한 것도 다시 묻지 않는다.
+    #[test]
+    fn strict_fetches_a_shared_detail_once() {
+        let good = strict_detail("GHSA-demo-0001", "HIGH", "3.2.2", M1, json!({}));
+        let group = demo_group("GHSA-demo-0001", VulnSeverity::High, Some("3.2.2"));
+        for (status, answer) in [
+            (200, Strict::Read(vec![group])),
+            (500, Strict::Unread),
+            // 404도 받지 못한 것이다(조회 기록에는 성공으로 적히므로 돌려준 값으로 가린다).
+            (404, Strict::Unread),
+        ] {
+            let mut server = mockito::Server::new();
+            let hit: &[(&str, &str)] = &[("GHSA-demo-0001", M1)];
+            server
+                .mock("POST", "/v1/querybatch")
+                .with_body(strict_batch(&[hit, hit]))
+                .create();
+            let detail = server
+                .mock("GET", "/v1/vulns/GHSA-demo-0001")
+                .with_status(status)
+                .with_body(&good)
+                .expect(1)
+                .create();
+            let fx = fixture(&server, t0());
+            let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+            assert_eq!(
+                ask_strict(&mut net, &[tool("3.1.0"), tool("3.2.0")]),
+                [answer.clone(), answer],
+                "{status}"
+            );
+            detail.assert();
+        }
+    }
+
+    // 표 1: 묶음 물음을 보내지 못함·오류·건너뜀 → 물은 버전 모두 읽지 못함
+    #[test]
+    fn an_unsent_or_failed_batch_makes_every_asked_version_unread() {
+        let keys = [tool("3.1.0"), tool("3.2.0")];
+        let unread = [Strict::Unread, Strict::Unread];
+
+        // 500
+        let mut server = mockito::Server::new();
+        let failed = server
+            .mock("POST", "/v1/querybatch")
+            .with_status(500)
+            .expect(1)
+            .create();
+        let fx = fixture(&server, t0());
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        assert_eq!(ask_strict(&mut net, &keys), unread);
+        failed.assert();
+
+        // 닫힌 포트
+        let mut fx = fixture(&server, t0());
+        fx.sources.osv = "http://127.0.0.1:9".into();
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        assert_eq!(ask_strict(&mut net, &keys), unread);
+
+        // 지난 시한, 오프라인: 요청이 나가지 않는다.
+        let mut server = mockito::Server::new();
+        let idle = server
+            .mock("POST", "/v1/querybatch")
+            .with_body(strict_batch(&[&[], &[]]))
+            .expect(0)
+            .create();
+        let fx = fixture(&server, t0());
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        net.deadline = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert_eq!(ask_strict(&mut net, &keys), unread);
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, true, t0());
+        assert_eq!(ask_strict(&mut net, &keys), unread);
+        idle.assert();
+    }
+
+    // 표 2: 답이 잘림·모양이 다른 번호가 섞임·수가 맞지 않음 → 물은 버전 모두 읽지 못함
+    #[test]
+    fn a_cut_or_odd_answer_makes_every_asked_version_unread() {
+        // 첫 결과의 번호는 멀쩡하다. 묶음을 통째로 버리지 않는 구현이면 그 상세를 물으러 간다.
+        let whole = json!({"vulns": [{"id": "GHSA-demo-0001", "modified": M1}]});
+        let two = |second: serde_json::Value| json!({"results": [whole, second]}).to_string();
+        for (name, body) in [
+            ("잘림", two(json!({"vulns": [], "next_page_token": "t"}))),
+            ("번호가 글자가 아님", two(json!({"vulns": [{"id": 7}]}))),
+            ("결과가 하나뿐", json!({"results": [whole]}).to_string()),
+            ("풀 수 없는 몸", "oops".to_string()),
+            ("vulns가 null", two(json!({"vulns": null}))),
+            ("결과가 객체가 아님", two(json!(7))),
+        ] {
+            let mut server = mockito::Server::new();
+            let batch = server
+                .mock("POST", "/v1/querybatch")
+                .with_body(body)
+                .expect(1)
+                .create();
+            let detail = server
+                .mock("GET", Matcher::Regex("^/v1/vulns/".into()))
+                .expect(0)
+                .create();
+            let fx = fixture(&server, t0());
+            let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+            assert_eq!(
+                ask_strict(&mut net, &[tool("3.1.0"), tool("3.2.0")]),
+                [Strict::Unread, Strict::Unread],
+                "{name}"
+            );
+            batch.assert();
+            detail.assert();
+        }
+    }
+
+    // 표 3: 상세를 받지 못함 → 그 권고가 닿는 버전만 읽지 못함
+    #[test]
+    fn a_detail_that_cannot_be_fetched_makes_only_its_versions_unread() {
+        let mut server = mockito::Server::new();
+        server
+            .mock("POST", "/v1/querybatch")
+            .with_body(strict_batch(&[
+                &[("GHSA-demo-0001", M1)],
+                &[("GHSA-demo-0002", M1)],
+            ]))
+            .create();
+        server
+            .mock("GET", "/v1/vulns/GHSA-demo-0001")
+            .with_status(500)
+            .create();
+        server
+            .mock("GET", "/v1/vulns/GHSA-demo-0002")
+            .with_body(strict_detail(
+                "GHSA-demo-0002",
+                "HIGH",
+                "3.2.2",
+                M1,
+                json!({}),
+            ))
+            .create();
+        let fx = fixture(&server, t0());
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        assert_eq!(
+            ask_strict(&mut net, &[tool("3.1.0"), tool("3.2.0")]),
+            [
+                Strict::Unread,
+                Strict::Read(vec![demo_group(
+                    "GHSA-demo-0002",
+                    VulnSeverity::High,
+                    Some("3.2.2")
+                )]),
+            ]
+        );
+    }
+
+    // 한 버전에 닿는 권고 둘 가운데 하나만 읽히면, 읽은 것이 높음 등급이어도 그 버전은 읽지 못한 것이다.
+    #[test]
+    fn one_unread_detail_beside_a_read_one_makes_the_version_unread() {
+        for (read, lost) in [
+            ("GHSA-demo-0001", "GHSA-demo-0002"),
+            ("GHSA-demo-0002", "GHSA-demo-0001"),
+        ] {
+            let mut server = mockito::Server::new();
+            server
+                .mock("POST", "/v1/querybatch")
+                .with_body(strict_batch(&[&[
+                    ("GHSA-demo-0001", M1),
+                    ("GHSA-demo-0002", M1),
+                ]]))
+                .create();
+            let good = server
+                .mock("GET", format!("/v1/vulns/{read}").as_str())
+                .with_body(strict_detail(read, "HIGH", "3.1.1", M1, json!({})))
+                .expect(1)
+                .create();
+            server
+                .mock("GET", format!("/v1/vulns/{lost}").as_str())
+                .with_status(500)
+                .create();
+            let fx = fixture(&server, t0());
+            let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+            assert_eq!(
+                ask_strict(&mut net, &[tool("3.1.0")]),
+                [Strict::Unread],
+                "{lost}"
+            );
+            good.assert();
+        }
+    }
+
+    // 표 4와 Review Focus 3: 캐시의 상세는 쓰지 않는다(캐시에는 어느 서버의 답인지가 없다). 늘 이번 실행에서 받는다.
+    #[test]
+    fn a_cached_detail_never_feeds_the_strict_answer() {
+        // 앞날의 modified가 적힌 캐시에서도 GET이 나간다(견줘서 "새 것"으로 믿는 길이 없다).
+        for cached_at in ["2026-10-01T00:00:00Z", M1, "2099-01-01T00:00:00Z"] {
+            let cached = strict_detail("GHSA-demo-0001", "HIGH", "3.1.1", cached_at, json!({}));
+            let live = strict_detail("GHSA-demo-0001", "LOW", "3.1.2", M1, json!({}));
+            let group = demo_group("GHSA-demo-0001", VulnSeverity::Low, Some("3.1.2"));
+            for (status, answer) in [
+                // 답은 망의 것이다.
+                (200, Strict::Read(vec![group])),
+                // 받지 못해도 캐시의 본문으로 돌아가지 않는다.
+                (500, Strict::Unread),
+            ] {
+                let mut server = mockito::Server::new();
+                server
+                    .mock("POST", "/v1/querybatch")
+                    .with_body(strict_batch(&[&[("GHSA-demo-0001", M1)]]))
+                    .create();
+                let detail = server
+                    .mock("GET", "/v1/vulns/GHSA-demo-0001")
+                    .with_status(status)
+                    .with_body(&live)
+                    .expect(1)
+                    .create();
+                let fx = fixture(&server, t0());
+                fx.cache.put(DETAIL_KEY, &cached).unwrap();
+                let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+                assert_eq!(
+                    ask_strict(&mut net, &[tool("3.1.0")]),
+                    [answer],
+                    "{cached_at} {status}"
+                );
+                detail.assert();
+                // 쓰지도 지우지도 않는다.
+                assert_eq!(fx.cache.get_any_age(DETAIL_KEY), Some(cached.clone()));
+            }
+        }
+    }
+
+    // 묶음 답이 GHSA-demo-0001 하나이고 그 상세가 detail인 서버에 3.1.0을 물은 답과, 끝난 뒤 캐시에 있는 상세입니다.
+    fn strict_with_detail(detail: &str) -> (Vec<Strict>, Option<String>) {
+        let mut server = mockito::Server::new();
+        server
+            .mock("POST", "/v1/querybatch")
+            .with_body(strict_batch(&[&[("GHSA-demo-0001", M1)]]))
+            .create();
+        server
+            .mock("GET", "/v1/vulns/GHSA-demo-0001")
+            .with_body(detail)
+            .create();
+        let fx = fixture(&server, t0());
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        let answers = ask_strict(&mut net, &[tool("3.1.0")]);
+        (answers, fx.cache.get_any_age(DETAIL_KEY))
+    }
+
+    // 표 5: withdrawn → 읽어서 없는 것으로 침
+    #[test]
+    fn a_withdrawn_advisory_is_read_as_absent() {
+        let group = demo_group("GHSA-demo-0001", VulnSeverity::High, Some("3.1.1"));
+        for (withdrawn, answer) in [
+            (json!("2026-11-02T00:00:00Z"), Strict::Read(vec![])),
+            (json!(null), Strict::Read(vec![group])),
+            // 때로 읽히지 않는 값은 거둬들임으로도 살아 있음으로도 보지 않는다.
+            (json!(true), Strict::Unread),
+            (json!("곧"), Strict::Unread),
+        ] {
+            let more = json!({"withdrawn": withdrawn});
+            let detail = strict_detail("GHSA-demo-0001", "HIGH", "3.1.1", M1, more);
+            assert_eq!(strict_with_detail(&detail).0, [answer], "{withdrawn}");
+        }
+    }
+
+    #[test]
+    fn a_detail_with_another_id_or_a_broken_body_is_unread_and_leaves_no_cache() {
+        let other = strict_detail("GHSA-demo-9999", "HIGH", "3.1.1", M1, json!({}));
+        for detail in [other.as_str(), "[]", "oops"] {
+            // 받은 것을 캐시에 적은 적이 없다.
+            assert_eq!(
+                strict_with_detail(detail),
+                (vec![Strict::Unread], None),
+                "{detail}"
+            );
+        }
+    }
+
+    // 별칭을 다 읽지 못하면 KEV와 견줄 번호가 빠져 깨끗해 보일 수 있다. 모양이 다르면 읽지 못한 것이다.
+    #[test]
+    fn a_detail_with_odd_aliases_is_unread() {
+        let group = demo_group("GHSA-demo-0001", VulnSeverity::High, Some("3.1.1"));
+        let named = VulnGroup {
+            display_id: "CVE-2099-0001".into(),
+            cves: vec!["CVE-2099-0001".into()],
+            ..group.clone()
+        };
+        for (more, answer) in [
+            (json!({"aliases": "CVE-2099-0001"}), Strict::Unread),
+            (json!({"aliases": ["CVE-2099-0001", 7]}), Strict::Unread),
+            (json!({"aliases": {}}), Strict::Unread),
+            // 칸이 없거나 null이거나 글자의 배열이면 읽은 것이다.
+            (json!({}), Strict::Read(vec![group.clone()])),
+            (json!({"aliases": null}), Strict::Read(vec![group.clone()])),
+            (json!({"aliases": []}), Strict::Read(vec![group])),
+            (
+                json!({"aliases": ["CVE-2099-0001"]}),
+                Strict::Read(vec![named]),
+            ),
+        ] {
+            let detail = strict_detail("GHSA-demo-0001", "HIGH", "3.1.1", M1, more.clone());
+            assert_eq!(strict_with_detail(&detail).0, [answer], "{more}");
+        }
+    }
+
+    // 인증 머리는 어디에도 실리지 않고, 알리기 쪽의 번호 캐시는 읽지도 쓰지도 않는다.
+    #[test]
+    fn strict_sends_no_login_and_keeps_away_from_the_notice_cache() {
+        let mut server = mockito::Server::new();
+        let batch = server
+            .mock("POST", "/v1/querybatch")
+            .match_header("authorization", Matcher::Missing)
+            .with_body(strict_batch(&[&[("GHSA-demo-0001", M1)]]))
+            .expect(1)
+            .create();
+        let detail = server
+            .mock("GET", "/v1/vulns/GHSA-demo-0001")
+            .match_header("authorization", Matcher::Missing)
+            .with_body(strict_detail(
+                "GHSA-demo-0001",
+                "HIGH",
+                "3.1.1",
+                M1,
+                json!({}),
+            ))
+            .expect(1)
+            .create();
+        let fx = fixture(&server, t0());
+        let http = Http::with_token_at(token::demo_token("demo-token-1"), &server.url()).unwrap();
+        let key = "osv/q/npm/demo-tool@3.1.0";
+        fx.cache.put(key, "[]").unwrap();
+        let mut net = Net::new(&http, &fx.cache, &fx.sources, false, t0());
+        assert_eq!(
+            ask_strict(&mut net, &[tool("3.1.0")]),
+            [Strict::Read(vec![demo_group(
+                "GHSA-demo-0001",
+                VulnSeverity::High,
+                Some("3.1.1")
+            )])]
+        );
+        batch.assert();
+        detail.assert();
+        assert_eq!(fx.cache.get_any_age(key).as_deref(), Some("[]"));
+        assert!(net.osv_modified.is_empty());
+    }
+
+    #[test]
+    fn no_keys_ask_nothing_and_many_keys_are_asked_in_chunks() {
+        let mut server = mockito::Server::new();
+        let idle = server.mock("POST", "/v1/querybatch").expect(0).create();
+        let fx = fixture(&server, t0());
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        assert_eq!(ask_strict(&mut net, &[]), []);
+        idle.assert();
+
+        let mut server = mockito::Server::new();
+        let batch = server
+            .mock("POST", "/v1/querybatch")
+            .with_body_from_request(|request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(request.body().unwrap()).unwrap();
+                match body["queries"].as_array().unwrap().len() {
+                    500 => json!({"results": vec![json!({}); 500]})
+                        .to_string()
+                        .into_bytes(),
+                    _ => b"oops".to_vec(),
+                }
+            })
+            .expect(2)
+            .create();
+        let fx = fixture(&server, t0());
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        let keys: Vec<PackageKey> = (0..=500).map(|i| tool(&format!("3.0.{i}"))).collect();
+        let answers = ask_strict(&mut net, &keys);
+        batch.assert();
+        let mut expected = vec![Strict::Read(vec![]); 500];
+        expected.push(Strict::Unread);
+        assert_eq!(answers, expected);
+    }
+
+    // 알리기 쪽이 쓰는 캐시는 엄격한 조회 때문에 한 글자도 달라지지 않는다: 돌린 앞뒤로 캐시 폴더의 파일과 그 글이 같다.
+    #[test]
+    fn the_strict_lookups_leave_the_cache_folder_as_it_was() {
+        let mut server = mockito::Server::new();
+        let fx = fixture(&server, t0());
+        let sources = Sources {
+            kev: format!("{}/kev.json", server.url()),
+            ..fx.sources.clone()
+        };
+        fx.cache.put("osv/q/npm/demo-tool@3.1.0", "[]").unwrap();
+        let old = strict_detail("GHSA-demo-0001", "LOW", "3.1.2", M1, json!({}));
+        fx.cache.put(DETAIL_KEY, &old).unwrap();
+        let old_kev = r#"{"vulnerabilities":[{"cveID":"CVE-2099-0009"}]}"#;
+        fx.cache.put("kev/catalog", old_kev).unwrap();
+        let before = files_of(fx._dir.path());
+        assert_eq!(before.len(), 6);
+        // 조회는 한 시간 뒤에 돈다. 같은 글을 다시 적어도 .at의 때가 달라져 드러난다.
+        let hour = t0() + chrono::Duration::hours(1);
+        let cache = cache_at(&fx, hour);
+
+        // (가) 모두 받는다. 0001은 캐시에 있는 번호, 0002는 없는 번호다.
+        server
+            .mock("POST", "/v1/querybatch")
+            .with_body(strict_batch(&[&[
+                ("GHSA-demo-0001", M1),
+                ("GHSA-demo-0002", M1),
+            ]]))
+            .create();
+        let details = ["GHSA-demo-0001", "GHSA-demo-0002"].map(|id| {
+            server
+                .mock("GET", format!("/v1/vulns/{id}").as_str())
+                .with_body(strict_detail(id, "HIGH", "3.1.1", M1, json!({})))
+                .expect(1)
+                .create()
+        });
+        let kev = server
+            .mock("GET", "/kev.json")
+            .with_body(r#"{"vulnerabilities":[{"cveID":"CVE-2099-0001"}]}"#)
+            .expect(1)
+            .create();
+        let mut net = Net::new(&fx.http, &cache, &sources, false, hour);
+        let group = |id| demo_group(id, VulnSeverity::High, Some("3.1.1"));
+        assert_eq!(
+            ask_strict(&mut net, &[tool("3.1.0")]),
+            [Strict::Read(vec![
+                group("GHSA-demo-0001"),
+                group("GHSA-demo-0002")
+            ])]
+        );
+        assert_eq!(
+            kev_strict(&mut net),
+            Some(HashSet::from(["CVE-2099-0001".to_string()]))
+        );
+        assert_eq!(files_of(fx._dir.path()), before);
+        for mock in details.iter().chain([&kev]) {
+            mock.assert();
+            mock.remove();
+        }
+
+        // (나) 받지 못한다. 깨진 본문은 캐시에 있는 번호에 준다(그 열쇠를 지우는 구현이 드러난다).
+        let broken = server
+            .mock("GET", "/v1/vulns/GHSA-demo-0001")
+            .with_body("[]")
+            .expect(1)
+            .create();
+        let failed = server
+            .mock("GET", "/v1/vulns/GHSA-demo-0002")
+            .with_status(500)
+            .expect(1)
+            .create();
+        let odd_kev = server
+            .mock("GET", "/kev.json")
+            .with_body("oops")
+            .expect(1)
+            .create();
+        let mut net = Net::new(&fx.http, &cache, &sources, false, hour);
+        assert_eq!(ask_strict(&mut net, &[tool("3.1.0")]), [Strict::Unread]);
+        assert_eq!(kev_strict(&mut net), None);
+        assert_eq!(files_of(fx._dir.path()), before);
+        for mock in [broken, failed, odd_kev] {
+            mock.assert();
         }
     }
 }

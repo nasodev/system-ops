@@ -276,7 +276,7 @@ mod tests {
     use crate::check::check_running;
     use crate::devices::MarkState;
     use crate::report::DeviceReason;
-    use crate::update::line::{Blocked, Failure, Line, Skip, What};
+    use crate::update::line::{Blocked, Failure, Line, Note, Skip, What};
     use crate::update::testing::{Rig, item_at};
 
     const RELEASES: &str = r#"[{"tag_name":"v2.1.98","published_at":"2026-12-13T00:00:00Z","prerelease":false,"draft":false}]"#;
@@ -571,7 +571,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             json_of(&bytes),
-            json!({ "branch": "done", "text": "2.1.97 → 2.1.98 올림" })
+            json!({ "branch": "done", "text": "2.1.97 → 2.1.98 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)" })
         );
         assert_eq!(installs(&rig), 1);
     }
@@ -840,7 +840,7 @@ mod tests {
             (status, json_of(&bytes), installs(&rig)),
             (
                 StatusCode::OK,
-                json!({ "branch": "done", "text": "2.1.97 → 2.1.98 올림" }),
+                json!({ "branch": "done", "text": "2.1.97 → 2.1.98 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)" }),
                 1
             )
         );
@@ -872,6 +872,7 @@ mod tests {
             to: "2.1.98".into(),
             started: chrono::Utc::now(),
             end: Some(End::Failed),
+            exception: false,
         };
         attempts::change(&rig.data_dir(), std::time::Duration::ZERO, |all| {
             all.push(resting)
@@ -883,7 +884,7 @@ mod tests {
             (status, json_of(&bytes), installs(&rig)),
             (
                 StatusCode::OK,
-                json!({ "branch": "done", "text": "2.1.97 → 2.1.98 올림" }),
+                json!({ "branch": "done", "text": "2.1.97 → 2.1.98 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)" }),
                 1
             )
         );
@@ -985,7 +986,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             json_of(&bytes),
-            json!({ "branch": "done", "text": "2.1.97 → 2.1.98 올림" })
+            json!({ "branch": "done", "text": "2.1.97 → 2.1.98 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)" })
         );
         assert_eq!(installs(&rig), 1);
         assert!(rig.ssh_calls().is_empty());
@@ -1232,7 +1233,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             json_of(&bytes),
-            json!({ "branch": "done", "text": "2.1.97 → 2.1.98 올림" })
+            json!({ "branch": "done", "text": "2.1.97 → 2.1.98 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)" })
         );
     }
 
@@ -1252,6 +1253,7 @@ mod tests {
             device: "demo-book".into(),
             name: Some("claude".into()),
             what,
+            note: Note::default(),
         }
     }
 
@@ -1260,6 +1262,7 @@ mod tests {
             device: "demo-mini".into(),
             name: None,
             what,
+            note: Note::default(),
         }
     }
 
@@ -1642,7 +1645,7 @@ mod tests {
         assert!(text.starts_with(' '));
         assert_eq!(
             text.trim_start_matches(' '),
-            r#"{"branch":"done","text":"2.1.97 → 2.1.98 올림"}"#
+            r#"{"branch":"done","text":"2.1.97 → 2.1.98 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)"}"#
         );
         soon(server).await.unwrap().unwrap();
     }
@@ -1676,7 +1679,10 @@ mod tests {
         let Ok(Some(answer)) = run(job, || ()) else {
             panic!("줄 하나로 답하지 않았습니다");
         };
-        assert_eq!(answer.text, "2.1.97 → 2.1.98 올림");
+        assert_eq!(
+            answer.text,
+            "2.1.97 → 2.1.98 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)"
+        );
         signed.assert();
     }
 }

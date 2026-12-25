@@ -2,6 +2,8 @@ pub mod able;
 pub mod attempts;
 pub mod choose;
 pub mod dates;
+pub mod exception;
+pub mod facts;
 pub mod line;
 pub mod log;
 pub mod pick;
@@ -11,12 +13,14 @@ pub mod testing;
 pub mod trim;
 pub mod version;
 
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::path::Path;
 
 use chrono::{DateTime, Utc};
 
 use crate::check::private_patterns;
+use crate::collect::lockfile::PackageKey;
 use crate::config::{Config, DeviceEntry, ItemKind, Loaded, Way};
 use crate::flock;
 use crate::net::Net;
@@ -29,13 +33,15 @@ use crate::reach::{
     DeviceAnswer, DeviceAsks, DeviceRead, Edge, ProgramAsk, ProgramOutcome, RawRow, Target,
     read_device_raw,
 };
+use crate::report::ProgramProblem;
 use crate::rules::program::{ProgramSource, ProgramSources};
 use attempts::{Attempt, End, Unreadable};
-use choose::{Choice, Go, Seen, choose};
+use choose::{Asks, Choice, FactsAsk, Go, Rule, Seen, choose};
 use dates::{Dates, DatesProblem};
-use line::{Blocked, Failure, Line, NONE_ALLOWED, Skip, What, exit_code, notify_count};
+use facts::Lookups;
+use line::{Blocked, Failure, Line, NONE_ALLOWED, Note, Skip, What, exit_code, notify_count};
 use target::{Aim, Selected};
-use version::{AfterCheck, Candidate, Exact3, check_after};
+use version::{AfterCheck, Candidate, Exact3, Optional, check_after};
 
 /// 무엇을 올릴지. 직접 시킨 꼴은 그 장비의 그 항목 하나, 의견대로는 의견이 `올려도 됨`인 프로그램 항목이다.
 /// 장비가 `None`이면 직접 시킨 꼴은 이 장비, 의견대로는 모든 장비다.
@@ -176,6 +182,14 @@ pub struct Started<'a> {
 /// 나머지 걸음이 쓰는 조회, nonce, 시간. `finish`가 이 부름 안에서 새로 짓고, 시험은 바꿔 넣는다.
 pub(crate) struct Parts<'p> {
     pub dates: &'p mut dyn FnMut(&ProgramSource) -> Result<Vec<Candidate>, DatesProblem>,
+    /// 보안 조회: 열쇠마다의 사실.
+    pub facts: &'p mut FactsAsk<'p>,
+    /// 그 곳의 그 버전에 선택 꾸러미가 있는가. 이미 읽은 나온 날의 문서로 답한다.
+    pub optional: &'p mut dyn FnMut(&ProgramSource, Exact3) -> Optional,
+    /// 그 장비에서 그 꾸러미 폴더의 올리기가 쓸 npm의 판.
+    pub npm: &'p mut dyn FnMut(&Target, &str) -> Option<Exact3>,
+    /// 취약점 조회의 두 주소가 기본값이라 3일 대기의 보안 예외를 따져도 되는가.
+    pub trusted: bool,
     pub nonce: &'p mut dyn FnMut() -> anyhow::Result<String>,
     pub limits: UpdateLimits,
 }
@@ -241,12 +255,25 @@ impl Started<'_> {
         let cache = Cache::new(self.env.data_dir.join("cache"), now);
         let sources = self.cfg.sources.normalized();
         let mut net = Net::new(&http, &cache, &sources, false, now);
-        let mut dates = Dates::new(&mut net);
-        let mut ask = |source: &ProgramSource| dates.of(source);
+        // 나온 날의 물음과 선택 꾸러미의 물음이 조회 하나를 함께 쓴다. 두 물음은 겹쳐 불리지 않는다.
+        let dates = RefCell::new(Dates::new(&mut net));
+        let mut ask = |source: &ProgramSource| dates.borrow_mut().of(source);
+        let mut optional =
+            |source: &ProgramSource, version: Exact3| dates.borrow().optional_of(source, version);
+        let edge = self.env.edge;
+        let mut npm = |target: &Target, prefix: &str| npm_version_of(target, prefix, edge);
+        // 보안 조회는 자기만의 Net으로 한다: 위의 것은 Dates가 쥐고 있고, 보안 조회는 제 Net의 시한을 바꾼다.
+        let mut vuln_net = Net::new(&http, &cache, &sources, false, now);
+        let mut lookups = Lookups::new(&mut vuln_net, facts::CAP, std::time::Instant::now);
+        let mut facts = |keys: &[PackageKey], grade: bool| lookups.facts(keys, grade);
         let mut nonce =
             || new_nonce().map_err(|e| anyhow::anyhow!("올리는 글을 만들지 못했습니다: {e}"));
         self.finish_with(Parts {
             dates: &mut ask,
+            facts: &mut facts,
+            optional: &mut optional,
+            npm: &mut npm,
+            trusted: sources.vuln_sources_are_default(),
             nonce: &mut nonce,
             limits: UpdateLimits::default(),
         })
@@ -272,24 +299,24 @@ impl Started<'_> {
                 continue;
             }
             let mut slots: Vec<Option<What>> = vec![None; aims.len()];
-            let turn = self.device_turn(
-                device,
-                &aims,
-                &mut parts,
-                &patterns,
-                &mut slots,
-                &mut out.sent,
-            );
+            let mut notes = vec![Note::default(); aims.len()];
+            let turn = Turn {
+                slots: &mut slots,
+                notes: &mut notes,
+                sent: &mut out.sent,
+            };
+            let turn = self.device_turn(device, &aims, &mut parts, &patterns, turn);
             let (tail, error) = match turn {
                 Ok(tail) => (tail, None),
                 Err(error) => (None, Some(error)),
             };
-            for (aim, what) in aims.iter().zip(slots) {
+            for ((aim, what), note) in aims.iter().zip(slots).zip(notes) {
                 if let Some(what) = what {
                     out.lines.push(Line {
                         device: device.name.clone(),
                         name: Some(aim.name.clone()),
                         what,
+                        note,
                     });
                 }
             }
@@ -298,6 +325,7 @@ impl Started<'_> {
                     device: device.name.clone(),
                     name: None,
                     what,
+                    note: Note::default(),
                 });
             }
             if error.is_some() {
@@ -321,16 +349,16 @@ impl Started<'_> {
     }
 
     // 장비 하나: 거절 → 읽기 → 고르기 → (보낼 것이 있을 때만) 설정 다시 읽기 → 보내기.
-    // 항목의 줄은 slots(aims와 같은 차례)에 채우고, 장비 줄이 있으면 돌려준다. 오류는 nonce를 만들지 못한 것뿐이다.
+    // 항목의 줄과 고를 때의 꼬리는 turn에 채우고, 장비 줄이 있으면 돌려준다. 오류는 nonce를 만들지 못한 것뿐이다.
     fn device_turn(
         &self,
         device: &DeviceEntry,
         aims: &[&Aim],
         parts: &mut Parts<'_>,
         patterns: &[String],
-        slots: &mut [Option<What>],
-        sent: &mut bool,
+        turn: Turn<'_>,
     ) -> anyhow::Result<Option<What>> {
+        let Turn { slots, notes, sent } = turn;
         let (cfg, req) = (&self.cfg, &self.req);
         // 1. 접속 전의 거절. 남은 것의 자리와 명령 낱말.
         let mut left: Vec<(usize, String)> = Vec::new();
@@ -383,6 +411,13 @@ impl Started<'_> {
         let homes = homes_of(&answer);
         // 의견대로의 길만 이 설치의 시도 기록을 읽는다(직접 꼴과 화면은 열지 않는다). 이 차례에 읽은 버전으로 치운 목록이다.
         let record = (req.route == Route::Allowed).then(|| self.read_record(device, &answer, &raw));
+        // 그 항목의 시도가 쉬는 중인가. 예외의 시도와 평소의 시도는 따로 쉰다. 기록을 읽지 않는 길과 읽지 못한 기록에서는 거짓이다.
+        let resting = |name: &str, exception: bool| {
+            let list = record.as_ref().and_then(|got| got.as_ref().ok());
+            list.is_some_and(|list| {
+                attempts::resting(list, &device.name, name, exception, self.env.now).is_some()
+            })
+        };
         let mut goes: Vec<Going> = Vec::new();
         for (k, ((at, command), row)) in left.into_iter().zip(raw).enumerate() {
             let Some(program) = answer.programs.get(k) else {
@@ -396,23 +431,31 @@ impl Started<'_> {
                 real,
                 tail: row.as_ref().is_some_and(|row| row.tail),
             };
-            match choose(&seen, homes, &sources, &mut *parts.dates, self.env.now) {
+            let rule = Rule {
+                trusted: parts.trusted,
+                resting: resting(&aims[at].name, true),
+            };
+            // 장비의 npm은 이 줄을 고르는 도중에, 올리는 글을 보내기 전에 읽는다. 미리 보기에서도 읽는다.
+            let mut npm = |prefix: &str| (parts.npm)(&target, prefix);
+            let mut asks = Asks {
+                dates: &mut *parts.dates,
+                facts: &mut *parts.facts,
+                optional: &mut *parts.optional,
+                npm: &mut npm,
+            };
+            let now = self.env.now;
+            let chosen = choose(&seen, homes, &sources, patterns, &mut asks, rule, now);
+            // 줄이 무엇으로 끝나든 고를 때의 꼬리를 싣는다. 찍을지는 줄이 정한다.
+            notes[at] = chosen.note;
+            match chosen.choice {
                 Choice::Skip(skip) => slots[at] = Some(What::Skip(skip)),
                 Choice::Blocked(blocked) => slots[at] = Some(What::Blocked(blocked)),
                 // 기록을 읽을 수 없으면 아무것도 올리지 않는다.
                 Choice::Go(_) if matches!(record, Some(Err(_))) => {
                     slots[at] = Some(What::Blocked(Blocked::AttemptsUnread))
                 }
-                // 지난번에 올리지 못한 항목은 72시간 쉰다.
-                Choice::Go(_)
-                    if record
-                        .as_ref()
-                        .and_then(|got| got.as_ref().ok())
-                        .is_some_and(|list| {
-                            attempts::resting(list, &device.name, &aims[at].name, self.env.now)
-                                .is_some()
-                        }) =>
-                {
+                // 지난번에 평소 버전으로 올리지 못한 항목은 72시간 쉰다. 예외는 이 쉼에 막히지 않는다.
+                Choice::Go(ref go) if !go.exception && resting(&aims[at].name, false) => {
                     slots[at] = Some(What::Skip(Skip::Resting { hint: req.tty }))
                 }
                 Choice::Go(go) if req.dry_run => {
@@ -498,6 +541,7 @@ impl Started<'_> {
                             to: going.go.to.to_string(),
                             started: self.env.now,
                             end: None,
+                            exception: going.go.exception,
                         },
                     );
                 }
@@ -551,6 +595,7 @@ impl Started<'_> {
                         all,
                         &device.name,
                         &aims[going.at].name,
+                        going.go.exception,
                         end_after(tail.as_ref(), slots[going.at].as_ref()),
                     );
                 }
@@ -599,6 +644,67 @@ impl Started<'_> {
     }
 }
 
+/// 그 꾸러미 폴더의 올리기가 쓸 npm의 판을 지금의 읽기 글로 묻는다. 올리는 글처럼, `<P>/bin`에 쌍점이 있으면 `<P>/bin/npm`을 묻지 않는다.
+/// 장비나 판을 읽지 못하면 까닭 없이 `None`이다(예외가 닫힌다).
+fn npm_version_of(target: &Target, prefix: &str, edge: &Edge) -> Option<Exact3> {
+    let at_prefix = Some(format!("{prefix}/bin"))
+        .filter(|bin| !bin.contains(':'))
+        .map(|bin| format!("{bin}/npm"));
+    let asks = DeviceAsks {
+        programs: at_prefix
+            .iter()
+            .cloned()
+            .chain(["npm".to_string()])
+            .map(|command| ProgramAsk {
+                name: "npm".to_string(),
+                command,
+            })
+            .collect(),
+        deploy: false,
+        uplog: false,
+    };
+    let (read, raw) = read_device_raw(target, &asks, edge);
+    let DeviceRead::Read(answer) = read else {
+        return None;
+    };
+    // 답은 물은 차례로 온다. 날것이 없는 줄은 꼬리를 모르므로 붙은 것으로 친다.
+    let rows: Vec<(&ProgramOutcome, bool)> = answer
+        .programs
+        .iter()
+        .zip(&raw)
+        .map(|(program, row)| (&program.outcome, row.as_ref().is_none_or(|row| row.tail)))
+        .collect();
+    match (at_prefix, rows.as_slice()) {
+        (Some(_), [at_prefix, on_path]) => npm_answer(Some(*at_prefix), Some(*on_path)),
+        (None, [on_path]) => npm_answer(None, Some(*on_path)),
+        _ => None,
+    }
+}
+
+/// `<P>/bin/npm`의 답과 PATH의 npm의 답(읽은 줄, 버전 뒤에 꼬리가 붙었는가. 묻지 않았으면 `None`)에서 올리는 글이 쓸 npm의 판 하나를 고른다.
+/// 올리는 글이 PATH로 넘어가는 때(없음, 실행할 수 없음, 쓰지 않음)에만 PATH의 답을 보고, 그 밖의 읽지 못함은 읽지 못한 것이다.
+fn npm_answer(
+    at_prefix: Option<(&ProgramOutcome, bool)>,
+    on_path: Option<(&ProgramOutcome, bool)>,
+) -> Option<Exact3> {
+    let used = match at_prefix {
+        None
+        | Some((
+            ProgramOutcome::Absent
+            | ProgramOutcome::Unread {
+                problem: ProgramProblem::NotExecutable,
+                ..
+            },
+            _,
+        )) => on_path,
+        read => read,
+    };
+    match used {
+        Some((ProgramOutcome::Version { version, .. }, false)) => Exact3::parse(version),
+        _ => None,
+    }
+}
+
 // 답을 받은 뒤 시도의 끝. 장비 줄이 있으면 보낸 항목 모두 device, 올림은 None(지운다), 실패는 failed, 하지 못함은 blocked,
 // 그 밖(결과를 모름, 줄이 없음)은 unknown이다.
 fn end_after(tail: Option<&What>, what: Option<&What>) -> Option<End> {
@@ -611,6 +717,13 @@ fn end_after(tail: Option<&What>, what: Option<&What>) -> Option<End> {
         Some(What::Blocked(_)) => Some(End::Blocked),
         _ => Some(End::Unknown),
     }
+}
+
+// 장비 하나의 차례가 채우는 것: 항목의 줄과 그 꼬리(aims와 같은 차례), 보내기 직전까지 갔는가.
+struct Turn<'t> {
+    slots: &'t mut [Option<What>],
+    notes: &'t mut [Note],
+    sent: &'t mut bool,
 }
 
 // 보낼 것 하나: 그 항목의 자리, 물은 명령 낱말, 읽기의 날것, 고른 값.
@@ -656,6 +769,7 @@ fn stop_lines(device: &str, names: &[String], stop: &DeviceStop) -> Vec<Line> {
             device: device.to_string(),
             name: None,
             what,
+            note: Note::default(),
         }],
         Stopped::Items(blocked) => names
             .iter()
@@ -663,6 +777,7 @@ fn stop_lines(device: &str, names: &[String], stop: &DeviceStop) -> Vec<Line> {
                 device: device.to_string(),
                 name: Some(name.clone()),
                 what: What::Blocked(blocked.clone()),
+                note: Note::default(),
             })
             .collect(),
     }
@@ -730,13 +845,18 @@ mod tests {
     use crate::model::{DeviceKind, Scope};
     use crate::rules::program::ProgramSource;
     use crate::update::{
+        choose::NPM_FLOOR,
         dates::DatesProblem,
-        line::{Blocked, Failure, Line, What},
+        exception::Fact,
+        line::{Blocked, Failure, Line, Note, What},
         version::{Candidate, Exact3},
     };
     use crate::{
-        reach::update::{DeviceStop, ItemAnswer},
-        report::DeviceReason,
+        reach::{
+            Place,
+            update::{DeviceStop, ItemAnswer},
+        },
+        report::{DeviceReason, Install, InstallKind},
         update::testing::{Rig, item_at},
     };
     use std::cell::Cell;
@@ -830,8 +950,13 @@ mod tests {
                 Ok(NONCE.to_string())
             }
         };
+        let mut facts = |keys: &[PackageKey], _: bool| keys.iter().map(|_| clean()).collect();
         let finished = started.finish_with(Parts {
             dates: &mut ask,
+            facts: &mut facts,
+            optional: &mut |_, _| Optional::Absent,
+            npm: &mut |_, _| Some(NPM_FLOOR),
+            trusted: false,
             nonce: &mut nonce,
             limits: UpdateLimits::default(),
         });
@@ -840,6 +965,97 @@ mod tests {
             finished,
             asked,
             loads: loads.get(),
+        }
+    }
+
+    // 보안 조회를 바꿔 넣은 한 번의 실행. 돌려주는 것: 실행의 답과, 물은 것(버전들, 등급을 세는가)의 차례.
+    fn run_sec(
+        rig: &Rig,
+        req: Request,
+        dates: Vec<Candidate>,
+        trusted: bool,
+        facts: &dyn Fn(&str, bool) -> Fact<Exact3>,
+        when: DateTime<Utc>,
+    ) -> (Run, Vec<(Vec<String>, bool)>) {
+        let loads = Cell::new(0);
+        let load = || {
+            loads.set(loads.get() + 1);
+            rig.load()
+        };
+        let (edge, data) = (rig.edge(), rig.data_dir());
+        let token_file = crate::net::token::beside(&rig.cfg_path());
+        let env = Env {
+            load: &load,
+            edge: &edge,
+            data_dir: &data,
+            token_file: &token_file,
+            now: when,
+        };
+        let started = match start(req, env) {
+            Ok(started) => started,
+            Err(e) => panic!("시작하지 못했습니다: {e}"),
+        };
+        let mut asked = 0;
+        let mut ask = |_: &ProgramSource| {
+            asked += 1;
+            Ok(dates.clone())
+        };
+        let mut questions = Vec::new();
+        let mut answer = |keys: &[PackageKey], grade: bool| -> Vec<Fact<Exact3>> {
+            questions.push((keys.iter().map(|k| k.version.clone()).collect(), grade));
+            keys.iter().map(|k| facts(&k.version, grade)).collect()
+        };
+        let finished = started.finish_with(Parts {
+            dates: &mut ask,
+            facts: &mut answer,
+            optional: &mut |_, _| Optional::Absent,
+            npm: &mut |_, _| Some(NPM_FLOOR),
+            trusted,
+            nonce: &mut || Ok(NONCE.to_string()),
+            limits: UpdateLimits::default(),
+        });
+        let run = Run {
+            lines: finished.lines.iter().map(Line::printed).collect(),
+            finished,
+            asked,
+            loads: loads.get(),
+        };
+        (run, questions)
+    }
+
+    fn fresh(version: &str) -> Candidate {
+        Candidate {
+            version: Exact3::parse(version).unwrap(),
+            at: now() - chrono::Duration::days(1),
+        }
+    }
+
+    fn two_ahead() -> Vec<Candidate> {
+        vec![old("2.1.98"), fresh("2.1.99")]
+    }
+
+    fn clean() -> Fact<Exact3> {
+        Fact::Graded {
+            malicious: false,
+            fixes: vec![],
+            unknown: false,
+        }
+    }
+
+    fn open_to(fix: &str) -> Fact<Exact3> {
+        Fact::Graded {
+            malicious: false,
+            fixes: vec![Exact3::parse(fix)],
+            unknown: false,
+        }
+    }
+
+    // 깔린 2.1.97과 평소 2.1.98에 닿고 2.1.99에서 고쳐진 권고(설계 5절의 2번)
+    fn fixed_in_99(version: &str, _grade: bool) -> Fact<Exact3> {
+        if version == "2.1.99" {
+            clean()
+        } else {
+            open_to("2.1.99")
         }
     }
 
@@ -938,6 +1154,10 @@ mod tests {
     const REST_LINE: &str = "demo-book claude: 올리지 않음 (지난번에 올리지 못해 72시간 동안 쉼)";
     const UP_LINE: &str = "demo-book claude: 2.1.97 → 2.1.98 올림";
     const FAIL_LINE: &str = "demo-book claude: 실패 (종료 코드 7)";
+    const EXC_LINE: &str =
+        "demo-book claude: 2.1.97 → 2.1.99 올림 (보안 패치라 3일을 기다리지 않음)";
+    // UP_LINE과, 닫힌 조회 주소로 물어 악성 여부를 확인하지 못한 꼬리
+    const UP_UNVERIFIED: &str = "demo-book claude: 2.1.97 → 2.1.98 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)";
 
     fn book_only() -> Request {
         allowed(Some("demo-book"))
@@ -970,6 +1190,15 @@ mod tests {
             to: "2.1.98".into(),
             started,
             end,
+            exception: false,
+        }
+    }
+
+    fn exc_attempt(started: DateTime<Utc>, end: Option<End>) -> Attempt {
+        Attempt {
+            exception: true,
+            to: "2.1.99".into(),
+            ..attempt(started, end)
         }
     }
 
@@ -1624,9 +1853,9 @@ mod tests {
             assert_eq!(
                 got.lines[..3],
                 [
-                    "demo-book claude: 2.1.97 → 2.1.98 올림",
-                    "demo-mini claude: 2.1.97 → 2.1.98 올림",
-                    "demo-server claude: 2.1.97 → 2.1.98 올림"
+                    "demo-book claude: 2.1.97 → 2.1.98 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)",
+                    "demo-mini claude: 2.1.97 → 2.1.98 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)",
+                    "demo-server claude: 2.1.97 → 2.1.98 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)"
                 ],
                 "{round}"
             );
@@ -2223,6 +2452,7 @@ mod tests {
                 from: "2.1.97".into(),
                 to: "2.1.98".into(),
             },
+            note: Note::default(),
         };
         let f =
             |lines: Vec<Line>, sent: bool, error: bool, none_allowed: bool, notify_only: usize| {
@@ -2541,11 +2771,17 @@ mod tests {
             )],
         );
         assert_eq!(run(&rig, book_only()).lines, [UP_LINE]);
-        // 순수한 경계: started <= now < started + 72시간, 장비와 이름이 모두 같을 때만
+        // 순수한 경계: started <= now < started + 72시간, 장비와 이름, 예외 여부가 모두 같을 때만
         let list = [attempt(now(), None)];
         let rests = |secs: i64, device: &str, name: &str| {
-            attempts::resting(&list, device, name, now() + chrono::Duration::seconds(secs))
-                .is_some()
+            attempts::resting(
+                &list,
+                device,
+                name,
+                false,
+                now() + chrono::Duration::seconds(secs),
+            )
+            .is_some()
         };
         assert_eq!(
             [
@@ -2894,7 +3130,7 @@ mod tests {
             let got = run_real(&rig, one(None, "claude"));
             signed.assert();
             plain.assert();
-            assert_eq!(got.lines, [UP_LINE]);
+            assert_eq!(got.lines, [UP_UNVERIFIED]);
             assert!(got.finished.error.is_none());
             assert_eq!(files_under(&rig.data_dir().join("cache")), 0);
         }
@@ -2911,10 +3147,10 @@ mod tests {
         rig.claude("2.1.97");
         rig.put_token("demo-token-1\n", 0o600);
         let _origin = crate::net::http::test_origin(&server.url());
-        assert_eq!(run_real(&rig, one(None, "claude")).lines, [UP_LINE]);
+        assert_eq!(run_real(&rig, one(None, "claude")).lines, [UP_UNVERIFIED]);
         rig.again("2.1.97");
         rig.put_token("demo-token-2\n", 0o600);
-        assert_eq!(run_real(&rig, one(None, "claude")).lines, [UP_LINE]);
+        assert_eq!(run_real(&rig, one(None, "claude")).lines, [UP_UNVERIFIED]);
         first.assert();
         second.assert();
     }
@@ -2936,7 +3172,7 @@ mod tests {
         let got = run_real(&rig, one(None, "claude"));
         signed.assert();
         plain.assert();
-        assert_eq!(got.lines, [UP_LINE]);
+        assert_eq!(got.lines, [UP_UNVERIFIED]);
         assert!(got.finished.error.is_none());
         // 캐시 폴더에는 미리 적어 둔 한도(본문과 시각의 두 파일)만 그대로 있다. github-login의 한도는 없다.
         assert_eq!(cache.limit_until(crate::lookup::GITHUB), Some(until));
@@ -2997,6 +3233,732 @@ mod tests {
         assert_eq!(
             crate::net::token::beside(&cfg_path),
             Path::new("/opt/demo-home/.config/system-ops/github-token")
+        );
+    }
+
+    // 장비에 간 설치의 줄들
+    fn sent_installs(rig: &Rig) -> Vec<String> {
+        rig.args()
+            .into_iter()
+            .filter(|a| a.starts_with("install"))
+            .collect()
+    }
+
+    // 설계 5절의 2번: 예외 버전만 깔린다. 평소 버전을 거치지 않는다.
+    #[test]
+    fn an_open_exception_installs_the_fixed_version_only() {
+        let rig = book();
+        let req = one(None, "claude");
+        let (got, _) = run_sec(&rig, req, two_ahead(), true, &fixed_in_99, now());
+        assert_eq!(got.lines, [EXC_LINE]);
+        assert_eq!(sent_installs(&rig), ["install 2.1.99"]);
+    }
+
+    // 세 길이 같은 답을 낸다. 직접 시킨 꼴은 의견을 보지 않는다(알리기만인 항목도 직접 시키면 같은 규칙).
+    #[test]
+    fn the_three_routes_answer_the_same_for_an_open_exception() {
+        let screen = Request::screen("demo-book".into(), ItemKind::Program, "claude".into());
+        for req in [one(None, "claude"), book_only(), screen] {
+            let rig = book();
+            let (got, _) = run_sec(&rig, req, two_ahead(), true, &fixed_in_99, now());
+            assert_eq!(got.lines, [EXC_LINE]);
+        }
+        // 의견이 알리기만(update 칸 없음)이어도 직접 시킨 꼴은 같은 답이다
+        let rig = book();
+        rig.edit(|c| item_mut(c, "demo-book", "claude").update = None);
+        let req = one(None, "claude");
+        let (got, _) = run_sec(&rig, req, two_ahead(), true, &fixed_in_99, now());
+        assert_eq!(got.lines, [EXC_LINE]);
+    }
+
+    // 설계 5절의 17번: 예외 버전의 설치가 실패하면 실패 줄 하나이고, 같은 실행에서 평소 버전으로 물러나지 않는다.
+    #[test]
+    fn a_failed_exception_does_not_fall_back_and_is_recorded_as_one() {
+        let rig = book();
+        rig.knob("fq-fail");
+        let (got, _) = run_sec(&rig, book_only(), two_ahead(), true, &fixed_in_99, now());
+        assert_eq!(got.lines, [FAIL_LINE]);
+        assert_eq!(sent_installs(&rig), ["install 2.1.99"]);
+        assert_eq!(kept(&rig), [exc_attempt(now(), Some(End::Failed))]);
+    }
+
+    // 예외 시도의 한살이: 실패는 예외의 열쇠에 남아 예외만 쉬게 하고(평소의 쉼에는 걸리지 않음),
+    // 20시간 뒤에 예외로 올리면 그 기록이 지워진다. 넣기, 쉼, 닫기 가운데 하나라도 평소의 열쇠를 쓰면 떨어진다.
+    #[test]
+    fn an_exception_attempt_lives_under_its_own_key() {
+        let rig = book();
+        rig.knob("fq-fail");
+        let (got, _) = run_sec(&rig, book_only(), two_ahead(), true, &fixed_in_99, now());
+        assert_eq!(got.lines, [FAIL_LINE]);
+        rig.release("fq-fail");
+        // 네 시간 뒤: 평소 버전이 간다. 예외의 기록은 그대로다.
+        let soon = now() + chrono::Duration::hours(4);
+        let (got, _) = run_sec(&rig, book_only(), two_ahead(), true, &fixed_in_99, soon);
+        assert_eq!(
+            got.lines,
+            [
+                "demo-book claude: 2.1.97 → 2.1.98 올림 (보안 예외는 열지 않음: 지난번 예외 시도가 실패해 20시간 동안 쉼)"
+            ]
+        );
+        assert_eq!(kept(&rig), [exc_attempt(now(), Some(End::Failed))]);
+        // 20시간 뒤: 예외로 가고, 올렸으므로 예외의 기록이 닫힌다.
+        let later = now() + attempts::EXCEPTION_REST;
+        let (got, _) = run_sec(&rig, book_only(), two_ahead(), true, &fixed_in_99, later);
+        assert_eq!(
+            got.lines,
+            ["demo-book claude: 2.1.98 → 2.1.99 올림 (보안 패치라 3일을 기다리지 않음)"]
+        );
+        assert!(kept(&rig).is_empty());
+    }
+
+    // 설계 5절의 12번: 예외의 쉼 20시간 안에는 평소 버전이 가고 까닭이 붙는다. 20시간이 지나면 다시 연다.
+    #[test]
+    fn a_resting_exception_goes_the_usual_way_until_20_hours_pass() {
+        let failed =
+            |hours: i64| exc_attempt(now() - chrono::Duration::hours(hours), Some(End::Failed));
+        let rig = book();
+        seed(&rig, &[failed(4)]);
+        let (got, _) = run_sec(&rig, book_only(), two_ahead(), true, &fixed_in_99, now());
+        assert_eq!(
+            got.lines,
+            [
+                "demo-book claude: 2.1.97 → 2.1.98 올림 (보안 예외는 열지 않음: 지난번 예외 시도가 실패해 20시간 동안 쉼)"
+            ]
+        );
+        // 평소의 올림은 평소의 열쇠만 닫는다: 예외의 기록은 그대로 남아 있다
+        assert_eq!(kept(&rig).iter().filter(|a| a.exception).count(), 1);
+        // 다른 틀에서: 시작한 때부터 꼭 20시간 뒤의 실행은 다시 예외로 간다
+        let rig = book();
+        seed(&rig, &[failed(20)]);
+        let (got, _) = run_sec(&rig, book_only(), two_ahead(), true, &fixed_in_99, now());
+        assert_eq!(got.lines, [EXC_LINE]);
+        // 직접 시킨 꼴은 기록을 읽지 않는다: 쉬는 중이어도 예외로 간다
+        let rig = book();
+        seed(&rig, &[failed(4)]);
+        let req = one(None, "claude");
+        let (got, _) = run_sec(&rig, req, two_ahead(), true, &fixed_in_99, now());
+        assert_eq!(got.lines, [EXC_LINE]);
+    }
+
+    // 설계 4.5절: 평소의 쉼과 예외의 쉼은 서로 막지 않는다.
+    #[test]
+    fn the_usual_rest_does_not_stop_an_open_exception() {
+        let usual_failed = attempt(now() - chrono::Duration::hours(4), Some(End::Failed));
+        let rig = book();
+        seed(&rig, std::slice::from_ref(&usual_failed));
+        let (got, _) = run_sec(&rig, book_only(), two_ahead(), true, &fixed_in_99, now());
+        assert_eq!(got.lines, [EXC_LINE]);
+        // 예외가 열리지 않는 날에는 지금처럼 72시간 쉰다(여는 등급이 없으면 까닭도 붙지 않는다)
+        let rig = book();
+        seed(&rig, std::slice::from_ref(&usual_failed));
+        let none = |_: &str, _: bool| clean();
+        let (got, _) = run_sec(&rig, book_only(), two_ahead(), true, &none, now());
+        assert_eq!(got.lines, [REST_LINE]);
+    }
+
+    // 설계 4.6절: 평소가 쉬는 항목도 예외를 따졌는데 열리지 않았으면 쉼의 줄에 그 까닭이 붙는다.
+    #[test]
+    fn a_resting_line_says_why_the_exception_stayed_closed() {
+        let four_ago = now() - chrono::Duration::hours(4);
+        let usual_failed = attempt(four_ago, Some(End::Failed));
+        let unread = |_: &str, _: bool| Fact::Unread;
+        // 조회를 읽지 못한 날: 미확인 꼬리는 붙지 않는다(올리는 것이 없다). 예외의 까닭만 붙는다.
+        // 이 줄의 note는 closed: Unread와 unverified: true다. 올림·올릴 것의 겹침 규칙(미확인 글 하나만)을
+        // 여기서도 따르면 꼬리가 통째로 사라져 REST_LINE과 같아진다.
+        let rig = book();
+        seed(&rig, std::slice::from_ref(&usual_failed));
+        let (got, _) = run_sec(&rig, book_only(), two_ahead(), true, &unread, now());
+        assert_eq!(
+            got.lines,
+            [
+                "demo-book claude: 올리지 않음 (지난번에 올리지 못해 72시간 동안 쉼. 보안 예외는 열지 않음: 취약점 조회를 읽지 못함)"
+            ]
+        );
+        assert_eq!(installs(&rig), 0);
+        // 두 쉼이 겹친 날: 평소도 예외도 쉬면 예외의 쉼이 까닭이다. 두 기록은 그대로 남는다.
+        let rig = book();
+        let both = [
+            usual_failed.clone(),
+            exc_attempt(four_ago, Some(End::Failed)),
+        ];
+        seed(&rig, &both);
+        let (got, _) = run_sec(&rig, book_only(), two_ahead(), true, &fixed_in_99, now());
+        assert_eq!(
+            got.lines,
+            [
+                "demo-book claude: 올리지 않음 (지난번에 올리지 못해 72시간 동안 쉼. 보안 예외는 열지 않음: 지난번 예외 시도가 실패해 20시간 동안 쉼)"
+            ]
+        );
+        assert_eq!((installs(&rig), kept(&rig).len()), (0, 2));
+        // 터미널이면(hint) 까닭은 "지금 하려면 …"의 앞이다
+        let rig = book();
+        seed(&rig, &[usual_failed]);
+        let on_tty = Request::allowed(Some("demo-book".into()), true, false);
+        let (got, _) = run_sec(&rig, on_tty, two_ahead(), true, &unread, now());
+        assert_eq!(
+            got.lines,
+            [
+                "demo-book claude: 올리지 않음 (지난번에 올리지 못해 72시간 동안 쉼. 보안 예외는 열지 않음: 취약점 조회를 읽지 못함. 지금 하려면 system-ops update program claude --device demo-book)"
+            ]
+        );
+    }
+
+    // 설계 5절의 7·14번: 평소 버전이 악성이면 아무 명령도 가지 않는다.
+    #[test]
+    fn a_malicious_usual_version_sends_nothing() {
+        let rig = book();
+        let bad = |v: &str, _: bool| {
+            if v == "2.1.98" {
+                Fact::Ungraded { malicious: true }
+            } else {
+                clean()
+            }
+        };
+        let (got, _) = run_sec(&rig, one(None, "claude"), two_ahead(), false, &bad, now());
+        assert_eq!(
+            got.lines,
+            ["demo-book claude: 올리지 않음 (올릴 버전이 악성으로 알려짐)"]
+        );
+        assert!(!got.finished.sent && installs(&rig) == 0);
+        assert_eq!(exit_code(&got.finished.lines, true), 4);
+    }
+
+    // 주소가 기본값이 아닌 실행은 여는 사실이 와도 평소대로 간다: 평소 버전 하나만, 등급 없이 묻는다.
+    #[test]
+    fn an_untrusted_run_never_opens_the_exception() {
+        let rig = book();
+        let req = one(None, "claude");
+        let (got, asked) = run_sec(&rig, req, two_ahead(), false, &fixed_in_99, now());
+        assert_eq!(got.lines, [UP_LINE]);
+        assert_eq!(asked, [(vec!["2.1.98".to_string()], false)]);
+    }
+
+    // 미리 보기: 같은 꼬리가 붙고 아무것도 쓰지 않는다.
+    #[test]
+    fn a_dry_run_shows_the_exception_and_writes_nothing() {
+        let rig = book();
+        let dry = Request::allowed(Some("demo-book".into()), false, true);
+        let (got, _) = run_sec(&rig, dry, two_ahead(), true, &fixed_in_99, now());
+        assert_eq!(
+            got.lines,
+            ["demo-book claude: 2.1.97 → 2.1.99 올릴 것 (보안 패치라 3일을 기다리지 않음)"]
+        );
+        assert!(installs(&rig) == 0 && kept(&rig).is_empty());
+    }
+
+    // 설계 5절의 16번: 조회를 읽지 못해도 평소의 올리기는 그대로다.
+    #[test]
+    fn an_unread_lookup_goes_the_usual_way_with_the_unverified_tail() {
+        let rig = book();
+        let unread = |_: &str, _: bool| Fact::Unread;
+        let (got, _) = run_sec(&rig, one(None, "claude"), two_ahead(), true, &unread, now());
+        assert_eq!(got.lines, [UP_UNVERIFIED]);
+    }
+
+    // KEV만 받지 못한 날: 예외는 닫히고, 악성 여부는 OSV의 답으로 확인했으므로 미확인 꼬리는 없다.
+    #[test]
+    fn a_missing_kev_closes_the_exception_without_the_unverified_tail() {
+        let rig = book();
+        let ungraded = |_: &str, _: bool| Fact::Ungraded { malicious: false };
+        let (got, _) = run_sec(
+            &rig,
+            one(None, "claude"),
+            two_ahead(),
+            true,
+            &ungraded,
+            now(),
+        );
+        assert_eq!(
+            got.lines,
+            [
+                "demo-book claude: 2.1.97 → 2.1.98 올림 (보안 예외는 열지 않음: 취약점 조회를 읽지 못함)"
+            ]
+        );
+    }
+
+    // 설계 5절의 3번: 평소 버전이 없고 조회를 읽지 못한 날의 줄은 "취약점이 없음"으로 읽히지 않는다.
+    #[test]
+    fn nothing_newer_with_an_unread_lookup_says_so() {
+        let rig = book();
+        let unread = |_: &str, _: bool| Fact::Unread;
+        let req = one(None, "claude");
+        let (got, _) = run_sec(&rig, req, vec![fresh("2.1.98")], true, &unread, now());
+        assert_eq!(got.lines.len(), 1);
+        let line = &got.lines[0];
+        assert!(
+            line.starts_with("demo-book claude: 올리지 않음 (올릴 버전 없음: 2.1.98은 ")
+                && line.ends_with("부터. 보안 예외는 열지 않음: 취약점 조회를 읽지 못함)"),
+            "{line}"
+        );
+        assert_eq!(installs(&rig), 0);
+    }
+
+    // 장비가 여럿이어도 같은 규칙이고, 줄마다 제 꼬리를 가진다.
+    #[test]
+    fn each_device_line_keeps_its_own_note() {
+        let rig = Rig::new();
+        rig.demo();
+        rig.again("2.1.97");
+        rig.remote("demo-mini-alias").again("2.1.98");
+        rig.remote("demo-server-alias").again("2.1.99");
+        let (got, _) = run_sec(&rig, allowed(None), two_ahead(), true, &fixed_in_99, now());
+        assert_eq!(
+            got.lines[..3],
+            [
+                EXC_LINE,
+                // 평소 버전이 없고 예외가 열림
+                "demo-mini claude: 2.1.98 → 2.1.99 올림 (보안 패치라 3일을 기다리지 않음)",
+                // 더 높은 버전이 없어 따지지 않음: 꼬리 없음
+                "demo-server claude: 올리지 않음 (올릴 버전 없음)"
+            ]
+        );
+    }
+
+    // 한 장비의 두 항목도 저마다 제 꼬리를 가진다: 앞의 것은 예외, 뒤의 npm 전역 줄은 더 높은 버전이 없어 꼬리가 없다.
+    #[test]
+    fn each_item_line_on_one_device_keeps_its_own_note() {
+        let rig = book();
+        rig.npm_pkg("demo-pkg", "2.1.99");
+        rig.edit(|c| {
+            let mut pkg = ItemConfig::new(ItemKind::Program, "demo-pkg");
+            (pkg.device, pkg.source, pkg.update) = (
+                Some("demo-book".into()),
+                Some("npm:demo-pkg".into()),
+                Some("allow".into()),
+            );
+            c.items.push(pkg);
+        });
+        let dry = Request::allowed(Some("demo-book".into()), false, true);
+        let (got, _) = run_sec(&rig, dry, two_ahead(), true, &fixed_in_99, now());
+        assert_eq!(
+            got.lines,
+            [
+                "demo-book claude: 2.1.97 → 2.1.99 올릴 것 (보안 패치라 3일을 기다리지 않음)",
+                "demo-book demo-pkg: 올리지 않음 (올릴 버전 없음)"
+            ]
+        );
+    }
+
+    // npm 전역 항목 demo-pkg(깔린 것 1.0.0, 의견은 올려도 됨)를 둔 틀과 그 꾸러미 폴더.
+    fn npm_book() -> (Rig, std::path::PathBuf) {
+        let rig = Rig::new();
+        rig.demo();
+        let prefix = rig.npm_pkg("demo-pkg", "1.0.0");
+        rig.edit(|c| {
+            let mut pkg = ItemConfig::new(ItemKind::Program, "demo-pkg");
+            (pkg.device, pkg.source, pkg.update) = (
+                Some("demo-book".into()),
+                Some("npm:demo-pkg".into()),
+                Some("allow".into()),
+            );
+            c.items.push(pkg);
+        });
+        (rig, prefix)
+    }
+
+    // run_sec에 npm 쪽의 두 답을 더한 것: 주소는 기본값(trusted), 지금은 now(), 판 목록은 평소 1.0.1과 갓 나온 1.0.2다.
+    // 돌려주는 것: 실행의 답과, npm 판을 물은 꾸러미 폴더들.
+    fn run_npm(
+        rig: &Rig,
+        req: Request,
+        facts: &dyn Fn(&str, bool) -> Fact<Exact3>,
+        optional: Optional,
+        npm: Option<&str>,
+    ) -> (Run, Vec<String>) {
+        let loads = Cell::new(0);
+        let load = || {
+            loads.set(loads.get() + 1);
+            rig.load()
+        };
+        let (edge, data) = (rig.edge(), rig.data_dir());
+        let token_file = crate::net::token::beside(&rig.cfg_path());
+        let env = Env {
+            load: &load,
+            edge: &edge,
+            data_dir: &data,
+            token_file: &token_file,
+            now: now(),
+        };
+        let started = match start(req, env) {
+            Ok(started) => started,
+            Err(e) => panic!("시작하지 못했습니다: {e}"),
+        };
+        let mut asked = 0;
+        let mut ask = |_: &ProgramSource| {
+            asked += 1;
+            Ok(vec![old("1.0.1"), fresh("1.0.2")])
+        };
+        let mut answer = |keys: &[PackageKey], grade: bool| -> Vec<Fact<Exact3>> {
+            keys.iter().map(|k| facts(&k.version, grade)).collect()
+        };
+        let mut npm_asked = Vec::new();
+        let mut npm_of = |target: &Target, prefix: &str| {
+            assert_eq!(*target, Target::ThisDevice);
+            npm_asked.push(prefix.to_string());
+            npm.map(|v| Exact3::parse(v).unwrap())
+        };
+        let finished = started.finish_with(Parts {
+            dates: &mut ask,
+            facts: &mut answer,
+            optional: &mut |_, _| optional,
+            npm: &mut npm_of,
+            trusted: true,
+            nonce: &mut || Ok(NONCE.to_string()),
+            limits: UpdateLimits::default(),
+        });
+        let run = Run {
+            lines: finished.lines.iter().map(Line::printed).collect(),
+            finished,
+            asked,
+            loads: loads.get(),
+        };
+        (run, npm_asked)
+    }
+
+    // 깔린 1.0.0과 평소 1.0.1에 닿고 1.0.2에서 고쳐진 권고
+    fn fixed_in_102(version: &str, _grade: bool) -> Fact<Exact3> {
+        if version == "1.0.2" {
+            clean()
+        } else {
+            open_to("1.0.2")
+        }
+    }
+
+    // 한 장비의 두 줄에 서로 다른 꼬리가 붙는다: Claude 줄은 예외, npm 전역 줄은 예외를 열지 않은 까닭이다.
+    #[test]
+    fn two_item_lines_on_one_device_carry_different_tails() {
+        let (rig, _) = npm_book();
+        rig.claude("1.0.0");
+        let dry = Request::allowed(Some("demo-book".into()), false, true);
+        let (got, _) = run_npm(&rig, dry, &fixed_in_102, Optional::Present, None);
+        assert_eq!(
+            got.lines,
+            [
+                "demo-book claude: 1.0.0 → 1.0.2 올릴 것 (보안 패치라 3일을 기다리지 않음)",
+                "demo-book demo-pkg: 1.0.0 → 1.0.1 올릴 것 (보안 예외는 열지 않음: 선택 꾸러미가 있는 꾸러미라 예외로 올리지 않음)"
+            ]
+        );
+    }
+
+    // npm_answer: 올리는 글이 npm을 정하는 차례 그대로.
+    #[test]
+    fn npm_answer_follows_the_order_of_the_update_script() {
+        let ver = |version: &str| ProgramOutcome::Version {
+            version: version.to_string(),
+            place: Place {
+                file: "/opt/demo-home/bin/npm".into(),
+                real: None,
+                install: Install {
+                    kind: InstallKind::PlainFile,
+                    detail: None,
+                },
+                others: vec![],
+            },
+        };
+        let unread = |problem: ProgramProblem| ProgramOutcome::Unread {
+            problem,
+            exit_code: None,
+            place: None,
+        };
+        let (floor, high, two) = (ver("11.17.0"), ver("99.0.0"), ver("11.17"));
+        let absent = ProgramOutcome::Absent;
+        let not_exec = unread(ProgramProblem::NotExecutable);
+        let some = |text: &str| Some(Exact3::parse(text).unwrap());
+        // (<P>/bin/npm의 줄, PATH의 줄) → 답
+        for (at_prefix, on_path, want) in [
+            (Some((&floor, false)), Some((&high, false)), some("11.17.0")),
+            // 꼬리가 붙은 판: PATH로 넘어가지 않는다
+            (Some((&floor, true)), Some((&high, false)), None),
+            // 세 자리 숫자가 아님
+            (Some((&two, false)), Some((&high, false)), None),
+            (
+                Some((&absent, false)),
+                Some((&floor, false)),
+                some("11.17.0"),
+            ),
+            (
+                Some((&not_exec, false)),
+                Some((&floor, false)),
+                some("11.17.0"),
+            ),
+            // 쌍점이 든 꾸러미 폴더
+            (None, Some((&floor, false)), some("11.17.0")),
+            (Some((&absent, false)), Some((&absent, false)), None),
+            (Some((&absent, false)), None, None),
+            // PATH의 것도 같은 법으로 읽는다
+            (Some((&absent, false)), Some((&floor, true)), None),
+            (Some((&absent, false)), Some((&two, false)), None),
+            (Some((&absent, false)), Some((&not_exec, false)), None),
+            (None, None, None),
+        ] {
+            assert_eq!(
+                npm_answer(at_prefix, on_path),
+                want,
+                "{at_prefix:?} {on_path:?}"
+            );
+        }
+        // 그 밖의 읽지 못함은 읽지 못한 것이다: PATH의 것으로 넘어가지 않는다
+        for problem in [
+            ProgramProblem::BadCommand,
+            ProgramProblem::NoPath,
+            ProgramProblem::NoAccess,
+            ProgramProblem::Timeout,
+            ProgramProblem::NotStarted,
+            ProgramProblem::Failed,
+            ProgramProblem::NoVersion,
+            ProgramProblem::Cut,
+        ] {
+            let row = unread(problem);
+            let got = npm_answer(Some((&row, false)), Some((&floor, false)));
+            assert_eq!(got, None, "{problem:?}");
+        }
+    }
+
+    // 진짜 읽기 글로 가짜 npm에 묻는다. 읽은 PATH에 진짜 npm이 잡히지 않게 홈은 모두 가짜 폴더만 둔 것이다.
+    #[test]
+    fn npm_version_of_reads_the_npm_the_update_would_use() {
+        let read = |rig: &Rig, prefix: &Path| {
+            let prefix = prefix.to_str().unwrap();
+            let got = npm_version_of(&Target::ThisDevice, prefix, &rig.edge());
+            // 물은 것은 판뿐이다
+            let args = rig.lines("fq-npm-args");
+            assert!(args.iter().all(|line| line == "--version"), "{args:?}");
+            got.map(|version| version.to_string())
+        };
+        let with_pkg = || {
+            let rig = Rig::fakes_only();
+            let prefix = rig.npm_pkg("demo-pkg", "1.0.0");
+            (rig, prefix)
+        };
+        // <P>/bin/npm이 판을 찍지 않는다: PATH의 것으로 넘어가지 않는다
+        let (rig, prefix) = with_pkg();
+        rig.npm_says("bin/npm", "99.0.0");
+        assert_eq!(read(&rig, &prefix), None);
+        // <P>/bin/npm의 판
+        let (rig, prefix) = with_pkg();
+        rig.npm_says("prefix/bin/npm", "11.17.0");
+        rig.npm_says("bin/npm", "99.0.0");
+        assert_eq!(read(&rig, &prefix).as_deref(), Some("11.17.0"));
+        // <P>/bin/npm이 없으면 읽은 PATH의 npm
+        let (rig, prefix) = with_pkg();
+        std::fs::remove_file(prefix.join("bin/npm")).unwrap();
+        rig.npm_says("bin/npm", "99.0.0");
+        assert_eq!(read(&rig, &prefix).as_deref(), Some("99.0.0"));
+        // <P>/bin/npm이 있는데 실행할 수 없어도 그렇다
+        let (rig, prefix) = with_pkg();
+        rig.npm_says("prefix/bin/npm", "11.17.0");
+        rig.chmod("prefix/bin/npm", 0o644);
+        rig.npm_says("bin/npm", "99.0.0");
+        assert_eq!(read(&rig, &prefix).as_deref(), Some("99.0.0"));
+        // 어디에도 없다
+        let (rig, prefix) = with_pkg();
+        std::fs::remove_file(prefix.join("bin/npm")).unwrap();
+        std::fs::remove_file(rig.bin.join("npm")).unwrap();
+        assert_eq!(read(&rig, &prefix), None);
+        assert!(rig.lines("fq-npm-args").is_empty());
+        // 쌍점이 든 꾸러미 폴더: 올리는 글처럼 <P>/bin/npm을 쓰지 않으므로 묻지도 않는다
+        let rig = Rig::fakes_only();
+        rig.npm_says("pre:fix/bin/npm", "11.17.0");
+        rig.npm_says("bin/npm", "99.0.0");
+        let prefix = rig.home.join("pre:fix");
+        assert_eq!(read(&rig, &prefix).as_deref(), Some("99.0.0"));
+        assert_eq!(rig.lines("fq-npm-args"), ["--version"]);
+        // 읽지 못한 장비(띄우지 못한 셸)
+        let (rig, prefix) = with_pkg();
+        rig.npm_says("prefix/bin/npm", "11.17.0");
+        let mut edge = rig.edge();
+        edge.sh = rig.root.join("demo-none").into_os_string();
+        let prefix = prefix.to_str().unwrap();
+        assert_eq!(npm_version_of(&Target::ThisDevice, prefix, &edge), None);
+    }
+
+    // 예외면 방법 번호 3의 줄이 가고, 의견대로의 길의 기록은 예외의 것이다.
+    #[test]
+    fn an_open_npm_exception_sends_method_3_and_records_it() {
+        let (rig, prefix) = npm_book();
+        let (floor, req) = (Some("11.17.0"), one(None, "demo-pkg"));
+        let (got, npm_asked) = run_npm(&rig, req, &fixed_in_102, Optional::Absent, floor);
+        assert_eq!(
+            got.lines,
+            ["demo-book demo-pkg: 1.0.0 → 1.0.2 올림 (보안 패치라 3일을 기다리지 않음)"]
+        );
+        assert_eq!(npm_asked, [prefix.to_str().unwrap()]);
+        assert_eq!(
+            rig.lines("fq-npm-args"),
+            [format!(
+                "install -g --prefix {} --before=2026-12-15T03:04:05Z --min-release-age-exclude=demo-pkg --replace-registry-host=never -- demo-pkg@1.0.2",
+                prefix.display()
+            )]
+        );
+        // 미리 보기도 장비의 npm을 읽고 같은 꼬리를 보이되 아무것도 보내지 않는다
+        let (rig, _) = npm_book();
+        let dry = Request {
+            dry_run: true,
+            ..one(None, "demo-pkg")
+        };
+        let (got, npm_asked) = run_npm(&rig, dry, &fixed_in_102, Optional::Absent, floor);
+        assert_eq!(
+            got.lines,
+            ["demo-book demo-pkg: 1.0.0 → 1.0.2 올릴 것 (보안 패치라 3일을 기다리지 않음)"]
+        );
+        assert!(npm_asked.len() == 1 && rig.lines("fq-npm-args").is_empty());
+        // 의견대로의 길에서 그 설치가 실패하면: 실패 줄, 예외의 기록 하나, 평소 버전의 명령 줄은 가지 않는다
+        let (rig, _) = npm_book();
+        rig.fake(
+            "prefix/bin/npm",
+            "printf '%s\\n' \"$*\" >>\"$HOME/fq-npm-args\"; exit 7",
+        );
+        let (got, _) = run_npm(&rig, book_only(), &fixed_in_102, Optional::Absent, floor);
+        assert!(
+            got.lines
+                .contains(&"demo-book demo-pkg: 실패 (종료 코드 7)".to_string()),
+            "{:?}",
+            got.lines
+        );
+        let sent = rig.lines("fq-npm-args");
+        assert!(
+            sent.len() == 1 && sent[0].ends_with("demo-pkg@1.0.2"),
+            "{sent:?}"
+        );
+        let mine: Vec<Attempt> = kept(&rig)
+            .into_iter()
+            .filter(|a| a.name == "demo-pkg")
+            .collect();
+        assert_eq!(
+            mine,
+            [Attempt {
+                name: "demo-pkg".into(),
+                to: "1.0.2".into(),
+                exception: true,
+                ..attempt(now(), Some(End::Failed))
+            }]
+        );
+    }
+
+    // 설계 5절의 15번과 8번: 닫히면 같은 실행에서 평소 버전이 방법 번호 2로 간다.
+    #[test]
+    fn a_closed_npm_exception_installs_the_usual_version_in_the_same_run() {
+        let usual = |prefix: &Path| {
+            format!(
+                "install -g --prefix {} --before=2026-12-15T03:04:05Z --replace-registry-host=never -- demo-pkg@1.0.1",
+                prefix.display()
+            )
+        };
+        // 선택 꾸러미가 있음: 장비의 npm 판은 읽지 않는다
+        let (rig, prefix) = npm_book();
+        let (floor, req) = (Some("11.17.0"), one(None, "demo-pkg"));
+        let (got, npm_asked) = run_npm(&rig, req, &fixed_in_102, Optional::Present, floor);
+        assert_eq!(
+            got.lines,
+            [
+                "demo-book demo-pkg: 1.0.0 → 1.0.1 올림 (보안 예외는 열지 않음: 선택 꾸러미가 있는 꾸러미라 예외로 올리지 않음)"
+            ]
+        );
+        assert!(npm_asked.is_empty());
+        assert_eq!(rig.lines("fq-npm-args"), [usual(&prefix)]);
+        // 장비의 npm이 읽히지 않거나 낮음
+        for npm in [None, Some("11.16.999")] {
+            let (rig, prefix) = npm_book();
+            let req = one(None, "demo-pkg");
+            let (got, npm_asked) = run_npm(&rig, req, &fixed_in_102, Optional::Absent, npm);
+            assert_eq!(
+                got.lines,
+                [
+                    "demo-book demo-pkg: 1.0.0 → 1.0.1 올림 (보안 예외는 열지 않음: 장비의 npm이 11.17.0보다 낮거나 읽히지 않음)"
+                ]
+            );
+            assert_eq!(npm_asked.len(), 1, "{npm:?}");
+            assert_eq!(rig.lines("fq-npm-args"), [usual(&prefix)], "{npm:?}");
+        }
+    }
+
+    // own_lines에서 주석 줄을 빼고, 줄마다 앞뒤 공백을 뗀 것.
+    fn code_lines(needle: &str) -> Vec<(String, String)> {
+        let mut found: Vec<(String, String)> = own_lines(needle)
+            .into_iter()
+            .map(|(path, line)| (path, line.trim().to_string()))
+            .filter(|(_, line)| !line.starts_with("//"))
+            .collect();
+        found.sort();
+        found
+    }
+
+    fn assert_code_lines(found: Vec<(String, String)>, expected: &[(&str, &str)]) {
+        let found: Vec<(&str, &str)> = found
+            .iter()
+            .map(|(path, line)| (path.as_str(), line.as_str()))
+            .collect();
+        assert_eq!(found, expected);
+    }
+
+    // 제품 코드에서 예외를 따져도 되는가를 채우는 곳은 주소 검사의 답 한 줄뿐이다. src 전체를 본다.
+    // 낱말 trusted가 든 줄을 모두 글자까지 못 박는다: 줄임 꼴(Rule { trusted, .. })도 대입도 새로 읽는 곳도 여기서 걸린다.
+    #[test]
+    fn the_exception_is_trusted_only_by_the_address_check() {
+        let mut lines = code_lines("trusted");
+        lines.retain(|(_, line)| {
+            line.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word == "trusted")
+        });
+        assert_code_lines(
+            lines,
+            &[
+                (
+                    "update/choose.rs",
+                    "Some(_) if rule.trusted => Asking::Exception,",
+                ),
+                ("update/choose.rs", "pub trusted: bool,"),
+                ("update/mod.rs", "pub trusted: bool,"),
+                ("update/mod.rs", "trusted: parts.trusted,"),
+                (
+                    "update/mod.rs",
+                    "trusted: sources.vuln_sources_are_default(),",
+                ),
+            ],
+        );
+        let calls: Vec<String> = own_lines("vuln_sources_are_default(")
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(calls, ["config.rs", "update/mod.rs"]);
+    }
+
+    // finish가 잇는 나머지 셋(선택 꾸러미, 장비의 npm 판, 보안 조회와 그 위)도 제품 코드에 꼭 한 번씩 있다.
+    // 예외가 열리는 시험은 이 셋을 지어낸 답으로 넣으므로, 잘못 이은 것은 여기서만 걸린다.
+    #[test]
+    fn finish_wires_the_real_answers_into_the_exception() {
+        assert_code_lines(
+            code_lines("optional_of("),
+            &[
+                (
+                    "update/dates.rs",
+                    "pub fn optional_of(&self, source: &ProgramSource, version: Exact3) -> Optional {",
+                ),
+                (
+                    "update/mod.rs",
+                    "|source: &ProgramSource, version: Exact3| dates.borrow().optional_of(source, version);",
+                ),
+            ],
+        );
+        assert_code_lines(
+            code_lines("npm_version_of("),
+            &[
+                (
+                    "update/mod.rs",
+                    "fn npm_version_of(target: &Target, prefix: &str, edge: &Edge) -> Option<Exact3> {",
+                ),
+                (
+                    "update/mod.rs",
+                    "let mut npm = |target: &Target, prefix: &str| npm_version_of(target, prefix, edge);",
+                ),
+            ],
+        );
+        assert_code_lines(
+            code_lines("Lookups::new("),
+            &[(
+                "update/mod.rs",
+                "let mut lookups = Lookups::new(&mut vuln_net, facts::CAP, std::time::Instant::now);",
+            )],
         );
     }
 }
