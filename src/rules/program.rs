@@ -149,7 +149,8 @@ const KNOWN_SOURCES: &[KnownRow] = &[
 // 올리는 명령 줄의 세 방법입니다. 실제로 도는 줄은 src/reach/update.sh에 고정 글 셋으로 적혀 있고, 정적 시험
 // command_lines_equal_the_install_table(reach::update)이 그 셋을 이 표의 줄(script_line)과 글자 그대로 견줍니다.
 // NpmException은 설치 방법 표가 내지 않습니다. 3일 대기의 보안 예외로 고른 npm 전역 버전에만 쓰는 줄이고,
-// NpmGlobal의 줄에 그 꾸러미 하나를 나이 검사에서 빼는 낱말 하나가 더 붙습니다.
+// NpmGlobal의 줄에 그 꾸러미를 나이 검사에서 빼는 낱말 하나가 더 붙습니다. 그 뒤의 `{pieces}` 자리에는 장비가 다시 본
+// 조각마다 같은 꼴의 낱말이 하나씩 더 붙습니다. 조각이 없으면 그 자리는 낱말이 되지 않아 전과 같은 줄입니다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     ClaudeNative,
@@ -178,6 +179,7 @@ impl Method {
     }
 
     // 명령 줄의 낱말입니다. `{...}`는 값이 들어갈 자리 이름입니다.
+    // `{pieces}`만은 낱말 하나의 자리가 아닙니다. 조각마다 `--min-release-age-exclude=<조각>` 낱말 하나가 들어가고, 조각이 없으면 아무것도 들어가지 않습니다.
     #[cfg(test)]
     pub fn words(self) -> &'static [&'static str] {
         match self {
@@ -201,6 +203,7 @@ impl Method {
                 "{prefix}",
                 "--before={before}",
                 "--min-release-age-exclude={package}",
+                "{pieces}",
                 "--replace-registry-host=never",
                 "--",
                 "{package}@{version}",
@@ -209,15 +212,17 @@ impl Method {
     }
 
     // 장비의 글에 들어갈 한 줄입니다. 자리 이름을 글의 변수로 바꾸고 변수가 든 낱말만 큰따옴표로 쌉니다.
+    // 조각의 자리는 글에서 `"$@"`입니다. 그 줄에 닿을 때 남아 있는 낱말은 장비가 다시 본 조각마다의 인자뿐입니다.
     #[cfg(test)]
     pub fn script_line(self) -> String {
-        const VARS: [(&str, &str); 6] = [
+        const VARS: [(&str, &str); 7] = [
             ("{real}", "$fqu_r"),
             ("{version}", "$fqu_vn"),
             ("{npm}", "$fqu_npm"),
             ("{prefix}", "$fqu_p"),
             ("{before}", "$fqu_t"),
             ("{package}", "$fqu_pkg"),
+            ("{pieces}", "$@"),
         ];
         let words: Vec<String> = self
             .words()
@@ -3928,14 +3933,15 @@ mod tests {
             Method::NpmGlobal.script_line(),
             r#"2) set -- "$fqu_npm" install -g --prefix "$fqu_p" "--before=$fqu_t" --replace-registry-host=never -- "$fqu_pkg@$fqu_vn" ;;"#
         );
-        // 예외의 줄은 방법 2에서 `--before` 바로 뒤에 낱말 하나가 늘 뿐이다.
+        // 예외의 줄은 방법 2에서 `--before` 바로 뒤에 꾸러미를 빼는 낱말 하나와 조각의 자리가 늘 뿐이다.
+        // 조각의 자리는 장비의 글에서 `"$@"`이고, 조각이 없으면 낱말이 하나도 되지 않는다.
         assert_eq!(
             Method::NpmException.words().join(" "),
-            "{npm} install -g --prefix {prefix} --before={before} --min-release-age-exclude={package} --replace-registry-host=never -- {package}@{version}"
+            "{npm} install -g --prefix {prefix} --before={before} --min-release-age-exclude={package} {pieces} --replace-registry-host=never -- {package}@{version}"
         );
         assert_eq!(
             Method::NpmException.script_line(),
-            r#"3) set -- "$fqu_npm" install -g --prefix "$fqu_p" "--before=$fqu_t" "--min-release-age-exclude=$fqu_pkg" --replace-registry-host=never -- "$fqu_pkg@$fqu_vn" ;;"#
+            r#"3) set -- "$fqu_npm" install -g --prefix "$fqu_p" "--before=$fqu_t" "--min-release-age-exclude=$fqu_pkg" "$@" --replace-registry-host=never -- "$fqu_pkg@$fqu_vn" ;;"#
         );
         for method in [
             Method::ClaudeNative,

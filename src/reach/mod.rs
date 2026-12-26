@@ -82,7 +82,7 @@ impl Default for Limits {
         Limits {
             connect: 10,
             start: 3,
-            path: 15,
+            path: 60,
             spare: 5,
             program: 10,
             kill: 2,
@@ -551,14 +551,14 @@ mod tests {
     }
 
     #[test]
-    fn device_limit_is_33_plus_12_per_program_by_default() {
+    fn device_limit_is_78_plus_12_per_program_by_default() {
         let limits = Limits::default();
         assert_eq!(
             limits,
             Limits {
                 connect: 10,
                 start: 3,
-                path: 15,
+                path: 60,
                 spare: 5,
                 program: 10,
                 kill: 2,
@@ -571,11 +571,11 @@ mod tests {
         );
         assert_eq!(
             limits.device_limit(0, false, false),
-            Duration::from_secs(33)
+            Duration::from_secs(78)
         );
         assert_eq!(
             limits.device_limit(1, false, false),
-            Duration::from_secs(45)
+            Duration::from_secs(90)
         );
         // 칸마다 따로 더해지는지 봅니다: 1 + 1 + 2 + 0 + 2 × (2 + 1)
         let each = Limits {
@@ -591,10 +591,10 @@ mod tests {
     }
 
     #[test]
-    fn nine_programs_wait_at_most_141_seconds() {
+    fn nine_programs_wait_at_most_186_seconds() {
         assert_eq!(
             Limits::default().device_limit(9, false, false),
-            Duration::from_secs(141)
+            Duration::from_secs(186)
         );
     }
 
@@ -602,19 +602,25 @@ mod tests {
     #[test]
     fn device_limit_adds_42_seconds_when_deploy_is_asked() {
         let limits = Limits::default();
-        assert_eq!(limits.device_limit(0, true, false), Duration::from_secs(75));
-        assert_eq!(limits.device_limit(1, true, false), Duration::from_secs(87));
+        assert_eq!(
+            limits.device_limit(0, true, false),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            limits.device_limit(1, true, false),
+            Duration::from_secs(132)
+        );
         assert_eq!(
             limits.device_limit(9, true, false),
-            Duration::from_secs(183)
+            Duration::from_secs(228)
         );
         assert_eq!(
             limits.device_limit(0, false, false),
-            Duration::from_secs(33)
+            Duration::from_secs(78)
         );
         assert_eq!(
             limits.device_limit(9, false, false),
-            Duration::from_secs(141)
+            Duration::from_secs(186)
         );
         // 칸마다 따로 더해지는지 봅니다: 1 + 1 + 2 + 0 + 2 × (2 + 1) + (7 + 1). 명령 하나의 제한(3)은 걸음 안에 들어 있어 더하지 않습니다.
         let each = Limits {
@@ -639,7 +645,7 @@ mod tests {
             huge.device_limit(0, true, false),
             Duration::from_secs(u64::MAX)
         );
-        // 물을 프로그램이 없어도 묻는 묶음으로 지은 스크립트는 75초를, 묻지 않는 묶음으로 지은 것은 33초를 받습니다. launch가 같은 세 칸으로 셉니다.
+        // 물을 프로그램이 없어도 묻는 묶음으로 지은 스크립트는 120초를, 묻지 않는 묶음으로 지은 것은 78초를 받습니다. launch가 같은 세 칸으로 셉니다.
         let asked = build_script(
             NONCE,
             &DeviceAsks {
@@ -651,12 +657,12 @@ mod tests {
         );
         assert_eq!(
             limits.device_limit(asked.sent, asked.deploy, asked.uplog),
-            Duration::from_secs(75)
+            Duration::from_secs(120)
         );
         let plain = build_script(NONCE, &only_programs(&[]), &limits);
         assert_eq!(
             limits.device_limit(plain.sent, plain.deploy, plain.uplog),
-            Duration::from_secs(33)
+            Duration::from_secs(78)
         );
     }
 
@@ -664,13 +670,13 @@ mod tests {
     #[test]
     fn device_limit_adds_7_seconds_when_the_log_is_asked() {
         let limits = Limits::default();
-        assert_eq!(limits.device_limit(0, false, true), Duration::from_secs(40));
-        assert_eq!(limits.device_limit(1, false, true), Duration::from_secs(52));
-        assert_eq!(limits.device_limit(0, true, true), Duration::from_secs(82));
-        assert_eq!(limits.device_limit(9, true, true), Duration::from_secs(190));
+        assert_eq!(limits.device_limit(0, false, true), Duration::from_secs(85));
+        assert_eq!(limits.device_limit(1, false, true), Duration::from_secs(97));
+        assert_eq!(limits.device_limit(0, true, true), Duration::from_secs(127));
+        assert_eq!(limits.device_limit(9, true, true), Duration::from_secs(235));
         assert_eq!(
             limits.device_limit(0, false, false),
-            Duration::from_secs(33)
+            Duration::from_secs(78)
         );
         // 칸마다 따로 더해지는지 봅니다: 1 + 1 + 2 + 0 + 2 × (2 + 1) + (4 + 1). 떠 있는 것까지 물으면 (7 + 1)을 더합니다.
         let each = Limits {
@@ -695,8 +701,8 @@ mod tests {
             huge.device_limit(0, false, true),
             Duration::from_secs(u64::MAX)
         );
-        assert_eq!(huge.device_limit(0, false, false), Duration::from_secs(33));
-        // 기록을 묻는 묶음으로 지은 스크립트는 40초를 받습니다. launch가 지은 글의 세 칸으로 셉니다.
+        assert_eq!(huge.device_limit(0, false, false), Duration::from_secs(78));
+        // 기록을 묻는 묶음으로 지은 스크립트는 85초를 받습니다. launch가 지은 글의 세 칸으로 셉니다.
         let asked = build_script(
             NONCE,
             &DeviceAsks {
@@ -714,7 +720,7 @@ mod tests {
         );
         assert_eq!(
             limits.device_limit(asked.sent, asked.deploy, asked.uplog),
-            Duration::from_secs(40)
+            Duration::from_secs(85)
         );
     }
 
@@ -733,7 +739,7 @@ mod tests {
         );
         assert_eq!(
             edge.limits.device_limit(9, false, false),
-            Duration::from_secs(141)
+            Duration::from_secs(186)
         );
         assert_eq!(edge.limits.after_end, 2);
         assert_eq!(edge.limits.answer, 1_048_576);
@@ -837,12 +843,12 @@ mod tests {
     }
 
     // launch는 Limits의 answer를 받는 양으로, 끝 표시와 after_end를 run_fed에 넘깁니다.
-    // 끝 표시가 담지 않고 버리는 부분에 있어도 찾고, 그 뒤 after_end(1초)에 끝내므로 장비 제한(33초)에 걸린 것이 아닙니다.
+    // 끝 표시가 담지 않고 버리는 부분에 있어도 찾고, 그 뒤 after_end(1초)에 끝내므로 장비 제한(78초)에 걸린 것이 아닙니다.
     #[test]
     fn launch_hands_the_answer_size_and_the_end_marker_to_run_fed() {
         let dir = tempfile::tempdir().unwrap();
         let body = format!(
-            "head -c 2000000 /dev/zero | tr '\\0' a\nprintf '\\nFQ1 {NONCE} end n=0\\n'\nexec sleep 60"
+            "head -c 2000000 /dev/zero | tr '\\0' a\nprintf '\\nFQ1 {NONCE} end n=0\\n'\nexec sleep 120"
         );
         let mut edge = Edge::new(dir.path().join("home"));
         edge.sh = fake(dir.path(), "sh", &body).into_os_string();

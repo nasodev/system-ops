@@ -6,7 +6,7 @@
 #   맥 실행 파일의 agent → 이 장비를 이 맥에 묶고 깨움(0) → 목록(--json. 취약점 조회 실패의 알림도) → 올리기(--allowed) → 알렸음 → 다시 깨움(10). 릴리스 실행 파일에 시험이 쓰는 환경 변수 이름이 없음
 #   맥 실행 파일의 project sync → 컨테이너의 맨몸 저장소를 그 프로젝트만 읽는 임시 열쇠와 임시 홈의 known_hosts 로 받아 와 깨끗한 복사본으로 점검(받아 옴 → 원격에 커밋을 더해 다시 받아 옴 → 바뀐 것 없음 → 열쇠를 빼면 받아 오지 못함과 project.sync-failed)
 #   맥 실행 파일의 설정 폴더에 지어낸 GitHub 토큰 파일을 둠 → github_api 가 가짜 조회(api.github.com 이 아닌 주소)라 토큰을 싣지 않고 물음(요청은 받음, Authorization 머리 없음, 데이터 폴더와 남긴 출력에 토큰 없음)
-#   맥 실행 파일의 update → 3일 대기의 보안 예외: 취약점 조회(osv)가 닫혀 있어도 올리고 줄의 꼬리로 알림(13·14·17·18·21단계), 가짜 조회가 악성이라고 답한 버전은 깔리지 않음(26단계), 조회 주소가 기본값이 아니면 급한 취약점이 있어도 예외가 열리지 않고 깔린 버전은 묻지도 않음(27단계)
+#   맥 실행 파일의 update → 3일 대기의 보안 예외: 취약점 조회(osv)가 닫혀 있어도 올리고 줄의 꼬리로 알림(13·14·17·18·21단계), 가짜 조회가 악성이라고 답한 버전은 깔리지 않음(26단계), 조회 주소가 기본값이 아니면 급한 취약점이 있어도 예외가 열리지 않고 깔린 버전은 묻지도 않음(27단계), 자기 조각이 있는 npm 전역 꾸러미도 그때는 평소대로 올리고 조각의 문서를 묻지 않음(28단계)
 # 사용법: scripts/e2e-fake-server.sh   (인자를 받지 않습니다)
 #
 # 안전 규칙: 진짜 서버·~/.ssh·진짜 설정/데이터 폴더를 건드리지 않습니다.
@@ -613,7 +613,7 @@ cp "$tmp/ssh-admin.conf" "$tmp/ssh-update.conf"
 sed 's/^Host sysops-e2e$/Host sysops-e2e-corp/' "$tmp/ssh-admin.conf" >> "$tmp/ssh-update.conf"
 [ "$(grep -cx 'Host sysops-e2e-corp' "$tmp/ssh-update.conf" || true)" = 1 ] || fail "올리기 걸음들의 ssh 설정에 별칭 sysops-e2e-corp 의 블록이 하나가 아닙니다: $(cat "$tmp/ssh-update.conf")"
 
-# 맥의 system-ops를 올리기 걸음들의 ssh 설정으로 한 번 돌립니다(인자는 그대로 넘김). 13~17단계와 19단계의 update, 21단계의 device·item·agent·update 명령, 22~24단계의 identity·project 명령, 26·27단계의 update 가 이것으로 돕니다(받아 오는 ssh 는 이 ssh 설정을 읽지 않습니다).
+# 맥의 system-ops를 올리기 걸음들의 ssh 설정으로 한 번 돌립니다(인자는 그대로 넘김). 13~17단계와 19단계의 update, 21단계의 device·item·agent·update 명령, 22~24단계의 identity·project 명령, 26~28단계의 update 가 이것으로 돕니다(받아 오는 ssh 는 이 ssh 설정을 읽지 않습니다).
 # 출력은 $tmp/up.out·.err에 남기고 들여 보이며, 종료 코드는 up_rc에 둡니다. 모두 이어 붙인 것은 $tmp/up.all 입니다(25단계가 봅니다).
 mac_update() {
   local start=$SECONDS
@@ -1115,13 +1115,13 @@ left_nowhere "$github_token" "GitHub 토큰의 글자가 남았습니다"
 ok "데이터 폴더와 남긴 출력에 GitHub 토큰의 글자가 없음"
 
 # ---------- 26·27단계의 준비 (확인 없음) ----------
-# 여기부터 설정의 osv 도 가짜 조회입니다. 앞의 걸음들은 osv 가 닫힌 포트인 것에 기대므로(14·21단계의 조회 실패, 올린 줄의 꼬리) 두 걸음을 끝에 둡니다. kev 는 닫힌 채입니다.
+# 여기부터 설정의 osv 도 가짜 조회입니다. 앞의 걸음들은 osv 가 닫힌 포트인 것에 기대므로(14·21단계의 조회 실패, 올린 줄의 꼬리) 두 걸음과 28단계를 끝에 둡니다. kev 는 닫힌 채입니다.
 # 번호와 권고는 모두 지어낸 것입니다. 상세의 칸은 src/lookup/osv.rs 시험의 demo_detail 이 짓는 꼴입니다.
 sed "s|^osv = .*|osv = \"http://127.0.0.1:$dates_port\"|" "$mac/config/config.toml" > "$tmp/config.toml.new"
 mv "$tmp/config.toml.new" "$mac/config/config.toml"
 grep -qxF "osv = \"http://127.0.0.1:$dates_port\"" "$mac/config/config.toml" || fail "설정의 osv 를 가짜 조회로 바꾸지 못했습니다"
 mkdir -p "$tmp/dates/osv"
-# 가짜 조회가 claude 의 버전 $1 에 권고 $2 하나가 닿는다고 답하게 합니다.
+# 가짜 조회가 버전 $1 에 권고 $2 하나가 닿는다고 답하게 합니다. 꾸러미의 이름은 보지 않으므로 claude 에도 28단계의 꾸러미에도 씁니다.
 osv_says() {
   printf '{"vulns":[{"id":"%s","modified":"2026-12-01T00:00:00Z"}]}\n' "$2" > "$tmp/dates/osv/$1.json"
 }
@@ -1166,5 +1166,85 @@ if grep -qF 'install 2.1.99' <<< "$args"; then fail "인자 기록에 install 2.
 ok "예외는 열리지 않음: 물은 버전은 2.1.98 하나(깔린 2.1.97 도 고친 2.1.99 도 묻지 않음), install 2.1.99 를 부르지 않음"
 if grep -qxF 'authorization yes' "$tmp/dates/requests.log"; then fail "가짜 조회가 Authorization 머리를 받았습니다"; fi
 ok "취약점을 묻는 요청에도 Authorization 머리가 없음"
+
+# ---------- 28단계의 준비 (확인 없음) ----------
+# 가짜 npm 전역 꾸러미 @demo/tool 은 진짜와 같은 꼴입니다: 꾸러미 폴더(~/.npm-global) 아래 lib/node_modules/@demo/tool/cli.js 가 실행 파일이고, 4단계가 PATH 에 넣은 ~/fq-bin 의 demo-tool 이 그것을 가리키는 링크입니다.
+# 버전은 ~/fq-demo-tool.version 의 글입니다. 가짜 npm(~/.npm-global/bin/npm)은 받은 인자를 ~/fq-npm.args 에 한 줄로 적고, install 이면 끝 인자의 마지막 @ 뒤를 그 버전 파일에 적습니다.
+admin 'sh -s' << 'FAKE'
+set -eu
+p="$HOME/.npm-global"
+mkdir -p "$p/lib/node_modules/@demo/tool" "$p/bin"
+cat > "$p/lib/node_modules/@demo/tool/cli.js" << 'CLI'
+#!/bin/sh
+# 가짜 npm 전역 꾸러미 (e2e). 버전은 파일의 글이다.
+cat "$HOME/fq-demo-tool.version"
+CLI
+cat > "$p/bin/npm" << 'NPM'
+#!/bin/sh
+# 가짜 npm (e2e). 꾸러미를 받지 않고 버전 파일만 바꾼다.
+printf '%s\n' "$*" >>"$HOME/fq-npm.args"
+case $1 in
+install)
+  for last in "$@"; do :; done
+  printf '%s\n' "${last##*@}" >"$HOME/fq-demo-tool.version" ;;
+esac
+NPM
+chmod 755 "$p/lib/node_modules/@demo/tool/cli.js" "$p/bin/npm"
+ln -s "$p/lib/node_modules/@demo/tool/cli.js" "$HOME/fq-bin/demo-tool"
+printf '%s\n' '3.1.0' > "$HOME/fq-demo-tool.version"
+FAKE
+# npm 문서도 지금에서 잰 때로 짓습니다(13단계의 준비와 같은 셈): 3.1.0 은 30일 전, 3.1.1 은 5일 전(3일이 지남), 3.1.2 는 1일 전(3일이 안 됨)이고 자기 조각 하나가 있습니다.
+# 조각의 문서(@demo%2Ftool-plat.json)는 두지 않습니다. 물으면 404 이고, 물은 이름은 npm-asked.log 에 남습니다.
+mkdir -p "$tmp/dates/npm"
+perl > "$tmp/dates/npm/@demo%2Ftool.json" << 'DATES'
+use strict;
+use warnings;
+my $now = time;
+sub ago {
+  my @t = gmtime($now - $_[0] * 86400);
+  return sprintf('%04d-%02d-%02dT%02d:%02d:%02dZ', $t[5] + 1900, $t[4] + 1, $t[3], $t[2], $t[1], $t[0]);
+}
+my $versions = '{"3.1.0":{},"3.1.1":{},"3.1.2":{"optionalDependencies":{"@demo/tool-plat":"3.1.2"}}}';
+my $times = sprintf('{"3.1.0":"%s","3.1.1":"%s","3.1.2":"%s"}', ago(30), ago(5), ago(1));
+print '{"name":"@demo/tool","dist-tags":{"latest":"3.1.2"},"versions":', $versions, ',"time":', $times, "}\n";
+DATES
+# 설정의 npm 도 가짜 조회로 바꾸고 항목 하나를 끝에 붙입니다.
+sed "s|^npm = .*|npm = \"http://127.0.0.1:$dates_port\"|" "$mac/config/config.toml" > "$tmp/config.toml.new"
+mv "$tmp/config.toml.new" "$mac/config/config.toml"
+grep -qxF "npm = \"http://127.0.0.1:$dates_port\"" "$mac/config/config.toml" || fail "설정의 npm 을 가짜 조회로 바꾸지 못했습니다"
+cat >> "$mac/config/config.toml" << 'MACCONF'
+
+[[items]]
+device = "demo-server"
+kind = "program"
+name = "demo-tool"
+source = "npm:@demo/tool"
+MACCONF
+# 27단계와 같은 자리입니다: 깔린 3.1.0 에도 올릴 3.1.1 에도 높음의 권고가 닿고, 고친 버전 3.1.2 는 하루 된 버전입니다. 가짜 조회는 꾸러미의 이름을 보지 않고 버전만 봅니다.
+rm -f "$tmp/dates/osv-asked.log" "$tmp/dates/npm-asked.log"
+osv_says 3.1.0 GHSA-demo-0002
+osv_says 3.1.1 GHSA-demo-0002
+cat > "$tmp/dates/osv/v-GHSA-demo-0002.json" << 'ADVISORY'
+{"id":"GHSA-demo-0002","modified":"2026-12-01T00:00:00Z","database_specific":{"severity":"HIGH"},"affected":[{"package":{"ecosystem":"npm","name":"@demo/tool"},"ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"3.1.2"}]}]}]}
+ADVISORY
+
+# ---------- 28. 자기 조각이 있는 npm 꾸러미 ----------
+step "28. 주소가 기본값이 아니면 자기 조각이 있는 npm 꾸러미도 평소대로 올리고 조각은 묻지 않는다"
+# 이 단계는 취약점 조회의 주소에서 이미 닫힙니다. kev 도 닫혀 있어 그 주소 검사가 깨져도 조각까지 가지 않으므로, 그 검사는 아래의 물은 버전이 3.1.1 하나라는 확인이 봅니다. npm 주소의 검사는 고르기의 시험이 봅니다.
+mac_update update program demo-tool --device demo-server
+[ "$up_rc" -eq 0 ] || fail "npm 전역 항목의 올리기가 종료 코드 $up_rc 로 끝났습니다"
+grep -qxF 'demo-server demo-tool: 3.1.0 → 3.1.1 올림' "$tmp/up.out" || fail "npm 전역 항목의 줄이 꼬리 없는 3.1.0 → 3.1.1 올림이 아닙니다: $(cat "$tmp/up.out")"
+ok "npm 전역 항목이 평소대로 올라감: 종료 코드 0, 3.1.0 → 3.1.1 올림(꼬리 없음)"
+asked="$(cat "$tmp/dates/npm-asked.log")" || fail "가짜 조회가 npm 문서의 물음을 받지 않았습니다"
+[ "$asked" = '@demo%2Ftool' ] || fail "가짜 조회에 물은 npm 문서가 @demo/tool 하나가 아닙니다: $asked"
+asked="$(cat "$tmp/dates/osv-asked.log")" || fail "가짜 조회가 취약점의 물음을 받지 않았습니다"
+[ "$asked" = 3.1.1 ] || fail "가짜 조회에 물은 버전이 3.1.1 하나가 아닙니다: $asked"
+ok "조각의 문서를 묻지 않음: 물은 npm 문서는 @demo/tool 하나, 취약점을 물은 버전은 3.1.1 하나"
+args="$(admin 'cat "$HOME/fq-npm.args"')" || fail "가짜 npm 의 인자 기록을 읽지 못했습니다"
+[ "$(grep -c '^install ' <<< "$args")" = 1 ] && grep -q -- ' -- @demo/tool@3\.1\.1$' <<< "$args" || fail "가짜 npm 이 받은 install 이 @demo/tool@3.1.1 하나가 아닙니다: $args"
+if grep -qF -- '--min-release-age-exclude' <<< "$args"; then fail "예외가 아닌데 나이 검사에서 빼는 인자가 있습니다: $args"; fi
+ok "가짜 npm 이 받은 install 은 @demo/tool@3.1.1 하나이고 나이 검사에서 빼는 인자가 없음"
+if grep -qxF 'authorization yes' "$tmp/dates/requests.log"; then fail "가짜 조회가 Authorization 머리를 받았습니다"; fi
+ok "npm 문서를 묻는 요청에도 Authorization 머리가 없음"
 
 printf '\nE2E 통과 (확인 %s개)\n' "$pass_count"

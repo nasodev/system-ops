@@ -26,6 +26,11 @@ pub enum DatesProblem {
 
 type Answer = Result<Vec<Candidate>, DatesProblem>;
 
+/// npm 레지스트리에서 꾸러미 문서 하나의 주소. scope의 `/`는 `%2F`로 적는다.
+pub fn npm_url(base: &str, package: &str) -> String {
+    format!("{base}/{}", package.replacen('/', "%2F", 1))
+}
+
 /// 한 부름 동안의 조회. 물어본 곳과 그 답을 기억한다.
 pub struct Dates<'n, 'a> {
     net: &'n mut Net<'a>,
@@ -60,7 +65,7 @@ impl<'n, 'a> Dates<'n, 'a> {
             .iter()
             .find(|(s, _)| s == source)
             .and_then(|(_, table)| table.iter().find(|(have, _)| *have == version))
-            .map_or(Optional::Unread, |(_, optional)| *optional)
+            .map_or(Optional::Unread, |(_, optional)| optional.clone())
     }
 
     fn ask(&mut self, source: &ProgramSource) -> Answer {
@@ -79,11 +84,7 @@ impl<'n, 'a> Dates<'n, 'a> {
             ProgramSource::Npm(package) => (
                 Login::Never,
                 NPM,
-                format!(
-                    "{}/{}",
-                    self.net.sources.npm,
-                    package.replacen('/', "%2F", 1)
-                ),
+                npm_url(&self.net.sources.npm, package),
                 NPM_CAP,
                 npm_candidates,
             ),
@@ -94,8 +95,9 @@ impl<'n, 'a> Dates<'n, 'a> {
         match self.net.get_result_capped_with(login, name, &url, cap) {
             Ok(body) => {
                 let candidates = parse(&body).map_err(|Unparsed| DatesProblem::Failed)?;
-                if matches!(source, ProgramSource::Npm(_)) {
-                    self.optional.push((source.clone(), npm_optional(&body)));
+                if let ProgramSource::Npm(package) = source {
+                    self.optional
+                        .push((source.clone(), npm_optional(&body, package)));
                 }
                 Ok(candidates)
             }
@@ -114,6 +116,7 @@ mod tests {
     use crate::net::cache::Cache;
     use crate::net::http::Http;
     use crate::net::token::demo_token;
+    use crate::update::version::{Alias, Own};
     use chrono::{DateTime, Utc};
     use mockito::Matcher;
     use std::path::Path;
@@ -198,6 +201,16 @@ mod tests {
         dates!(s, net, d);
         assert_eq!(d.of(&ProgramSource::Npm("@demo/pkg".into())), Ok(vec![]));
         m.assert();
+    }
+
+    #[test]
+    fn npm_url_escapes_the_slash_of_a_scope() {
+        let base = "https://demo.invalid";
+        assert_eq!(npm_url(base, "demo-tool"), "https://demo.invalid/demo-tool");
+        assert_eq!(
+            npm_url(base, "@demo/tool-plat"),
+            "https://demo.invalid/@demo%2Ftool-plat"
+        );
     }
 
     #[test]
@@ -320,6 +333,25 @@ mod tests {
             .with_body(&doc)
             .expect(1)
             .create();
+        // 3.1.0의 선택 꾸러미가 자기 이름의 별칭 하나뿐인 문서
+        let own_doc = serde_json::json!({
+            "dist-tags": {"latest": "3.1.0"},
+            "versions": {
+                "3.1.0": {"optionalDependencies": {"demo-tool-plat": "npm:demo-tool@3.1.0-plat"}},
+                "3.1.0-plat": {},
+            },
+            "time": {
+                "3.1.0": "2026-12-01T00:00:00Z",
+                "3.1.0-plat": "2026-12-01T01:00:00Z",
+            },
+        })
+        .to_string();
+        let mut own_server = mockito::Server::new();
+        let own_read = own_server
+            .mock("GET", "/demo-tool")
+            .with_body(&own_doc)
+            .expect(1)
+            .create();
         let broken = server
             .mock("GET", "/demo-gone")
             .with_status(500)
@@ -365,6 +397,21 @@ mod tests {
         let unparsed = ProgramSource::Npm("demo-odd".into());
         assert_eq!(d.of(&unparsed), Err(DatesProblem::Failed));
         assert_eq!(d.optional_of(&unparsed, v("3.1.0")), Optional::Unread);
+        // 자기 것뿐이면 그 버전과 나온 때까지, 후보를 읽은 요청 한 번으로 답한다.
+        let own_spot = spot(&own_server.url());
+        dates!(own_spot, own_net, own_dates);
+        assert_eq!(own_dates.of(&src).map(|list| list.len()), Ok(1));
+        assert_eq!(
+            own_dates.optional_of(&src, v("3.1.0")),
+            Optional::Own(Own {
+                aliases: vec![Alias {
+                    version: "3.1.0-plat".into(),
+                    at: Some("2026-12-01T01:00:00Z".parse().unwrap()),
+                }],
+                pieces: vec![],
+            })
+        );
+        own_read.assert();
         read.assert();
         broken.assert();
         odd.assert();

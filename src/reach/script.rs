@@ -2048,7 +2048,7 @@ shift 6
         }
         for part in [
             "FQ_M=FQ1 FQ_N=5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e\n",
-            "fq_v=$(fq_shpath -lic 15)",
+            "fq_v=$(fq_shpath -lic 60)",
             r#"fq_limit 0 "$2" "$FQ_P0" "$FQ_SH" "$1""#,
             r#"fq_limit 2 10 "$FQ_PR" "$fq_f" --version 2>&3"#,
             r#"fq_limit 2 3 "$PATH" /usr/bin/dscl"#,

@@ -4,7 +4,9 @@
 # 127.0.0.1의 빈 포트에서 듣고 그 포트를 둘째 인자의 파일에 적습니다(임시 이름에 쓰고 rename).
 # GET /repos/anthropics/claude-code/releases(물음표 뒤는 버림)에는 <폴더>/releases.json을 200으로 답합니다.
 # POST /v1/querybatch에는 몸의 버전마다 <폴더>/osv/<버전>.json의 글(없으면 {})을 물은 차례로 이어 200으로 답하고, 물은 버전을 <폴더>/osv-asked.log에 한 줄에 하나씩 적습니다.
-# GET /v1/vulns/<번호>에는 <폴더>/osv/v-<번호>.json을 200으로 답합니다. 그 밖과 파일이 없는 것에는 404로 답합니다.
+# GET /v1/vulns/<번호>에는 <폴더>/osv/v-<번호>.json을 200으로 답합니다.
+# GET /@<scope>%2F<이름>(scope가 붙은 npm 꾸러미의 문서)에는 <폴더>/npm/@<scope>%2F<이름>.json을 200으로 답하고, 물은 이름을 받은 글 그대로 <폴더>/npm-asked.log에 한 줄에 하나씩 적습니다(파일이 없어도 적음).
+# 그 밖과 파일이 없는 것에는 404로 답합니다.
 # 답할 때마다 <폴더>/requests.log에 한 줄을 적습니다. Authorization 머리가 있었으면 authorization yes, 없었으면 authorization no입니다. 머리의 값은 적지 않습니다.
 # 끝내는 것은 e2e-fake-server.sh의 cleanup입니다(pid로).
 use strict;
@@ -62,6 +64,13 @@ while (my $client = $server->accept) {
     close($asked) or die "물은 버전의 기록을 쓰지 못했습니다: $!\n";
     my @results = map { my $one = slurp("$dir/osv/$_.json"); defined $one ? $one : '{}' } @versions;
     $found = '{"results":[' . join(',', @results) . ']}';
+  } elsif ($method eq 'GET' && $path =~ m{^/(\@[a-z0-9._-]+%2F[a-z0-9._-]+)\z}) {
+    # scope가 붙은 npm 꾸러미의 문서입니다. 파일이 없어도(404) 물은 이름은 적습니다.
+    my $name = $1;
+    open(my $asked, '>>', "$dir/npm-asked.log") or die "물은 꾸러미의 기록을 쓰지 못했습니다: $!\n";
+    print {$asked} "$name\n";
+    close($asked) or die "물은 꾸러미의 기록을 쓰지 못했습니다: $!\n";
+    $found = slurp("$dir/npm/$name.json");
   }
   ($status, $type, $body) = ('200 OK', 'application/json', $found) if defined $found;
   # 답보다 먼저 적어, 답을 받은 쪽이 읽을 때는 그 줄이 늘 있습니다. 적지 못하면 답하지 않고 끝냅니다. 요청 줄이 없는 연결은 요청이 아니라 적지 않습니다.

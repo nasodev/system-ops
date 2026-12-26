@@ -1,18 +1,24 @@
 //! 엄격한 조회(`lookup`)의 답을 순수한 고르기(`exception`)가 쓰는 사실로 바꿉니다(설계 4.2절과 4.3절).
 //! 실행 하나에서 같은 열쇠와 KEV는 한 번만 묻고, 보안 조회 전체가 쓰는 시간에 위를 둡니다.
 //! 묻지 못했거나 읽지 못한 것은 `Unread`나 `Ungraded`로 답해 예외가 닫히는 쪽으로 갑니다.
+//! 조각의 문서도 같은 시간 안에서 받습니다.
 //! 조회 주소가 기본값인지는 모릅니다. 그 판단은 부르는 쪽이 합니다.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+
 use crate::collect::lockfile::PackageKey;
+use crate::lookup::NPM;
 use crate::lookup::osv::{Strict, VulnSeverity, ask_strict};
 use crate::lookup::priority::kev_strict;
 use crate::net::Net;
+use crate::net::http::Login;
 use crate::rules::vuln::opens;
+use crate::update::dates::{NPM_CAP, npm_url};
 use crate::update::exception::Fact;
-use crate::update::version::Exact3;
+use crate::update::version::{Exact3, npm_ready_at};
 
 /// 실행 하나의 보안 조회 전체가 쓸 수 있는 시간. 조회 안에서 쓴 시간의 합이고, 그 사이의 올리기에 든 시간은 세지 않는다.
 pub const CAP: Duration = Duration::from_secs(60);
@@ -26,6 +32,8 @@ pub struct Lookups<'n, 'a> {
     kev: Option<Option<HashSet<String>>>,
     /// 이 실행에서 물은 열쇠의 답. 읽지 못한 것도 있다.
     answers: HashMap<PackageKey, Strict>,
+    /// 이 실행에서 물은 조각의 버전이 올라온 때. `None`은 물었지만 읽지 못함.
+    pieces: BTreeMap<(String, Exact3), Option<DateTime<Utc>>>,
 }
 
 impl<'n, 'a> Lookups<'n, 'a> {
@@ -37,6 +45,7 @@ impl<'n, 'a> Lookups<'n, 'a> {
             clock,
             kev: None,
             answers: HashMap::new(),
+            pieces: BTreeMap::new(),
         }
     }
 
@@ -61,6 +70,23 @@ impl<'n, 'a> Lookups<'n, 'a> {
                 None => Fact::Unread,
             })
             .collect()
+    }
+
+    /// 조각 하나의 문서를 이번 실행에서 받아 그 버전이 올라온 때를 답한다. 읽지 못했거나 시간이 없으면 None이다.
+    /// 그때가 앞날인지는 보지 않는다. 비공개 이름과 레지스트리 주소는 부르는 쪽이 먼저 본다.
+    pub fn piece_ready_at(&mut self, name: &str, version: Exact3) -> Option<DateTime<Utc>> {
+        let asked = (name.to_string(), version);
+        if let Some(answer) = self.pieces.get(&asked) {
+            return *answer;
+        }
+        // 시간이 없어 묻지 못한 것은 여기서 끝나 기억에 남지 않는다.
+        let answer = self.timed(|net| {
+            let url = npm_url(&net.sources.npm, name);
+            let body = net.get_result_capped_with(Login::Never, NPM, &url, NPM_CAP);
+            body.ok().and_then(|body| npm_ready_at(&body, version))
+        })?;
+        self.pieces.insert(asked, answer);
+        answer
     }
 
     /// 이 실행에서 아직 묻지 않은 열쇠만 한 번에 묻고 답을 기억한다.
@@ -119,8 +145,9 @@ fn fact_of(answer: &Strict, kev: Option<&HashSet<String>>) -> Fact<Exact3> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::path::Path;
 
-    use chrono::{TimeZone, Utc};
+    use chrono::{DateTime, TimeZone, Utc};
     use mockito::{Matcher, Mock, ServerGuard};
     use serde_json::json;
 
@@ -130,6 +157,9 @@ mod tests {
     use crate::lookup::osv::VulnGroup;
     use crate::net::cache::Cache;
     use crate::net::http::Http;
+    use crate::net::token::demo_token;
+    use crate::rules::program::ProgramSource;
+    use crate::update::dates::{Dates, DatesProblem};
 
     fn v(text: &str) -> Exact3 {
         Exact3::parse(text).unwrap()
@@ -159,9 +189,9 @@ mod tests {
         cves.iter().map(|c| c.to_string()).collect()
     }
 
-    // OSV와 KEV와 EPSS가 모두 모의 서버 하나를 가리키는 Net의 재료
+    // OSV와 KEV와 EPSS와 npm이 모두 모의 서버 하나를 가리키는 Net의 재료
     struct Rig {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         cache: Cache,
         http: Http,
         sources: Sources,
@@ -172,9 +202,10 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             Rig {
                 cache: Cache::new(dir.path().into(), t0()),
-                _dir: dir,
+                dir,
                 http: Http::new().unwrap(),
                 sources: Sources {
+                    npm: server.url(),
                     osv: server.url(),
                     kev: format!("{}/kev.json", server.url()),
                     epss: format!("{}/epss", server.url()),
@@ -188,8 +219,36 @@ mod tests {
         }
     }
 
-    fn t0() -> chrono::DateTime<Utc> {
+    fn t0() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 11, 3, 0, 0, 0).unwrap()
+    }
+
+    // 그 아래 보통 파일의 수
+    fn files_under(dir: &Path) -> usize {
+        let mut count = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                count += files_under(&entry.path());
+            } else if kind.is_file() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    const PIECE: &str = "@demo/tool-plat";
+    const PIECE_PATH: &str = "/@demo%2Ftool-plat";
+    const PIECE_AT: &str = "2026-11-02T23:00:00Z";
+
+    // 3.1.1이 그때 올라온 조각의 문서
+    fn piece_doc(at: &str) -> String {
+        json!({"versions": {"3.1.1": {}}, "time": {"3.1.1": at}}).to_string()
+    }
+
+    fn at(text: &str) -> DateTime<Utc> {
+        text.parse().unwrap()
     }
 
     const MODIFIED: &str = "2026-11-01T00:00:00.000000Z";
@@ -616,5 +675,271 @@ mod tests {
         );
         batch.assert();
         kev.assert();
+    }
+
+    // 토큰을 쥔 클라이언트로도 인증 없이 한 번만 묻고, 캐시 폴더에는 아무것도 남기지 않는다.
+    #[test]
+    fn a_piece_is_asked_once_without_a_login_or_a_cache() {
+        let mut server = mockito::Server::new();
+        let piece = server
+            .mock("GET", PIECE_PATH)
+            .match_header("authorization", Matcher::Missing)
+            .with_body(piece_doc(PIECE_AT))
+            .expect(1)
+            .create();
+        let rig = Rig {
+            http: Http::with_token_at(demo_token("demo-token-1"), &server.url()).unwrap(),
+            ..Rig::new(&server)
+        };
+        let mut net = rig.net();
+        let mut lookups = Lookups::new(&mut net, CAP, Instant::now);
+        for _ in 0..2 {
+            assert_eq!(
+                lookups.piece_ready_at(PIECE, v("3.1.1")),
+                Some(at(PIECE_AT))
+            );
+        }
+        piece.assert();
+        assert_eq!(files_under(rig.dir.path()), 0);
+    }
+
+    // 버전의 자리와 나온 때가 모두 있고 자기가 기대는 꾸러미가 없어야 한다. 읽지 못한 답도 기억한다.
+    #[test]
+    fn a_piece_is_ready_only_with_its_place_and_time() {
+        let with = |meta: serde_json::Value| {
+            json!({"versions": {"3.1.1": meta}, "time": {"3.1.1": PIECE_AT}}).to_string()
+        };
+        let future = "2099-01-01T00:00:00Z";
+        let cases = [
+            ("404", 404, piece_doc(PIECE_AT), None),
+            ("500", 500, piece_doc(PIECE_AT), None),
+            ("풀리지 않는 몸", 200, "{".to_string(), None),
+            (
+                "버전 없음",
+                200,
+                json!({"versions": {"3.1.0": {}}, "time": {"3.1.0": PIECE_AT}}).to_string(),
+                None,
+            ),
+            (
+                "versions에만 있음",
+                200,
+                json!({"versions": {"3.1.1": {}}, "time": {}}).to_string(),
+                None,
+            ),
+            (
+                "time에만 있음",
+                200,
+                json!({"versions": {}, "time": {"3.1.1": PIECE_AT}}).to_string(),
+                None,
+            ),
+            (
+                "자기 선택 꾸러미",
+                200,
+                with(json!({"optionalDependencies": {"demo-dep": "1"}})),
+                None,
+            ),
+            (
+                "자기 dependencies",
+                200,
+                with(json!({"dependencies": {"demo-dep": "1"}})),
+                None,
+            ),
+            (
+                "자기 peerDependencies",
+                200,
+                with(json!({"peerDependencies": {"demo-dep": "1"}})),
+                None,
+            ),
+            // 지금과 견주는 것은 부르는 쪽이다.
+            ("앞날의 때", 200, piece_doc(future), Some(at(future))),
+        ];
+        for (name, status, body, expected) in cases {
+            let mut server = mockito::Server::new();
+            let piece = server
+                .mock("GET", PIECE_PATH)
+                .with_status(status)
+                .with_body(body)
+                .expect(1)
+                .create();
+            let rig = Rig::new(&server);
+            let mut net = rig.net();
+            let mut lookups = Lookups::new(&mut net, CAP, Instant::now);
+            for _ in 0..2 {
+                assert_eq!(
+                    lookups.piece_ready_at(PIECE, v("3.1.1")),
+                    expected,
+                    "{name}"
+                );
+            }
+            assert!(piece.matched(), "요청이 한 번이 아님: {name}");
+        }
+    }
+
+    // 조각도 같은 시간을 쓴다. 시간이 없으면 묻지 않고, 묻지 못한 것은 기억하지 않는다.
+    #[test]
+    fn no_piece_is_asked_when_the_time_is_gone() {
+        let mut server = mockito::Server::new();
+        let quiet = server.mock("GET", PIECE_PATH).expect(0).create();
+        let rig = Rig::new(&server);
+        let mut net = rig.net();
+        let mut lookups = Lookups::new(&mut net, Duration::ZERO, Instant::now);
+        assert_eq!(lookups.piece_ready_at(PIECE, v("3.1.1")), None);
+        assert!(lookups.pieces.is_empty());
+        quiet.assert();
+
+        // 첫 조각이 위를 다 쓴다(걸음이 한 시간인 까닭은 위의 시험과 같다).
+        let mut server = mockito::Server::new();
+        let first = server
+            .mock("GET", PIECE_PATH)
+            .with_body(piece_doc(PIECE_AT))
+            .expect(1)
+            .create();
+        let second = server.mock("GET", "/@demo%2Ftool-other").expect(0).create();
+        let batch = mock_batch(&mut server, Matcher::Any, &[&[]])
+            .expect(0)
+            .create();
+        let rig = Rig::new(&server);
+        let mut net = rig.net();
+        let hour = Duration::from_secs(3600);
+        restart(hour);
+        let mut lookups = Lookups::new(&mut net, hour, ticking);
+        assert_eq!(
+            lookups.piece_ready_at(PIECE, v("3.1.1")),
+            Some(at(PIECE_AT))
+        );
+        assert_eq!(lookups.piece_ready_at("@demo/tool-other", v("3.1.1")), None);
+        assert_eq!(lookups.facts(&[key("3.1.1")], false), [Fact::Unread]);
+        // 이미 읽어 둔 답은 시간이 없어도 그대로다.
+        assert_eq!(
+            lookups.piece_ready_at(PIECE, v("3.1.1")),
+            Some(at(PIECE_AT))
+        );
+        for mock in [first, second, batch] {
+            mock.assert();
+        }
+    }
+
+    // 보안 쪽의 연결이 실패해 그 Net에서 npm이 막혀도, 나온 날 쪽의 Net은 그대로 읽는다.
+    // 연결 실패의 경우다. 요청 한도의 경우는 바로 아래 시험이 본다.
+    #[test]
+    fn a_failed_piece_does_not_stop_the_dates() {
+        let mut server = mockito::Server::new();
+        let doc = json!({
+            "dist-tags": {"latest": "3.1.1"},
+            "versions": {"3.1.1": {}},
+            "time": {"3.1.1": PIECE_AT},
+        });
+        let read = server
+            .mock("GET", "/demo-tool")
+            .with_body(doc.to_string())
+            .expect(1)
+            .create();
+        let rig = Rig::new(&server);
+        let closed = Sources {
+            npm: "http://127.0.0.1:9".into(),
+            ..rig.sources.clone()
+        };
+        let mut vuln_net = Net::new(&rig.http, &rig.cache, &closed, false, t0());
+        let mut lookups = Lookups::new(&mut vuln_net, CAP, Instant::now);
+        assert_eq!(lookups.piece_ready_at(PIECE, v("3.1.1")), None);
+
+        let mut dates_net = rig.net();
+        let candidates = Dates::new(&mut dates_net)
+            .of(&ProgramSource::Npm("demo-tool".into()))
+            .unwrap();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|c| (c.version, c.at))
+                .collect::<Vec<_>>(),
+            [(v("3.1.1"), at(PIECE_AT))]
+        );
+        read.assert();
+    }
+
+    // 알려진 한계: 조각의 문서가 요청 한도로 답하며 다시 찰 때를 알려 주면, 같은 캐시 폴더를 쓰는 나온 날 쪽도 그때까지 묻지 않는다.
+    // 같은 레지스트리의 진짜 한도라 고치지 않는 동작이다.
+    #[test]
+    fn a_limited_piece_also_limits_the_dates() {
+        let mut server = mockito::Server::new();
+        let piece = server
+            .mock("GET", PIECE_PATH)
+            .with_status(429)
+            .with_header("retry-after", "1800")
+            .expect(1)
+            .create();
+        let quiet = server.mock("GET", "/demo-tool").expect(0).create();
+        let rig = Rig::new(&server);
+        let mut vuln_net = rig.net();
+        let mut lookups = Lookups::new(&mut vuln_net, CAP, Instant::now);
+        assert_eq!(lookups.piece_ready_at(PIECE, v("3.1.1")), None);
+
+        let mut dates_net = rig.net();
+        assert_eq!(
+            Dates::new(&mut dates_net).of(&ProgramSource::Npm("demo-tool".into())),
+            Err(DatesProblem::Limited)
+        );
+        for mock in [piece, quiet] {
+            mock.assert();
+        }
+    }
+
+    // 별칭은 (P, V-<꼬리>), 조각은 (이름, V)로 묻고, 급한 취약점은 답에 실리지 않는다.
+    #[test]
+    fn own_packages_are_asked_verbatim_and_only_for_malice() {
+        let mut server = mockito::Server::new();
+        let own = |name: &str, version: &str| PackageKey {
+            name: name.into(),
+            version: version.into(),
+            ..key("3.1.1")
+        };
+        let keys = [
+            own("@demo/tool", "3.1.1-plat"),
+            own("@demo/tool-plat", "3.1.1"),
+        ];
+        let asked = Matcher::Json(json!({"queries": [
+            {"package": {"ecosystem": "npm", "name": "@demo/tool"}, "version": "3.1.1-plat"},
+            {"package": {"ecosystem": "npm", "name": "@demo/tool-plat"}, "version": "3.1.1"},
+        ]}));
+        let batch = mock_batch(
+            &mut server,
+            asked,
+            &[&["GHSA-demo-0001"], &["MAL-2099-0001"]],
+        )
+        .expect(1)
+        .create();
+        let affects = |name: &str| {
+            json!([{
+                "package": {"ecosystem": "npm", "name": name},
+                "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "3.1.1"}]}]}])
+        };
+        let severe = mock_detail(
+            &mut server,
+            "GHSA-demo-0001",
+            json!({"affected": affects("@demo/tool"), "database_specific": {"severity": "HIGH"}}),
+        )
+        .expect(1)
+        .create();
+        let bad = mock_detail(
+            &mut server,
+            "MAL-2099-0001",
+            json!({"affected": affects("@demo/tool-plat")}),
+        )
+        .expect(1)
+        .create();
+        let kev = mock_kev(&mut server).expect(0).create();
+        let rig = Rig::new(&server);
+        let mut net = rig.net();
+        let mut lookups = Lookups::new(&mut net, CAP, Instant::now);
+        assert_eq!(
+            lookups.facts(&keys, false),
+            [
+                Fact::Ungraded { malicious: false },
+                Fact::Ungraded { malicious: true }
+            ]
+        );
+        for mock in [batch, severe, bad, kev] {
+            mock.assert();
+        }
     }
 }

@@ -1,9 +1,10 @@
-//! 읽은 줄마다 올릴지와 그 까닭을 정합니다(설계 6.5의 2. 고르기). 순수 함수이고 나온 날 목록과 취약점의 사실, npm 쪽의 두 답은 부르는 쪽이 넘깁니다.
+//! 읽은 줄마다 올릴지와 그 까닭을 정합니다(설계 6.5의 2. 고르기). 순수 함수이고 나온 날 목록과 취약점의 사실,
+//! npm 쪽의 세 답(선택 꾸러미, 장비의 npm, 조각이 올라온 때)은 부르는 쪽이 넘깁니다.
 //! 평소 버전은 `pick`이 고르고, 3일 대기의 보안 예외는 `exception`의 판정을 그대로 따릅니다. 닫힌 예외는 평소의 올리기를 막지 않습니다.
 
 use chrono::{DateTime, SubsecRound, Utc};
 
-use crate::collect::lockfile::PackageKey;
+use crate::collect::lockfile::{PackageKey, matches_private_pattern};
 use crate::reach::ProgramOutcome;
 use crate::reach::classify::MODULES;
 use crate::report::Install;
@@ -37,7 +38,7 @@ pub struct Seen<'a> {
     pub tail: bool,
 }
 
-/// 올리는 줄이 장비로 보낼 값. Claude 설치 프로그램은 뒤의 셋이 빈 글이다.
+/// 올리는 줄이 장비로 보낼 값. Claude 설치 프로그램은 `package`, `prefix`, `before`가 빈 글이다.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Go {
     pub from: String,
@@ -48,6 +49,8 @@ pub struct Go {
     pub before: String,
     /// 3일 대기의 보안 예외로 고른 버전인가.
     pub exception: bool,
+    /// 예외의 줄이 나이 검사에서 함께 뺄 조각의 이름. 예외가 아니거나 조각이 없으면 비어 있다.
+    pub pieces: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -65,19 +68,23 @@ pub struct Asks<'a> {
     pub dates: &'a mut dyn FnMut(&ProgramSource) -> Result<Vec<Candidate>, DatesProblem>,
     /// 열쇠마다의 사실(같은 길이, 같은 차례).
     pub facts: &'a mut FactsAsk<'a>,
-    /// 그 곳의 그 버전에 선택 꾸러미가 있는가(이미 읽은 문서로 답한다).
+    /// 그 곳의 그 버전의 선택 꾸러미: 없음, 모두 자기 것(별칭과 조각), 그 밖(남의 것이 있음, 32개를 넘음, 읽지 못함). 이미 읽은 문서로 답한다.
     pub optional: &'a mut dyn FnMut(&ProgramSource, Exact3) -> Optional,
     /// 이 장비에서 그 꾸러미 폴더의 올리기가 쓸 npm의 판. 읽지 못하면 `None`.
     pub npm: &'a mut dyn FnMut(&str) -> Option<Exact3>,
+    /// 그 조각의 그 버전이 올라온 때(보안 조회로 이번 실행에서 받는다). 읽지 못하면 None.
+    pub pieces: &'a mut dyn FnMut(&str, Exact3) -> Option<DateTime<Utc>>,
 }
 
-/// 예외를 여는 조건 가운데 부르는 쪽이 아는 둘. 기본값은 따지지 않음이다.
+/// 예외를 여는 조건 가운데 부르는 쪽이 아는 셋. 기본값은 따지지 않음이다.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rule {
     /// 취약점 조회의 두 주소가 기본값인가.
     pub trusted: bool,
     /// 이 항목의 예외 시도가 쉬는 중인가.
     pub resting: bool,
+    /// npm 레지스트리의 주소가 기본값인가. 조각이 있을 때만 본다.
+    pub npm_default: bool,
 }
 
 /// 고른 답과 그 줄의 꼬리.
@@ -168,7 +175,8 @@ pub fn fit(
 }
 
 /// 줄 하나를 차례대로 보고 처음 걸린 것을 답한다. 나온 날 목록은 ⑤까지 지난 줄에서만 꼭 한 번 묻고,
-/// 취약점의 사실은 그 목록까지 읽은 줄에서만 길어야 두 번 묻는다. 선택 꾸러미와 장비의 npm은 예외가 열리려는 npm 전역 줄에서만 묻는다.
+/// 취약점의 사실은 그 목록까지 읽은 줄에서만 묻는다: 고르기에 길어야 두 번이고, 예외 버전에 자기 선택 꾸러미가 있을 때만
+/// 그것들의 악성 여부를 묻는 한 번이 더해진다. 선택 꾸러미와 장비의 npm, 조각이 올라온 때는 예외가 열리려는 npm 전역 줄에서만 묻는다.
 pub fn choose(
     seen: &Seen,
     homes: [&str; 2],
@@ -224,7 +232,8 @@ pub fn choose(
         Some(_) if rule.trusted => Asking::Exception,
         Some(_) => Asking::MaliciousOnly,
     };
-    // ⑨ 사실. 물을 것이 없을 때까지, 길어야 두 번 묻는다.
+    // ⑨ 사실. 고르기의 사실은 물을 것이 없을 때까지, 길어야 두 번 묻는다.
+    // 예외 버전에 자기 선택 꾸러미가 있으면 ⑪에서 그것들의 악성 여부를 묻는 한 번이 더해진다.
     let list: Vec<(Exact3, DateTime<Utc>)> = candidates.iter().map(|c| (c.version, c.at)).collect();
     let input = Input {
         installed: &installed,
@@ -256,8 +265,8 @@ pub fn choose(
         facts: &facts,
         ..input
     });
-    // ⑪ 답.
-    let go = |to: Exact3, exception: bool| {
+    // ⑪ 답. 조각의 이름은 열린 예외의 npm 줄에만 실린다. 평소 버전과 Claude 줄은 늘 빈 목록이다.
+    let go = |to: Exact3, exception: bool, pieces: Vec<String>| {
         Choice::Go(Go {
             from: version.clone(),
             to,
@@ -273,28 +282,44 @@ pub fn choose(
                 Method::NpmGlobal | Method::NpmException => before_of(now),
             },
             exception,
+            pieces,
         })
     };
     if verdict.usual == Usual::Malicious {
         return Choice::Skip(Skip::Malicious).into();
     }
     let closed = match verdict.exception {
-        Exception::Open(to) => match held_back(asks, &fitted, to, rule) {
-            None => {
-                return Chosen {
-                    choice: go(to, true),
-                    note: Note {
-                        exception: true,
-                        ..Note::default()
-                    },
-                };
+        Exception::Open(to) => {
+            let opened = match &key {
+                Some(key) => {
+                    let held = Held {
+                        key,
+                        private,
+                        rule,
+                        now,
+                    };
+                    held_back(asks, &fitted, to, &held)
+                }
+                // 열쇠가 없는 줄은 묻지 않으므로 예외가 열리지 않는다. 그래도 여기에 닿으면 묻지 못한 것으로 닫는다.
+                None => Err(Closed::Unread),
+            };
+            match opened {
+                Ok(pieces) => {
+                    return Chosen {
+                        choice: go(to, true, pieces),
+                        note: Note {
+                            exception: true,
+                            ..Note::default()
+                        },
+                    };
+                }
+                Err(why) => Some(why),
             }
-            why => why,
-        },
+        }
         Exception::Closed(why) => closed_of(why),
     };
     let (choice, unverified) = match (verdict.usual, usual) {
-        (Usual::Go { unverified }, Some(to)) => (go(to, false), unverified),
+        (Usual::Go { unverified }, Some(to)) => (go(to, false, Vec::new()), unverified),
         _ => (
             Choice::Skip(Skip::NoNewer {
                 waiting: waiting.map(|(version, at)| (version.to_string(), at)),
@@ -312,24 +337,117 @@ pub fn choose(
     }
 }
 
-// 고르기가 낸 예외 버전을 막는 까닭. 선택 꾸러미, 장비의 npm(둘 다 npm 전역만), 예외의 쉼의 차례로 보고 처음 걸린 것 하나다.
-// 앞에서 걸리면 뒤는 묻지 않는다: 선택 꾸러미가 있으면 장비에 닿지 않는다.
-fn held_back(asks: &mut Asks<'_>, fitted: &Fitted, to: Exact3, rule: Rule) -> Option<Closed> {
-    match fitted.method {
-        Method::ClaudeNative => {}
-        Method::NpmGlobal | Method::NpmException => {
-            if (asks.optional)(&fitted.source, to) != Optional::Absent {
-                return Some(Closed::Optional);
-            }
-            if (asks.npm)(&fitted.prefix).is_none_or(|npm| npm < NPM_FLOOR) {
-                return Some(Closed::OldNpm);
-            }
-        }
-    }
-    rule.resting.then_some(Closed::Resting)
+// 예외 버전을 막을지 볼 때 고르기에서 넘겨받는 값: 본체를 물은 열쇠, 비공개 이름의 패턴, 부르는 쪽이 아는 조건,
+// 그리고 고르기가 초 아래를 버린 지금이다.
+struct Held<'x> {
+    key: &'x PackageKey,
+    private: &'x [String],
+    rule: Rule,
+    now: DateTime<Utc>,
 }
 
-// 열쇠의 버전만 바꿔 묻는다. 돌아온 수가 물은 수와 다르면 어느 답이 어느 버전의 것인지 모르므로 모두 읽지 못한 것이다.
+// 고르기가 낸 예외 버전을 막는 까닭이거나, 막지 않으면 나이 검사에서 함께 뺄 조각의 이름들이다(조각이 없으면 빈 목록).
+// 차례대로 보고 처음 걸린 것 하나로 닫는다. 앞에서 걸리면 뒤는 묻지 않는다. Claude 설치 프로그램은 ③만 본다.
+//  ① 선택 꾸러미: 없거나 모두 자기 것(자기 이름의 별칭, 같은 scope의 조각)이어야 한다. 조각이 있으면 그 이름들을 내보내도 되어야 한다.
+//     장비에도 망에도 닿지 않는다.
+//  ② 장비의 npm이 아래 이상인가.
+//  ③ 예외의 쉼.
+//  ④ 자기 것이 모두 올라와 있는가: 별칭은 이미 읽은 문서로 먼저 보고, 조각은 이름마다 문서를 물어 걸린 첫 조각에서 멈춘다.
+//     꼭 기대는 꾸러미나 선택 꾸러미가 딸린 것은 올라온 때가 없는 것으로 온다.
+//  ⑤ 자기 것의 악성 여부를 한 번에, 등급 없이 묻는다. 급한 취약점은 따지지 않는다: 별칭의 버전은 예외 버전보다 낮게 읽혀
+//     거기서 고친 것이 남아 보일 수 있다.
+// 선택 꾸러미가 없으면 ④와 ⑤는 하지 않는다.
+fn held_back(
+    asks: &mut Asks<'_>,
+    fitted: &Fitted,
+    to: Exact3,
+    held: &Held<'_>,
+) -> Result<Vec<String>, Closed> {
+    let own = match fitted.method {
+        Method::ClaudeNative => None,
+        Method::NpmGlobal | Method::NpmException => {
+            // ①
+            let own = match (asks.optional)(&fitted.source, to) {
+                Optional::Absent => None,
+                Optional::Own(own)
+                    if pieces_allowed(&own.pieces, held.private, held.rule.npm_default) =>
+                {
+                    Some(own)
+                }
+                Optional::Own(_) | Optional::Present | Optional::Unread => {
+                    return Err(Closed::Optional);
+                }
+            };
+            // ②
+            if (asks.npm)(&fitted.prefix).is_none_or(|npm| npm < NPM_FLOOR) {
+                return Err(Closed::OldNpm);
+            }
+            own
+        }
+    };
+    // ③
+    if held.rule.resting {
+        return Err(Closed::Resting);
+    }
+    let Some(own) = own else {
+        return Ok(Vec::new());
+    };
+    // ④ 올라온 때가 읽혔고 앞날이 아니어야 한다. 본체만 먼저 올라온 틈에 열면 npm이 아직 없는 것을 조용히 뺀다.
+    let published = |at: Option<DateTime<Utc>>| at.is_some_and(|at| at <= held.now);
+    let ready = own.aliases.iter().all(|alias| published(alias.at))
+        && own
+            .pieces
+            .iter()
+            .all(|name| published((asks.pieces)(name, to)));
+    if !ready {
+        return Err(Closed::Optional);
+    }
+    // ⑤ 별칭은 (본체의 이름, 별칭의 버전)으로, 조각은 (조각의 이름, 예외 버전)으로 묻는다.
+    let keys: Vec<PackageKey> = own
+        .aliases
+        .iter()
+        .map(|alias| PackageKey {
+            version: alias.version.clone(),
+            ..held.key.clone()
+        })
+        .chain(own.pieces.iter().map(|name| PackageKey {
+            ecosystem: held.key.ecosystem,
+            name: name.clone(),
+            version: to.to_string(),
+        }))
+        .collect();
+    let answers = ask_keys(asks, &keys, false);
+    let malicious = |fact: &Fact<Exact3>| {
+        matches!(
+            fact,
+            Fact::Ungraded { malicious: true }
+                | Fact::Graded {
+                    malicious: true,
+                    ..
+                }
+        )
+    };
+    // 악성과 읽지 못함이 함께 있으면 악성의 까닭이다.
+    if answers.iter().any(malicious) {
+        return Err(Closed::FixNotClean);
+    }
+    if answers.contains(&Fact::Unread) {
+        return Err(Closed::Unread);
+    }
+    Ok(own.pieces)
+}
+
+// 열쇠들을 한 번에 묻는다. 돌아온 수가 물은 수와 다르면 어느 답이 어느 열쇠의 것인지 모르므로 모두 읽지 못한 것이다.
+fn ask_keys(asks: &mut Asks<'_>, keys: &[PackageKey], grade: bool) -> Vec<Fact<Exact3>> {
+    let answers = (asks.facts)(keys, grade);
+    if answers.len() == keys.len() {
+        answers
+    } else {
+        vec![Fact::Unread; keys.len()]
+    }
+}
+
+// 열쇠의 버전만 바꿔 묻는다.
 fn ask_facts(
     asks: &mut Asks<'_>,
     key: &PackageKey,
@@ -343,12 +461,7 @@ fn ask_facts(
             ..key.clone()
         })
         .collect();
-    let answers = (asks.facts)(&keys, grade);
-    if answers.len() == keys.len() {
-        answers
-    } else {
-        vec![Fact::Unread; keys.len()]
-    }
+    ask_keys(asks, &keys, grade)
 }
 
 // 닫힌 까닭을 줄의 꼬리로. 따지지 않았거나, 여는 등급이 없거나, 평소 버전으로 충분하면 꼬리가 없다.
@@ -368,7 +481,7 @@ pub fn before_of(now: DateTime<Utc>) -> String {
 }
 
 /// 장비로 보내도 되는 npm 꾸러미 이름인가. 영문 소문자·숫자로 시작하는 이름이나 `@범위/이름`이고
-/// 조각의 글자는 소문자·숫자·`.`·`_`·`-`, 모두 214자까지.
+/// `/`로 나눈 토막의 글자는 소문자·숫자·`.`·`_`·`-`, 모두 214자까지.
 pub fn npm_name_ok(name: &str) -> bool {
     fn piece(text: &str) -> bool {
         text.bytes()
@@ -387,6 +500,16 @@ pub fn npm_name_ok(name: &str) -> bool {
             .is_some_and(|(scope, base)| piece(scope) && piece(base)),
         None => piece(name),
     }
+}
+
+// 조각의 이름을 밖으로 내보내고 나이 검사에서 빼도 되는가. 조각이 없으면 주소를 보지 않는다.
+// 이름 하나라도 이름 검사를 지나지 못하거나 비공개 이름의 패턴에 걸리면 전부 거짓이다.
+fn pieces_allowed(pieces: &[String], private: &[String], npm_default: bool) -> bool {
+    pieces.is_empty()
+        || (npm_default
+            && pieces
+                .iter()
+                .all(|name| npm_name_ok(name) && !matches_private_pattern(name, private)))
 }
 
 /// 꾸러미 폴더 `<P>`: 실제 경로에서 첫 `/lib/node_modules/`의 앞.
@@ -425,6 +548,9 @@ mod tests {
     use crate::reach::Place;
     use crate::report::{Install, InstallKind as K, ProgramProblem};
     use crate::rules::program::INSTALL_TABLE;
+    use crate::update::version::{Alias, Own, npm_optional, npm_ready_at};
+    use serde_json::{Value, json};
+    use std::cell::RefCell;
 
     const HOMES: [&str; 2] = ["/opt/demo-home", "/data/opt/demo-home"];
     const CLAUDE: &str = "/opt/demo-home/.local/share/claude/versions/2.1.97";
@@ -512,6 +638,7 @@ mod tests {
             facts: &mut all_clean,
             optional: &mut no_optional,
             npm: &mut no_npm,
+            pieces: &mut no_pieces,
         };
         let chosen = choose(&seen, homes, src, &[], &mut asks, Rule::default(), now());
         (chosen.choice, asked)
@@ -522,13 +649,18 @@ mod tests {
         keys.iter().map(|_| clean()).collect()
     }
 
-    // 불리면 안 되는 두 물음: Claude 줄과 예외가 열리지 않은 줄은 선택 꾸러미도 npm도 묻지 않는다.
+    // 불리면 안 되는 세 물음: Claude 줄과 예외가 열리지 않은 줄은 선택 꾸러미도 npm도 묻지 않는다.
+    // 조각이 올라온 때는 자기 조각이 있는 예외에서만 묻는다.
     fn no_optional(_: &ProgramSource, _: Exact3) -> Optional {
         panic!("선택 꾸러미를 물었다")
     }
 
     fn no_npm(_: &str) -> Option<Exact3> {
         panic!("장비의 npm을 물었다")
+    }
+
+    fn no_pieces(_: &str, _: Exact3) -> Option<DateTime<Utc>> {
+        panic!("조각이 올라온 때를 물었다")
     }
 
     // 사실을 바꿔 넣어 Claude 줄 하나를 고른다(깔린 것은 2.1.97). 돌려주는 것: 답과, 물은 것(버전들, 등급을 세는가)의 차례.
@@ -563,6 +695,7 @@ mod tests {
             facts: &mut ask,
             optional: &mut no_optional,
             npm: &mut no_npm,
+            pieces: &mut no_pieces,
         };
         let src = sources(&[], &[]);
         let got = choose(&seen, HOMES, &src, &private, &mut asks, rule, now());
@@ -595,6 +728,7 @@ mod tests {
     const TRUSTED: Rule = Rule {
         trusted: true,
         resting: false,
+        npm_default: true,
     };
 
     // 깔린 2.1.97과 평소 2.1.98에 닿고 2.1.99에서 고쳐진 권고(설계 5절의 2번)
@@ -814,6 +948,7 @@ mod tests {
             facts: &mut all_clean,
             optional: &mut no_optional,
             npm: &mut no_npm,
+            pieces: &mut no_pieces,
         };
         assert_eq!(
             choose(&tailed, HOMES, &src, &[], &mut asks, Rule::default(), now()).choice,
@@ -830,6 +965,7 @@ mod tests {
             facts: &mut all_clean,
             optional: &mut no_optional,
             npm: &mut no_npm,
+            pieces: &mut no_pieces,
         };
         assert!(matches!(
             choose(&plain, HOMES, &src, &[], &mut asks, Rule::default(), now()).choice,
@@ -857,6 +993,7 @@ mod tests {
             facts: &mut all_clean,
             optional: &mut no_optional,
             npm: &mut no_npm,
+            pieces: &mut no_pieces,
         };
         assert_eq!(
             choose(&seen, HOMES, &src, &[], &mut asks, Rule::default(), now()).choice,
@@ -1119,6 +1256,34 @@ mod tests {
     }
 
     #[test]
+    fn pieces_allowed_looks_at_every_name_and_the_address() {
+        let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let two = list(&["@demo/tool-plat", "@demo/tool-secret"]);
+        assert!(pieces_allowed(&two, &[], true));
+        assert!(!pieces_allowed(&two, &[], false));
+        // P(@demo/tool)는 지나고 조각 하나만 걸리는 패턴. 대소문자는 가리지 않는다
+        assert!(!pieces_allowed(&two, &list(&["@demo/tool-secret"]), true));
+        assert!(!pieces_allowed(&two, &list(&["@DEMO/tool-s"]), true));
+        assert!(pieces_allowed(&two, &list(&["@other/"]), true));
+        // 조각이 없으면(별칭뿐) 주소를 보지 않는다
+        assert!(pieces_allowed(&[], &list(&["@demo/"]), false));
+        let long = format!("@demo/tool-{}", "a".repeat(204)); // 215자
+        for odd in [
+            "@demo/tool-*",
+            "@demo/tool-a,b",
+            "@demo/Tool-a",
+            "@demo/tool-a\n",
+            "",
+            &long,
+        ] {
+            assert!(
+                !pieces_allowed(&list(&["@demo/tool-plat", odd]), &[], true),
+                "{odd:?}"
+            );
+        }
+    }
+
+    #[test]
     fn an_installed_version_that_is_not_three_parts_cannot_be_compared() {
         let claude = row(K::ClaudeNative, None, "2.1", CLAUDE);
         assert_eq!(
@@ -1217,6 +1382,7 @@ mod tests {
             prefix: "".into(),
             before: "".into(),
             exception: false,
+            pieces: vec![],
         };
         assert_eq!(
             run(
@@ -1239,6 +1405,7 @@ mod tests {
             prefix: "/opt/demo-home/.npm-global".into(),
             before: before_of(now()),
             exception: false,
+            pieces: vec![],
         };
         assert_eq!(
             run(
@@ -1278,6 +1445,7 @@ mod tests {
                 facts: &mut all_clean,
                 optional: &mut no_optional,
                 npm: &mut no_npm,
+                pieces: &mut no_pieces,
             };
             let at = t + chrono::Duration::milliseconds(900);
             choose(&seen, HOMES, &src, &[], &mut asks, Rule::default(), at).choice
@@ -1299,6 +1467,7 @@ mod tests {
                 prefix: "/opt/demo-home/.npm-global".into(),
                 before: "2026-12-15T03:04:05Z".into(),
                 exception: false,
+                pieces: vec![],
             })
         );
     }
@@ -1329,6 +1498,7 @@ mod tests {
                     prefix: "".into(),
                     before: "".into(),
                     exception: true,
+                    pieces: vec![],
                 }),
                 note: Note {
                     exception: true,
@@ -1445,6 +1615,7 @@ mod tests {
         let rule = Rule {
             trusted: true,
             resting: true,
+            npm_default: true,
         };
         let two = || vec![old("2.1.98"), fresh("2.1.99")];
         let (got, asked) = chosen_with(two(), rule, &[], &fixed_in_99);
@@ -1539,6 +1710,7 @@ mod tests {
                 facts: &mut facts,
                 optional: &mut no_optional,
                 npm: &mut no_npm,
+                pieces: &mut no_pieces,
             };
             let src = sources(&[], &[]);
             let got = choose(&seen, HOMES, &src, &[], &mut asks, TRUSTED, now());
@@ -1596,7 +1768,7 @@ mod tests {
         let mut has_optional = |source: &ProgramSource, version: Exact3| {
             assert_eq!(*source, ProgramSource::Npm("demo-pkg".into()));
             optional_asked.push(version.to_string());
-            optional
+            optional.clone()
         };
         let mut npm_of = |prefix: &str| {
             npm_asked.push(prefix.to_string());
@@ -1607,6 +1779,7 @@ mod tests {
             facts: &mut ask,
             optional: &mut has_optional,
             npm: &mut npm_of,
+            pieces: &mut no_pieces,
         };
         let got = choose(&seen, HOMES, &src, &[], &mut asks, rule, now());
         NpmRun {
@@ -1641,6 +1814,7 @@ mod tests {
                     prefix: PREFIX.into(),
                     before: before_of(now()),
                     exception: true,
+                    pieces: vec![],
                 }),
                 note: Note {
                     exception: true,
@@ -1665,6 +1839,7 @@ mod tests {
         let resting = Rule {
             trusted: true,
             resting: true,
+            npm_default: true,
         };
         let (floor, low) = (Some("11.17.0"), Some("11.16.999"));
         for (optional, npm, rule, closed, npm_calls) in [
@@ -1682,7 +1857,7 @@ mod tests {
             (Optional::Absent, None, resting, Closed::OldNpm, 1),
             (Optional::Absent, floor, resting, Closed::Resting, 1),
         ] {
-            let run = chosen_npm(rule, &fixed_in_102, optional, npm);
+            let run = chosen_npm(rule, &fixed_in_102, optional.clone(), npm);
             assert!(
                 matches!(&run.got.choice, Choice::Go(go)
                     if go.to.to_string() == "1.0.1" && go.method == Method::NpmGlobal && !go.exception),
@@ -1780,6 +1955,7 @@ mod tests {
                 facts: &mut facts,
                 optional: &mut no_optional,
                 npm: &mut no_npm,
+                pieces: &mut no_pieces,
             };
             let when = t + chrono::Duration::milliseconds(900);
             choose(&seen, HOMES, &src, &[], &mut asks, TRUSTED, when)
@@ -1796,6 +1972,573 @@ mod tests {
             let got = released_at(t + chrono::Duration::milliseconds(ms));
             assert!(goes_the_usual_way(&got), "{ms}: {got:?}");
             assert_eq!(got.note.closed, Some(Closed::NoFix), "{ms}");
+        }
+    }
+
+    // 자기 선택 꾸러미(별칭, 조각)가 있는 npm 전역 줄 하나를 고르는 틀. 조회의 답을 칸마다 바꿔 넣는다.
+    struct OwnCase<'t> {
+        rule: Rule,
+        private: &'t [&'t str],
+        optional: Optional,
+        npm: Option<&'t str>,
+        piece_at: &'t dyn Fn(&str) -> Option<DateTime<Utc>>,
+        facts: &'t dyn Fn(&str, &str, bool) -> Fact<Exact3>, // (이름, 버전, 등급)
+    }
+
+    // 하루 전에 올라왔다고 답한다.
+    fn day_ago(_: &str) -> Option<DateTime<Utc>> {
+        Some(now() - chrono::Duration::days(1))
+    }
+
+    // 본체(@demo/tool의 세 자리 버전)에는 fixed_in_102와 같이, 별칭과 조각에는 악성 기록이 없다고만 답한다.
+    fn own_facts(name: &str, version: &str, grade: bool) -> Fact<Exact3> {
+        if name == "@demo/tool" && Exact3::parse(version).is_some() {
+            fixed_in_102(version, grade)
+        } else {
+            Fact::Ungraded { malicious: false }
+        }
+    }
+
+    // own_facts로 물음 하나를 통째로 답한다.
+    fn own_answers(keys: &[PackageKey], grade: bool) -> Vec<Fact<Exact3>> {
+        keys.iter()
+            .map(|key| own_facts(&key.name, &key.version, grade))
+            .collect()
+    }
+
+    // 별칭(버전, 올라온 때)들과 조각의 이름들로 지은 "모두 자기 것".
+    fn own(aliases: &[(&str, Option<DateTime<Utc>>)], pieces: &[&str]) -> Optional {
+        Optional::Own(Own {
+            aliases: aliases
+                .iter()
+                .map(|(version, at)| Alias {
+                    version: version.to_string(),
+                    at: *at,
+                })
+                .collect(),
+            pieces: pieces.iter().map(|name| name.to_string()).collect(),
+        })
+    }
+
+    // 별칭 1.0.2-plat과 조각 @demo/tool-plat이 하루 전에 올라와 있고 악성 기록이 없다. 장비의 npm은 11.17.0, 주소는 모두 기본값이다.
+    fn own_case() -> OwnCase<'static> {
+        OwnCase {
+            rule: TRUSTED,
+            private: &[],
+            optional: own(&[("1.0.2-plat", day_ago(""))], &["@demo/tool-plat"]),
+            npm: Some("11.17.0"),
+            piece_at: &day_ago,
+            facts: &own_facts,
+        }
+    }
+
+    // 이름 demo-tool, 읽는 곳 npm:@demo/tool, 깔린 것 1.0.0, 판 목록은 평소 1.0.1과 갓 나온 1.0.2.
+    // 돌려주는 것: 답과, optional을 물은 때부터의 물음의 차례. 차례의 글은 이 꼴이다:
+    //   "optional 1.0.2", "npm", "piece @demo/tool-plat 1.0.2", "facts false @demo/tool@1.0.2-plat @demo/tool-plat@1.0.2"
+    fn chosen_own(case: OwnCase<'_>) -> (Chosen, Vec<String>) {
+        let per_key = |keys: &[PackageKey], grade: bool| -> Vec<Fact<Exact3>> {
+            keys.iter()
+                .map(|key| (case.facts)(&key.name, &key.version, grade))
+                .collect()
+        };
+        chosen_own_with(&case, &per_key, now())
+    }
+
+    // 사실의 물음 하나를 통째로 받아 답하는 가짜의 꼴.
+    type Answers<'t> = dyn Fn(&[PackageKey], bool) -> Vec<Fact<Exact3>> + 't;
+
+    // chosen_own의 속이다. 사실은 물음을 통째로 받는 answer가 답하고(case.facts는 쓰지 않는다), 고르는 순간은 when이다.
+    fn chosen_own_with(
+        case: &OwnCase<'_>,
+        answer: &Answers<'_>,
+        when: DateTime<Utc>,
+    ) -> (Chosen, Vec<String>) {
+        let (pkg, real) = npm("@demo/tool", PREFIX);
+        let src = sources(&[("demo-tool", "npm:@demo/tool")], case.private);
+        let private: Vec<String> = case.private.iter().map(|p| p.to_string()).collect();
+        let seen = Seen {
+            name: "demo-tool",
+            outcome: &pkg,
+            real: Some(&real),
+            tail: false,
+        };
+        let asked = RefCell::new(Vec::<String>::new());
+        let mut dates =
+            |_: &ProgramSource| Ok::<_, DatesProblem>(vec![old("1.0.1"), fresh("1.0.2")]);
+        let mut ask = |keys: &[PackageKey], grade: bool| -> Vec<Fact<Exact3>> {
+            assert!(keys.iter().all(|key| key.ecosystem == Ecosystem::Npm));
+            // 고르기의 두 번(optional을 묻기 전)은 적지 않는다.
+            if !asked.borrow().is_empty() {
+                let names: Vec<String> = keys
+                    .iter()
+                    .map(|key| format!("{}@{}", key.name, key.version))
+                    .collect();
+                asked
+                    .borrow_mut()
+                    .push(format!("facts {grade} {}", names.join(" ")));
+            }
+            answer(keys, grade)
+        };
+        let mut has_optional = |source: &ProgramSource, version: Exact3| {
+            assert_eq!(*source, ProgramSource::Npm("@demo/tool".into()));
+            asked.borrow_mut().push(format!("optional {version}"));
+            case.optional.clone()
+        };
+        let mut npm_of = |prefix: &str| {
+            assert_eq!(prefix, PREFIX);
+            asked.borrow_mut().push("npm".to_string());
+            case.npm.map(|v| Exact3::parse(v).unwrap())
+        };
+        let mut piece_of = |name: &str, version: Exact3| {
+            asked.borrow_mut().push(format!("piece {name} {version}"));
+            (case.piece_at)(name)
+        };
+        let mut asks = Asks {
+            dates: &mut dates,
+            facts: &mut ask,
+            optional: &mut has_optional,
+            npm: &mut npm_of,
+            pieces: &mut piece_of,
+        };
+        let got = choose(&seen, HOMES, &src, &private, &mut asks, case.rule, when);
+        (got, asked.into_inner())
+    }
+
+    // 닫힌 줄의 꼴: 평소 버전 1.0.1이 방법 번호 2로 가고 조각은 싣지 않는다. 꼬리는 그 까닭 하나다.
+    fn closed_with(why: Closed) -> Chosen {
+        Chosen {
+            choice: Choice::Go(Go {
+                from: "1.0.0".into(),
+                to: Exact3::parse("1.0.1").unwrap(),
+                method: Method::NpmGlobal,
+                package: "@demo/tool".into(),
+                prefix: PREFIX.into(),
+                before: before_of(now()),
+                exception: false,
+                pieces: vec![],
+            }),
+            note: Note {
+                exception: false,
+                closed: Some(why),
+                unverified: false,
+            },
+        }
+    }
+
+    // 열린 줄의 꼴: 예외 버전 1.0.2가 방법 번호 3으로 가고 그 조각들을 싣는다.
+    fn opened_with(pieces: &[&str]) -> Chosen {
+        Chosen {
+            choice: Choice::Go(Go {
+                from: "1.0.0".into(),
+                to: Exact3::parse("1.0.2").unwrap(),
+                method: Method::NpmException,
+                package: "@demo/tool".into(),
+                prefix: PREFIX.into(),
+                before: before_of(now()),
+                exception: true,
+                pieces: pieces.iter().map(|name| name.to_string()).collect(),
+            }),
+            note: Note {
+                exception: true,
+                ..Note::default()
+            },
+        }
+    }
+
+    // 악성 여부를 한 번에 묻는 물음의 글: 별칭은 (P, V-<꼬리>), 조각은 (이름, V)이고 등급은 세지 않는다.
+    const MALICE_ASK: &str = "facts false @demo/tool@1.0.2-plat @demo/tool-plat@1.0.2";
+
+    // 설계 4.2절의 "보는 차례": 꼴·이름·주소 → 장비의 npm → 쉼 → 모두 올라와 있음 → 악성 여부. 열리면 조각의 이름이 함께 간다.
+    #[test]
+    fn own_optional_packages_open_the_exception_in_the_designs_order() {
+        let (got, asked) = chosen_own(own_case());
+        let Choice::Go(go) = &got.choice else {
+            panic!("{got:?}")
+        };
+        assert_eq!(
+            (go.to.to_string().as_str(), go.method, go.exception),
+            ("1.0.2", Method::NpmException, true)
+        );
+        assert_eq!(go.pieces, ["@demo/tool-plat"]);
+        assert_eq!(
+            got.note,
+            Note {
+                exception: true,
+                ..Note::default()
+            }
+        );
+        assert_eq!(
+            asked,
+            [
+                "optional 1.0.2",
+                "npm",
+                "piece @demo/tool-plat 1.0.2",
+                "facts false @demo/tool@1.0.2-plat @demo/tool-plat@1.0.2",
+            ]
+        );
+    }
+
+    // 설계 4.1절: 별칭뿐이면 레지스트리의 주소를 보지 않고 조각의 문서도 묻지 않는다. 선택 꾸러미가 없으면 물음이 전과 같다.
+    #[test]
+    fn aliases_alone_open_without_pieces() {
+        let other_registry = Rule {
+            npm_default: false,
+            ..TRUSTED
+        };
+        let (got, asked) = chosen_own(OwnCase {
+            rule: other_registry,
+            optional: own(&[("1.0.2-plat", day_ago(""))], &[]),
+            ..own_case()
+        });
+        assert_eq!(got, opened_with(&[]));
+        assert_eq!(
+            asked,
+            ["optional 1.0.2", "npm", "facts false @demo/tool@1.0.2-plat"]
+        );
+        // 선택 꾸러미가 없으면 optional과 npm 뒤에 묻는 것이 없다
+        let (got, asked) = chosen_own(OwnCase {
+            rule: other_registry,
+            optional: Optional::Absent,
+            ..own_case()
+        });
+        assert_eq!(got, opened_with(&[]));
+        assert_eq!(asked, ["optional 1.0.2", "npm"]);
+    }
+
+    // 설계 4.1절: 조각이 있으면 npm 레지스트리의 주소도 기본값이어야 한다. 아니면 장비에도 망에도 닿지 않고 닫는다.
+    #[test]
+    fn pieces_need_the_default_registry() {
+        let (got, asked) = chosen_own(OwnCase {
+            rule: Rule {
+                npm_default: false,
+                ..TRUSTED
+            },
+            ..own_case()
+        });
+        assert_eq!(got, closed_with(Closed::Optional));
+        assert_eq!(asked, ["optional 1.0.2"]);
+    }
+
+    // Review Focus 2: P는 지나고 조각만 걸리는 비공개 이름의 패턴. 조각이 하나라도 걸리면 어느 조각의 이름도 물음에 실리지 않는다.
+    #[test]
+    fn a_private_piece_name_never_leaves() {
+        // 물음에 실린 이름을 모두 적는 두 가짜. 사실의 것에는 고르기의 두 번(optional을 묻기 전)도 든다.
+        let named = RefCell::new(Vec::<String>::new());
+        let facts = |name: &str, version: &str, grade: bool| {
+            named.borrow_mut().push(name.to_string());
+            own_facts(name, version, grade)
+        };
+        let piece_at = |name: &str| {
+            named.borrow_mut().push(name.to_string());
+            day_ago(name)
+        };
+        let two = own(
+            &[("1.0.2-plat", day_ago(""))],
+            &["@demo/tool-plat", "@demo/tool-secret"],
+        );
+        // 조각이 모두 걸리는 패턴과, 둘 가운데 하나만 걸리는 패턴
+        for (private, optional) in [
+            (&["@demo/tool-"][..], own_case().optional),
+            (&["@demo/tool-secret"][..], two),
+        ] {
+            let (got, asked) = chosen_own(OwnCase {
+                private,
+                optional,
+                piece_at: &piece_at,
+                facts: &facts,
+                ..own_case()
+            });
+            assert_eq!(got, closed_with(Closed::Optional), "{private:?}");
+            assert_eq!(asked, ["optional 1.0.2"], "{private:?}");
+        }
+        // 물음에 실린 이름은 본체뿐이다
+        let named = named.into_inner();
+        assert!(
+            !named.is_empty() && named.iter().all(|name| name == "@demo/tool"),
+            "{named:?}"
+        );
+    }
+
+    // 설계 4.2절: npm이 낮거나 쉬는 중이면 조각의 문서도 악성 여부도 더 묻지 않는다.
+    #[test]
+    fn an_old_npm_or_a_rest_asks_nothing_more() {
+        let resting = Rule {
+            resting: true,
+            ..TRUSTED
+        };
+        for npm in [Some("11.16.999"), None] {
+            let (got, asked) = chosen_own(OwnCase { npm, ..own_case() });
+            assert_eq!(got, closed_with(Closed::OldNpm), "{npm:?}");
+            assert_eq!(asked, ["optional 1.0.2", "npm"], "{npm:?}");
+        }
+        let (got, asked) = chosen_own(OwnCase {
+            rule: resting,
+            ..own_case()
+        });
+        assert_eq!(got, closed_with(Closed::Resting));
+        assert_eq!(asked, ["optional 1.0.2", "npm"]);
+        // 남의 선택 꾸러미가 있으면 npm도 낮고 쉬는 중이어도 처음 걸린 그 까닭이고, 장비의 npm도 묻지 않는다
+        let (got, asked) = chosen_own(OwnCase {
+            rule: resting,
+            optional: Optional::Present,
+            npm: Some("11.16.999"),
+            ..own_case()
+        });
+        assert_eq!(got, closed_with(Closed::Optional));
+        assert_eq!(asked, ["optional 1.0.2"]);
+    }
+
+    // Review Focus 3: 본체만 올라온 틈. 별칭이나 조각이 아직 없거나 나온 때가 앞날이면 닫고, 악성 여부는 묻지 않는다.
+    #[test]
+    fn an_unpublished_own_package_closes_before_the_malicious_question() {
+        let late = Some(now() + chrono::Duration::seconds(1));
+        // 별칭: 문서에 없음(None), 1초 뒤. 별칭은 조각보다 먼저 보므로 조각의 문서도 묻지 않는다
+        for at in [None, late] {
+            let (got, asked) = chosen_own(OwnCase {
+                optional: own(&[("1.0.2-plat", at)], &["@demo/tool-plat"]),
+                ..own_case()
+            });
+            assert_eq!(got, closed_with(Closed::Optional), "{at:?}");
+            assert_eq!(asked, ["optional 1.0.2", "npm"], "{at:?}");
+        }
+        // 조각: 읽지 못함(None), 1초 뒤
+        for at in [None, late] {
+            let (got, asked) = chosen_own(OwnCase {
+                piece_at: &|_| at,
+                ..own_case()
+            });
+            assert_eq!(got, closed_with(Closed::Optional), "{at:?}");
+            assert_eq!(
+                asked,
+                ["optional 1.0.2", "npm", "piece @demo/tool-plat 1.0.2"],
+                "{at:?}"
+            );
+        }
+        let two = || {
+            own(
+                &[("1.0.2-plat", day_ago(""))],
+                &["@demo/tool-plat", "@demo/tool-plat2"],
+            )
+        };
+        // 조각 둘 가운데 둘째만 없음
+        let (got, asked) = chosen_own(OwnCase {
+            optional: two(),
+            piece_at: &|name| day_ago(name).filter(|_| name != "@demo/tool-plat2"),
+            ..own_case()
+        });
+        assert_eq!(got, closed_with(Closed::Optional));
+        assert_eq!(
+            asked,
+            [
+                "optional 1.0.2",
+                "npm",
+                "piece @demo/tool-plat 1.0.2",
+                "piece @demo/tool-plat2 1.0.2"
+            ]
+        );
+        // 첫 조각이 없으면 둘째 조각은 묻지 않는다
+        let (got, asked) = chosen_own(OwnCase {
+            optional: two(),
+            piece_at: &|name| day_ago(name).filter(|_| name != "@demo/tool-plat"),
+            ..own_case()
+        });
+        assert_eq!(got, closed_with(Closed::Optional));
+        assert_eq!(
+            asked,
+            ["optional 1.0.2", "npm", "piece @demo/tool-plat 1.0.2"]
+        );
+        // 꼭 지금 올라온 것은 열린다(최소 나이는 0시간)
+        let (got, asked) = chosen_own(OwnCase {
+            optional: own(&[("1.0.2-plat", Some(now()))], &["@demo/tool-plat"]),
+            piece_at: &|_| Some(now()),
+            ..own_case()
+        });
+        assert_eq!(got, opened_with(&["@demo/tool-plat"]));
+        assert_eq!(asked.last().map(String::as_str), Some(MALICE_ASK));
+    }
+
+    // 올라온 때도 고르기와 같은 "초 아래를 버린 지금"에 견준다(예외 버전의 나이를 재는 순간과 같다).
+    #[test]
+    fn own_packages_are_dated_by_the_same_whole_second_as_the_pick() {
+        // 고르는 순간은 now() + 900ms다. now() + 500ms는 초 아래를 버린 지금(now())으로는 앞날이다.
+        let when = now() + chrono::Duration::milliseconds(900);
+        let half = Some(now() + chrono::Duration::milliseconds(500));
+        let alias_late = OwnCase {
+            optional: own(&[("1.0.2-plat", half)], &["@demo/tool-plat"]),
+            ..own_case()
+        };
+        let (got, asked) = chosen_own_with(&alias_late, &own_answers, when);
+        assert_eq!(got, closed_with(Closed::Optional));
+        assert_eq!(asked, ["optional 1.0.2", "npm"]);
+        let piece_late = OwnCase {
+            piece_at: &|_| half,
+            ..own_case()
+        };
+        let (got, asked) = chosen_own_with(&piece_late, &own_answers, when);
+        assert_eq!(got, closed_with(Closed::Optional));
+        assert_eq!(
+            asked,
+            ["optional 1.0.2", "npm", "piece @demo/tool-plat 1.0.2"]
+        );
+        // 꼭 초 아래를 버린 지금에 올라온 것은 그 순간에도 열린다
+        let on_time = OwnCase {
+            optional: own(&[("1.0.2-plat", Some(now()))], &["@demo/tool-plat"]),
+            piece_at: &|_| Some(now()),
+            ..own_case()
+        };
+        let (got, _) = chosen_own_with(&on_time, &own_answers, when);
+        assert_eq!(got, opened_with(&["@demo/tool-plat"]));
+    }
+
+    // 본체 @demo/tool의 문서: 1.0.2의 선택 꾸러미는 별칭 1.0.2-plat과 조각 @demo/tool-plat이고, 본체와 별칭은 하루 전에 올라왔다.
+    // main은 본체의 1.0.2 자리에, alias는 별칭의 자리에 더 적을 칸들이다.
+    fn own_doc(main: Value, alias: Value) -> String {
+        let at = (now() - chrono::Duration::days(1)).to_rfc3339();
+        let mut doc = json!({
+            "versions": {"1.0.2": main, "1.0.2-plat": alias},
+            "time": {"1.0.2": at, "1.0.2-plat": at},
+        });
+        doc["versions"]["1.0.2"]["optionalDependencies"] = json!({
+            "@demo/tool-any": "npm:@demo/tool@1.0.2-plat",
+            "@demo/tool-plat": "1.0.2",
+        });
+        doc.to_string()
+    }
+
+    // 조각 @demo/tool-plat의 문서: 1.0.2가 하루 전에 올라왔다. place는 그 자리의 칸들이다.
+    fn piece_doc(place: Value) -> String {
+        let at = (now() - chrono::Duration::days(1)).to_rfc3339();
+        json!({"versions": {"1.0.2": place}, "time": {"1.0.2": at}}).to_string()
+    }
+
+    // 두 문서를 제품의 푸는 함수(npm_optional, npm_ready_at)로 풀어 넣고 고른다.
+    fn chosen_from_docs(body: &str, piece: &str) -> (Chosen, Vec<String>) {
+        let version = Exact3::parse("1.0.2").unwrap();
+        let optional = npm_optional(body, "@demo/tool")
+            .into_iter()
+            .find(|(have, _)| *have == version)
+            .map(|(_, optional)| optional)
+            .unwrap();
+        chosen_own(OwnCase {
+            optional,
+            piece_at: &|_| npm_ready_at(piece, version),
+            ..own_case()
+        })
+    }
+
+    // 별칭의 자리나 조각의 자리에 field 칸이 차 있으면 올라오지 않은 것과 같은 까닭으로, 악성 여부를 묻기 전에 닫힌다.
+    // 본체의 자리에 있는 것은 보지 않는다.
+    fn assert_field_closes_own_packages(field: &str) {
+        let with = || json!({field: {"demo-dep": "1.0.0"}});
+        let plain = || json!({});
+        // 그 칸이 어디에도 없으면 열린다
+        let (got, asked) = chosen_from_docs(&own_doc(plain(), plain()), &piece_doc(plain()));
+        assert_eq!(got, opened_with(&["@demo/tool-plat"]), "{field}");
+        assert_eq!(asked.last().map(String::as_str), Some(MALICE_ASK));
+        // 별칭의 자리에만
+        let (got, asked) = chosen_from_docs(&own_doc(plain(), with()), &piece_doc(plain()));
+        assert_eq!(got, closed_with(Closed::Optional), "{field}");
+        assert_eq!(asked, ["optional 1.0.2", "npm"], "{field}");
+        // 조각의 자리에만
+        let (got, asked) = chosen_from_docs(&own_doc(plain(), plain()), &piece_doc(with()));
+        assert_eq!(got, closed_with(Closed::Optional), "{field}");
+        assert_eq!(
+            asked,
+            ["optional 1.0.2", "npm", "piece @demo/tool-plat 1.0.2"],
+            "{field}"
+        );
+        // 본체의 1.0.2 자리에만 있으면 열린다
+        let (got, _) = chosen_from_docs(&own_doc(with(), plain()), &piece_doc(plain()));
+        assert_eq!(got, opened_with(&["@demo/tool-plat"]), "{field}");
+    }
+
+    // 계획이 확인 뒤 더한 조건: 꼭 기대는 꾸러미가 갓 나온 것이면 npm이 조각을 통째로 조용히 뺀다. 새 까닭 없이 같은 글로 닫는다.
+    #[test]
+    fn dependencies_of_own_packages_close_with_the_same_reason() {
+        assert_field_closes_own_packages("dependencies");
+    }
+
+    // peerDependencies도 npm이 함께 깔아 같은 식으로 빠질 수 있어 닫아 둔다.
+    #[test]
+    fn peer_dependencies_of_own_packages_close_with_the_same_reason() {
+        assert_field_closes_own_packages("peerDependencies");
+    }
+
+    // Review Focus 4: 별칭의 버전은 V보다 낮게 읽혀 V에서 고친 취약점이 실려 올 수 있다. 등급은 보지 않고 악성 기록만 닫는다.
+    #[test]
+    fn a_severe_alias_opens_and_a_malicious_one_closes() {
+        // (별칭의 사실, 조각의 사실)을 넣어 고른다. 두 열쇠는 등급 없이 온다.
+        let chosen = |alias: &Fact<Exact3>, piece: &Fact<Exact3>| {
+            chosen_own(OwnCase {
+                facts: &|name, version, grade| match (name, version) {
+                    ("@demo/tool", "1.0.2-plat") => {
+                        assert!(!grade);
+                        alias.clone()
+                    }
+                    ("@demo/tool-plat", "1.0.2") => {
+                        assert!(!grade);
+                        piece.clone()
+                    }
+                    _ => own_facts(name, version, grade),
+                },
+                ..own_case()
+            })
+        };
+        let none = Fact::Ungraded { malicious: false };
+        let bad = Fact::Ungraded { malicious: true };
+        let unread = Fact::Unread;
+        // 높음의 권고가 남아 보이고 심각도를 읽지 못한 권고가 있어도 악성 기록이 없으면 열린다
+        let severe = Fact::Graded {
+            malicious: false,
+            fixes: vec![Exact3::parse("1.0.2")],
+            unknown: true,
+        };
+        let (got, asked) = chosen(&severe, &none);
+        assert_eq!(got, opened_with(&["@demo/tool-plat"]));
+        assert_eq!(asked.last().map(String::as_str), Some(MALICE_ASK));
+        // 등급이 딸려 온 답도 악성 기록만 본다
+        let graded_bad = Fact::Graded {
+            malicious: true,
+            fixes: vec![],
+            unknown: false,
+        };
+        for (alias, piece, why) in [
+            // 별칭만 악성, 조각만 악성
+            (&bad, &none, Closed::FixNotClean),
+            (&none, &bad, Closed::FixNotClean),
+            (&graded_bad, &none, Closed::FixNotClean),
+            // 하나를 읽지 못함
+            (&unread, &none, Closed::Unread),
+            (&none, &unread, Closed::Unread),
+            // 악성과 읽지 못함이 함께면 악성의 까닭이다
+            (&bad, &unread, Closed::FixNotClean),
+            (&unread, &bad, Closed::FixNotClean),
+        ] {
+            let (got, asked) = chosen(alias, piece);
+            assert_eq!(got, closed_with(why), "{alias:?} {piece:?}");
+            assert_eq!(
+                asked.last().map(String::as_str),
+                Some(MALICE_ASK),
+                "{alias:?} {piece:?}"
+            );
+        }
+    }
+
+    // 악성 여부의 답의 수가 물은 수와 다르면 어느 답이 어느 것의 답인지 모른다: 모두 읽지 못한 것이다.
+    #[test]
+    fn a_short_answer_about_own_packages_is_unread() {
+        // 빈 답, 하나 모자란 답, 하나 남는 답. 준 답은 모두 악성 기록이 없다고 한다.
+        for size in [0, 1, 3] {
+            let answer = |keys: &[PackageKey], grade: bool| -> Vec<Fact<Exact3>> {
+                if grade {
+                    own_answers(keys, grade)
+                } else {
+                    vec![Fact::Ungraded { malicious: false }; size]
+                }
+            };
+            let (got, asked) = chosen_own_with(&own_case(), &answer, now());
+            assert_eq!(got, closed_with(Closed::Unread), "{size}");
+            assert_eq!(asked.last().map(String::as_str), Some(MALICE_ASK), "{size}");
         }
     }
 }
