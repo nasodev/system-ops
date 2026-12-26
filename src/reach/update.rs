@@ -55,6 +55,8 @@ pub struct UpItem {
     pub from: String,
     // 들어온 길입니다. d(직접), a(의견대로), s(화면의 단추) 가운데 하나입니다.
     pub route: char,
+    // (npm의 예외) 나이 검사에서 함께 뺄 조각의 이름들입니다. 다른 방법에서는 비어 있습니다. 항목 줄의 끝에 하나씩 붙습니다.
+    pub pieces: Vec<String>,
 }
 
 // 올리는 글의 시간(초)과 크기(바이트)의 한도입니다. 읽는 글과 함께 쓰는 한도(PATH 읽기, --version)는 Limits에 있습니다.
@@ -90,7 +92,8 @@ impl Default for UpdateLimits {
     }
 }
 
-// 항목 하나를 항목 줄로 바꿉니다. 꼴은 `fq_up <번호> x<명령> x<실제 경로> x<표준 출력> x<표준 오류> <방법 번호> x<버전> x<꾸러미> x<P> x<T> x<기록 이름> x<전 버전> <길>`입니다.
+// 항목 하나를 항목 줄로 바꿉니다. 꼴은 `fq_up <번호> x<명령> x<실제 경로> x<표준 출력> x<표준 오류> <방법 번호> x<버전> x<꾸러미> x<P> x<T> x<기록 이름> x<전 버전> <길>`이고, 조각이 있으면 그 뒤에 조각마다 ` x<조각>`이 붙습니다.
+// 조각은 방법을 보지 않고 있는 대로 붙입니다. 다른 방법에 잘못 실린 조각을 여기서 조용히 빼지 않고 장비가 거절하게 둡니다.
 // 16진 낱말마다 앞에 x를 붙여, 빈 값도 낱말 하나가 되고 자리가 밀리지 않게 합니다.
 // 줄에 드는 글자는 영문 소문자, 숫자, `_`, 공백뿐입니다. 길은 영문 소문자일 때만 그대로 적고, 다른 글자는 글이 받지 않는 `_`로 적습니다.
 pub fn up_line(item: &UpItem) -> String {
@@ -100,7 +103,7 @@ pub fn up_line(item: &UpItem) -> String {
     } else {
         '_'
     };
-    format!(
+    let mut line = format!(
         "fq_up {} {} {} {} {} {} {} {} {} {} {} {} {}",
         item.number,
         x(item.command.as_bytes()),
@@ -115,7 +118,12 @@ pub fn up_line(item: &UpItem) -> String {
         x(item.name.as_bytes()),
         x(item.from.as_bytes()),
         route,
-    )
+    );
+    for piece in &item.pieces {
+        line.push(' ');
+        line.push_str(&x(piece.as_bytes()));
+    }
+    line
 }
 
 // 올리는 글을 만듭니다. 자리 표시를 채우고, 항목 줄을 마지막에 넣어 그 줄이 다른 자리 표시에 닿지 않게 합니다.
@@ -651,6 +659,7 @@ mod tests {
                 name: command.to_string(),
                 from: "2.1.97".into(),
                 route: 'd',
+                pieces: Vec::new(),
             }
         }
 
@@ -1152,6 +1161,7 @@ mod tests {
             name: HOSTILE.into(),
             from: HOSTILE.into(),
             route: 'd',
+            pieces: vec![],
         }
     }
 
@@ -1195,6 +1205,23 @@ mod tests {
         let mut words: Vec<&str> = line.split(' ').collect();
         words[at] = new;
         words.join(" ")
+    }
+
+    // scope가 붙은 npm 전역 꾸러미 `@demo/tool`(명령 이름은 demo-tool)을 3.1.0으로 놓고 읽은 예외의 항목과 꾸러미 폴더 <P>입니다.
+    // number 1, method NpmException, version "3.1.1", before "2026-12-15T03:04:05Z"이고, 조각은 받은 그대로 싣습니다.
+    fn scoped_item(dev: &Dev, shell: &str, pieces: &[&str]) -> (UpItem, PathBuf) {
+        let prefix = dev.npm_pkg_as("@demo/tool", "demo-tool", "3.1.0");
+        let item = UpItem {
+            method: Method::NpmException,
+            version: "3.1.1".into(),
+            package: "@demo/tool".into(),
+            prefix: prefix.to_str().unwrap().to_string(),
+            before: "2026-12-15T03:04:05Z".into(),
+            from: "3.1.0".into(),
+            pieces: pieces.iter().map(|piece| piece.to_string()).collect(),
+            ..dev.item(shell, 1, "demo-tool")
+        };
+        (item, prefix)
     }
 
     // 읽는 글에서 닻으로 자른 네 대목입니다.
@@ -1439,6 +1466,21 @@ mod tests {
             ..hostile_item()
         };
         assert_eq!(up_line(&empty).split(' ').filter(|w| *w == "x").count(), 4);
+        // 조각의 덤 낱말도 x와 0-9a-f뿐이다. 앞의 낱말은 조각이 없는 줄과 글자까지 같다.
+        let pieced = up_line(&UpItem {
+            pieces: vec![HOSTILE.into()],
+            ..hostile_item()
+        });
+        let extra = pieced.strip_prefix(&format!("{line} ")).unwrap();
+        let hex = extra.strip_prefix('x').unwrap();
+        assert!(
+            !hex.is_empty()
+                && hex.len().is_multiple_of(2)
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{extra}"
+        );
         // 항목 줄은 fq_ups의 몸 안에만 있다.
         let text = build_update_script(
             NONCE,
@@ -1448,6 +1490,27 @@ mod tests {
         );
         assert_eq!(text.lines().filter(|l| l.starts_with("fq_up ")).count(), 2);
         assert!(text.contains("fq_ups() {\n:\nfq_up "));
+    }
+
+    // 조각은 길 뒤에 하나씩 16진 낱말로 붙는다. 쉼표나 글롭 글자, 줄바꿈이 든 이름도 낱말 하나다.
+    #[test]
+    fn pieces_follow_the_route_one_hex_word_each() {
+        let none = UpItem {
+            method: Method::NpmException,
+            ..hostile_item()
+        };
+        let line = up_line(&none);
+        assert_eq!(line.split(' ').count(), 14); // fq_up과 낱말 13개
+        let two = UpItem {
+            pieces: vec!["@demo/tool-plat".into(), "@demo/tool-*,\n'$(x)".into()],
+            ..none
+        };
+        let want = format!(
+            "{line} x{} x{}",
+            hex_of("@demo/tool-plat"),
+            hex_of("@demo/tool-*,\n'$(x)")
+        );
+        assert_eq!(up_line(&two), want);
     }
 
     #[test]
@@ -1496,24 +1559,43 @@ mod tests {
             .map(str::trim)
             .filter(|line| !line.starts_with('#'))
             .collect();
-        // 인자를 다시 짓는 줄(set --)은 표의 두 줄과 예외의 한 줄뿐이고 이 차례다.
+        // 조각의 낱말을 본 값으로 바꾸며 돌리는 두 줄. 명령 낱말은 없다.
+        const TURN: [&str; 2] = [
+            r#"case "$((fqu_i > 13))" in 0) set -- "$@" "$fqu_w"; continue ;; esac"#,
+            r#"set -- "$@" "--min-release-age-exclude=$fqu_q""#,
+        ];
+        // 인자를 다시 짓는 줄(set --)은 위의 둘, 그 뒤에 표의 두 줄과 예외의 한 줄뿐이고 이 차례다.
         let got: Vec<&str> = code
             .iter()
             .copied()
             .filter(|line| line.contains("set --"))
             .collect();
-        assert_eq!(got, want);
-        // 그 인자는 고친 것 없이 한 곳에서만 돈다. 제 글이 시간 제한 장치를 부르는 곳도 그 한 줄이다.
-        let runs: Vec<&str> = code
+        let want_set: Vec<&str> = TURN
+            .into_iter()
+            .chain(want.iter().map(String::as_str))
+            .collect();
+        assert_eq!(got, want_set);
+        // "$@"가 든 줄은 다섯이다: 낱말을 돌리는 머리, 위의 둘, 예외의 한 줄, 그리고 도는 한 줄.
+        // 다시 지은 인자는 고친 것 없이 그 한 곳에서만 돈다. 제 글이 시간 제한 장치를 부르는 곳도 그 한 줄이다.
+        let all: Vec<&str> = code
             .iter()
             .copied()
             .filter(|line| line.contains("\"$@\""))
             .collect();
-        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(all.len(), 5, "{all:?}");
+        assert_eq!(
+            all[..4],
+            [
+                r#"for fqu_w in "$@"; do"#,
+                TURN[0],
+                TURN[1],
+                want[2].as_str()
+            ]
+        );
         assert!(
-            runs[0].starts_with("fq_limit @TG@ @TU@ \"$fqu_path\" \"$@\" 2>&1"),
+            all[4].starts_with(r#"fq_limit @TG@ @TU@ "$fqu_path" "$@" 2>&1"#),
             "{}",
-            runs[0]
+            all[4]
         );
         assert_eq!(
             code.iter()
@@ -1708,6 +1790,511 @@ mod tests {
                 "{shell}"
             );
             assert_eq!(dev.lines("fq-npm-which"), ["path"], "{shell}");
+        }
+    }
+
+    // 예외의 줄은 13개 뒤의 낱말을 조각의 이름으로 받아, 꾸러미 뒤에 이름마다 나이 검사에서 빼는 인자 하나를 받은 차례로 붙입니다.
+    // 조각이 없으면 붙는 인자가 없어, 꾸러미 하나만 빼는 줄 그대로입니다. 글롭도 쉼표 목록도 쓰지 않습니다.
+    #[test]
+    fn each_piece_becomes_one_exclude_argument() {
+        let many: Vec<String> = (1..=32).map(|n| format!("@demo/tool-plat{n}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        for shell in shells() {
+            for pieces in [&[][..], &["@demo/tool-plat"][..], &many[..]] {
+                let dev = Dev::new();
+                let (item, prefix) = scoped_item(&dev, shell, pieces);
+                let ran = dev.run(shell, &[item]);
+                assert_eq!(
+                    ran.field(1, "code").as_deref(),
+                    Some("0"),
+                    "{shell} {}",
+                    pieces.len()
+                );
+                assert_eq!(ran.text(1, "after"), "3.1.1", "{shell}");
+                let extra: String = pieces
+                    .iter()
+                    .map(|p| format!(" --min-release-age-exclude={p}"))
+                    .collect();
+                assert_eq!(
+                    dev.lines("fq-npm-args"),
+                    [format!(
+                        "install -g --prefix {} --before=2026-12-15T03:04:05Z --min-release-age-exclude=@demo/tool{extra} --replace-registry-host=never -- @demo/tool@3.1.1",
+                        prefix.display()
+                    )],
+                    "{shell}"
+                );
+                // 기록에는 조각의 이름이 없다. 16진으로도 없다
+                let log =
+                    std::fs::read_to_string(dev.home.join(".local/state/system-ops/updates.log"))
+                        .unwrap();
+                assert_eq!(log.lines().count(), 2, "{shell}");
+                assert!(
+                    !log.contains("tool-plat") && !log.contains(&hex_of("tool-plat")),
+                    "{shell}"
+                );
+            }
+        }
+    }
+
+    // 인자의 경계를 봅니다. 가짜 npm의 기록(fq-npm-args)은 인자를 공백으로 이어 한 줄로 적어, 인자 둘과 공백이 든 인자 하나가 같은 글이 됩니다.
+    // 여기서는 받은 인자의 수와 인자를 한 줄에 하나씩 적는 가짜 npm을 그 자리에 놓습니다. 조각이 없으면 빈 인자도 끼지 않습니다.
+    #[test]
+    fn pieces_arrive_as_separate_arguments() {
+        for shell in shells() {
+            for pieces in [&[][..], &["@demo/tool-plat", "@demo/tool-two"][..]] {
+                let dev = Dev::new();
+                let (item, prefix) = scoped_item(&dev, shell, pieces);
+                // 꾸러미의 버전은 가짜 npm과 같은 법으로 적는다(끝 인자의 @ 뒤).
+                dev.fake(
+                    "prefix/bin/npm",
+                    "printf '%s\\n' \"$#\" \"$@\" >>\"$HOME/fq-npm-each\"\nfor last; do :; done\ncase $1 in install) printf '%s\\n' \"${last##*@}\" >\"$HOME/fq-pkg-version\" ;; esac",
+                );
+                let ran = dev.run(shell, &[item]);
+                assert_eq!(
+                    ran.field(1, "code").as_deref(),
+                    Some("0"),
+                    "{shell} {}",
+                    pieces.len()
+                );
+                assert_eq!(ran.text(1, "after"), "3.1.1", "{shell}");
+                let mut want: Vec<String> = vec![
+                    (9 + pieces.len()).to_string(),
+                    "install".into(),
+                    "-g".into(),
+                    "--prefix".into(),
+                    prefix.display().to_string(),
+                    "--before=2026-12-15T03:04:05Z".into(),
+                    "--min-release-age-exclude=@demo/tool".into(),
+                ];
+                want.extend(
+                    pieces
+                        .iter()
+                        .map(|piece| format!("--min-release-age-exclude={piece}")),
+                );
+                want.extend(
+                    ["--replace-registry-host=never", "--", "@demo/tool@3.1.1"].map(String::from),
+                );
+                // 가짜 npm은 한 번만 불렸다(두 번 불리면 줄이 두 묶음이 된다).
+                assert_eq!(dev.lines("fq-npm-each"), want, "{shell} {}", pieces.len());
+            }
+        }
+    }
+
+    // 장비는 조각의 이름을 하나하나 다시 봅니다. 어긋난 것이 하나라도 있으면 그 항목은 돌리지 않고(st=bad) 기록에도 남기지 않습니다.
+    // 조각 하나만 실은 줄과, 멀쩡한 조각 뒤에 그것을 실은 줄을 모두 봅니다. 뒤의 것은 낱말을 돌리다가 가운데에서 그친 줄입니다.
+    #[test]
+    fn odd_pieces_are_bad_and_run_nothing() {
+        // (무엇인지, 조각). 꾸러미는 @demo/tool이다. 0 바이트가 든 조각은 아래에서 따로 돌린다.
+        let odd: [(&str, &str); 16] = [
+            ("빈 꼬리", "@demo/tool-"),
+            ("꾸러미와 같은 이름", "@demo/tool"),
+            ("꾸러미 뒤가 -가 아님", "@demo/toolbox"),
+            ("같은 scope의 다른 꾸러미", "@demo/other-plat"),
+            ("scope 없는 이름", "demo-tool-plat"),
+            ("글롭", "@demo/tool-*"),
+            ("쉼표", "@demo/tool-a,b"),
+            ("대문자", "@demo/tool-A"),
+            ("꼬리의 점", "@demo/tool-a.b"),
+            ("꼬리의 밑줄", "@demo/tool-a_b"),
+            ("꼬리의 빗금", "@demo/tool-a/b"),
+            ("공백", "@demo/tool-a b"),
+            ("줄바꿈으로 끝남", "@demo/tool-a\n"),
+            ("가운데의 줄바꿈", "@demo/tool-a\nb"),
+            ("빈 글", ""),
+            ("사나운 글", HOSTILE),
+        ];
+        for shell in shells() {
+            let dev = Dev::new();
+            let (base, _) = scoped_item(&dev, shell, &[]);
+            let with = |package: &str, pieces: &[&str]| UpItem {
+                package: package.to_string(),
+                pieces: pieces.iter().map(|piece| piece.to_string()).collect(),
+                ..base.clone()
+            };
+            let mut cases: Vec<(String, UpItem)> = Vec::new();
+            for (what, piece) in odd {
+                cases.push((what.to_string(), with("@demo/tool", &[piece])));
+                cases.push((
+                    format!("멀쩡한 조각 뒤: {what}"),
+                    with("@demo/tool", &["@demo/tool-plat", piece]),
+                ));
+            }
+            // 글자의 범위를 보는 줄만 붙잡는 입력이다. 그런 글자가 꾸러미 쪽에 있으면 조각은 "꾸러미-로 시작"과 꼬리의 규칙을 지나간다.
+            for package in ["@demo/to*l", "@demo/to,l"] {
+                let piece = format!("{package}-plat");
+                cases.push((
+                    format!("꾸러미 {package}"),
+                    with(package, &[piece.as_str()]),
+                ));
+            }
+            // 꾸러미의 이름을 글자 그대로 견주는지 보는 입력이다. 이름이 패턴으로 읽히면 멀쩡해 보이는 이 조각이 "꾸러미-로 시작"을 지나간다.
+            for package in ["@demo/t*", "@demo/t??l", "@demo/[t]ool"] {
+                cases.push((
+                    format!("패턴으로 읽힐 꾸러미 {package}"),
+                    with(package, &["@demo/tool-plat"]),
+                ));
+            }
+            // 모두 한 글에 실어 셸을 한 번만 띄운다. 줄마다 답이 따로 오므로 어느 줄이 어긋났는지는 번호로 안다.
+            let items: Vec<UpItem> = cases
+                .iter()
+                .enumerate()
+                .map(|(at, (_, item))| UpItem {
+                    number: at + 1,
+                    ..item.clone()
+                })
+                .collect();
+            let ran = dev.run(shell, &items);
+            for (at, (what, _)) in cases.iter().enumerate() {
+                assert_eq!(ran.up(at + 1).as_deref(), Some("bad"), "{shell}: {what}");
+            }
+            assert!(
+                ran.ended() && ran.stderr.is_empty(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            // 0 바이트가 든 조각이다. 셸에 따라 명령 치환이 0 바이트를 버리며 경고를 찍으므로 표준 오류는 보지 않는다.
+            let nul = "@demo/tool-a\0";
+            let ran = dev.run(
+                shell,
+                &[
+                    with("@demo/tool", &[nul]),
+                    UpItem {
+                        number: 2,
+                        ..with("@demo/tool", &["@demo/tool-plat", nul])
+                    },
+                ],
+            );
+            assert_eq!(
+                (ran.up(1).as_deref(), ran.up(2).as_deref(), ran.ended()),
+                (Some("bad"), Some("bad"), true),
+                "{shell}"
+            );
+            // 아무것도 돌지 않았고, 기록 파일은 생기지도 않았다. 사나운 글은 셸이 풀어 읽지 않았다.
+            assert!(
+                dev.lines("fq-npm-args").is_empty()
+                    && dev.log().is_empty()
+                    && !dev.home.join(STATE[3]).exists(),
+                "{shell}: {:?}",
+                dev.log()
+            );
+            assert!(!dev.home.join("pwned").exists(), "{shell}");
+            // 멀쩡한 조각 하나만 실은 같은 항목은 올라간다. 위의 줄들이 돌아간 까닭은 조각 하나뿐이다.
+            let ran = dev.run(shell, &[with("@demo/tool", &["@demo/tool-plat"])]);
+            assert_eq!(
+                (ran.up(1).as_deref(), ran.field(1, "code").as_deref()),
+                (Some("ran"), Some("0")),
+                "{shell}"
+            );
+        }
+    }
+
+    // 조각은 32개까지입니다. 넘는 줄은 낱말의 수에서 걸려, 조각을 하나도 풀지 않고 끝납니다.
+    #[test]
+    fn thirty_three_pieces_are_bad() {
+        let names = |count: usize| -> Vec<String> {
+            (1..=count).map(|n| format!("@demo/tool-plat{n}")).collect()
+        };
+        for shell in shells() {
+            let dev = Dev::new();
+            let (base, _) = scoped_item(&dev, shell, &[]);
+            // 33개(낱말 46개)와, 낱말의 수가 14로 시작하는 세 자리인 127개(낱말 140개)다.
+            let items: Vec<UpItem> = [33, 127]
+                .into_iter()
+                .enumerate()
+                .map(|(at, count)| UpItem {
+                    number: at + 1,
+                    pieces: names(count),
+                    ..base.clone()
+                })
+                .collect();
+            assert_eq!(
+                [&items[0], &items[1]].map(|item| up_line(item).split(' ').count() - 1),
+                [46, 140]
+            );
+            let ran = dev.run(shell, &items);
+            assert_eq!(
+                (ran.up(1).as_deref(), ran.up(2).as_deref(), ran.ended()),
+                (Some("bad"), Some("bad"), true),
+                "{shell}"
+            );
+            assert!(
+                ran.stderr.is_empty(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            assert!(
+                dev.lines("fq-npm-args").is_empty() && dev.log().is_empty(),
+                "{shell}: {:?}",
+                dev.log()
+            );
+        }
+    }
+
+    // scope 없는 꾸러미는 조각을 받지 않습니다. 같은 앞부분의 이름은 다른 임자가 올린 것일 수 있습니다.
+    // 조각이 없는 같은 항목이 도는 것은 npm_exception_runs_the_fixed_words_with_the_exclude_flag가 봅니다.
+    #[test]
+    fn an_unscoped_package_takes_no_piece() {
+        for shell in shells() {
+            let dev = Dev::new();
+            let (item, _) = dev.npm_item(shell, 1, "demo-pkg", "1.0.0", "1.0.1");
+            let ran = dev.run(
+                shell,
+                &[UpItem {
+                    method: Method::NpmException,
+                    pieces: vec!["demo-pkg-plat".into()],
+                    ..item
+                }],
+            );
+            assert_eq!(
+                (ran.up(1).as_deref(), ran.ended()),
+                (Some("bad"), true),
+                "{shell}"
+            );
+            assert!(
+                ran.stderr.is_empty(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            assert!(
+                dev.lines("fq-npm-args").is_empty() && dev.log().is_empty(),
+                "{shell}: {:?}",
+                dev.log()
+            );
+        }
+    }
+
+    // 조각의 낱말도 풀기 전에 1024바이트의 위를 봅니다. 풀기에는 시간 제한이 없습니다.
+    // 장비가 보는 것은 낱말마다의 위뿐입니다. 이름의 길이(214자)는 이 맥이 봅니다.
+    #[test]
+    fn a_piece_over_1024_bytes_is_bad() {
+        let long = |bytes: usize| format!("@demo/tool-{}", "a".repeat(bytes - "@demo/tool-".len()));
+        assert_eq!((long(1024).len(), long(1025).len()), (1024, 1025));
+        for shell in shells() {
+            let dev = Dev::new();
+            let (base, prefix) = scoped_item(&dev, shell, &[]);
+            let with = |piece: String| UpItem {
+                pieces: vec![piece],
+                ..base.clone()
+            };
+            // 1025바이트는 꼴이 맞아도 받지 않는다.
+            let ran = dev.run(shell, &[with(long(1025))]);
+            assert_eq!(
+                (ran.up(1).as_deref(), ran.ended()),
+                (Some("bad"), true),
+                "{shell}"
+            );
+            // 아주 긴 조각도 곧바로 끝난다. 위의 단언이 먼저라, 윗값이 없는 글은 끝나지 않을 이 값을 받기 전에 떨어진다.
+            let ran = dev.run(shell, &[with(long(200_000))]);
+            assert_eq!(
+                (ran.up(1).as_deref(), ran.ended()),
+                (Some("bad"), true),
+                "{shell}"
+            );
+            assert!(
+                ran.stderr.is_empty(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            assert!(
+                dev.lines("fq-npm-args").is_empty() && dev.log().is_empty(),
+                "{shell}: {:?}",
+                dev.log()
+            );
+            // 1024바이트는 받는다. 풀어서 보고 인자 하나로 돌린다.
+            let piece = long(1024);
+            let ran = dev.run(shell, &[with(piece.clone())]);
+            assert_eq!(
+                (ran.up(1).as_deref(), ran.field(1, "code").as_deref()),
+                (Some("ran"), Some("0")),
+                "{shell}"
+            );
+            assert_eq!(
+                dev.lines("fq-npm-args"),
+                [format!(
+                    "install -g --prefix {} --before=2026-12-15T03:04:05Z --min-release-age-exclude=@demo/tool --min-release-age-exclude={piece} --replace-registry-host=never -- @demo/tool@3.1.1",
+                    prefix.display()
+                )],
+                "{shell}"
+            );
+        }
+    }
+
+    // 조각의 낱말은 풀기 전에 꼴을 봅니다: x로 시작하고, 나머지는 비지 않은 짝수 길이의 0-9a-f입니다(빈 낱말 x는 위의 "빈 글"이 봅니다).
+    // 항목 줄의 조각 낱말 하나만 바꾼 글(이 시험만 하는 바꿈)로 봅니다.
+    #[test]
+    fn a_piece_word_with_an_odd_shape_is_bad() {
+        for shell in shells() {
+            let dev = Dev::new();
+            let (item, _) = scoped_item(&dev, shell, &["@demo/tool-plat"]);
+            let g = up_line(&item);
+            // fq_up과 낱말 13개, 그 뒤가 조각의 낱말이다.
+            assert_eq!(
+                g.split(' ').nth(14),
+                Some(format!("x{}", hex_of("@demo/tool-plat")).as_str()),
+                "{shell}"
+            );
+            // 첫 줄은 멀쩡한 조각의 16진에서 앞의 x만 뗀 낱말이다. 풀면 멀쩡한 이름이라, x를 보는 줄만 붙잡는다.
+            let plain = hex_of("@demo/tool-plat");
+            let cases = [
+                ("앞의 x가 없는 낱말", plain.as_str()),
+                ("홀수 길이의 16진", "x406"),
+                ("16진이 아닌 글자", "x40GG"),
+                ("대문자 16진", "x40AA"),
+            ];
+            let lines: String = cases
+                .iter()
+                .enumerate()
+                .map(|(at, (_, new))| {
+                    format!("{}\n", word(&word(&g, 1, &(at + 1).to_string()), 14, new))
+                })
+                .collect();
+            let text = build_update_script(
+                NONCE,
+                std::slice::from_ref(&item),
+                &Limits::default(),
+                &UpdateLimits::default(),
+            );
+            assert_eq!(text.matches(&format!("{g}\n")).count(), 1, "{shell}");
+            let ran = dev.run_text(shell, &text.replace(&format!("{g}\n"), &lines));
+            for (at, (what, _)) in cases.iter().enumerate() {
+                assert_eq!(ran.up(at + 1).as_deref(), Some("bad"), "{shell}: {what}");
+            }
+            assert!(
+                ran.ended() && ran.stderr.is_empty(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            assert!(
+                dev.lines("fq-npm-args").is_empty() && dev.log().is_empty(),
+                "{shell}: {:?}",
+                dev.log()
+            );
+            // 손대지 않은 줄은 올라간다. 위의 줄들이 돌아간 까닭은 바꾼 낱말 하나뿐이다.
+            let ran = dev.run_text(shell, &text);
+            assert_eq!(ran.field(1, "code").as_deref(), Some("0"), "{shell}");
+        }
+    }
+
+    // 덤 낱말은 방법 번호 3의 줄만 받습니다. 방법 1과 2의 줄에 조각이 붙어 오면 그 항목을 돌리지 않습니다. 조각만 조용히 버리고 올리는 일이 없습니다.
+    #[test]
+    fn extra_words_are_only_for_method_3() {
+        for shell in shells() {
+            let dev = Dev::with_claude("2.1.97");
+            let native = dev.item(shell, 1, "claude");
+            // 방법 2의 항목은 scope가 붙은 꾸러미의 것이다. scope 없는 꾸러미면 조각의 지킴(@ 검사)이 먼저 걸려 방법의 검사를 붙잡지 못한다.
+            let (scoped, _) = scoped_item(&dev, shell, &["@demo/tool-plat"]);
+            let global = UpItem {
+                number: 2,
+                method: Method::NpmGlobal,
+                ..scoped.clone()
+            };
+            let unknown = UpItem {
+                number: 3,
+                ..scoped
+            };
+            let line = up_line(&unknown);
+            assert_eq!(line.split(' ').count(), 15, "{shell}"); // fq_up과 낱말 14개
+            let text = build_update_script(
+                NONCE,
+                &[
+                    UpItem {
+                        pieces: vec!["@demo/tool-plat".into()],
+                        ..native.clone()
+                    },
+                    global.clone(),
+                    unknown,
+                ],
+                &Limits::default(),
+                &UpdateLimits::default(),
+            );
+            assert_eq!(text.matches(&line).count(), 1, "{shell}");
+            // 셋째 줄은 방법 번호만 4로 바꾼 14개짜리 줄이다(이 시험만 하는 바꿈).
+            let ran = dev.run_text(shell, &text.replace(&line, &word(&line, 6, "4")));
+            assert_eq!(
+                [1, 2, 3].map(|number| ran.up(number)),
+                ["bad", "bad", "bad"].map(|state| Some(state.to_string())),
+                "{shell}"
+            );
+            assert!(
+                ran.ended() && ran.stderr.is_empty(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+            assert!(
+                !dev.args().iter().any(|a| a.starts_with("install"))
+                    && dev.lines("fq-npm-args").is_empty()
+                    && dev.log().is_empty(),
+                "{shell}: {:?}",
+                dev.log()
+            );
+            // 조각을 싣지 않은 같은 두 항목은 올라간다. 위에서 돌지 않은 까닭은 덤 낱말 하나뿐이다.
+            let ran = dev.run(
+                shell,
+                &[
+                    native,
+                    UpItem {
+                        pieces: Vec::new(),
+                        ..global
+                    },
+                ],
+            );
+            assert_eq!(
+                [1, 2].map(|number| ran.field(number, "code")),
+                [Some("0".to_string()), Some("0".to_string())],
+                "{shell}"
+            );
+        }
+    }
+
+    // 어긋난 조각에서 낱말을 돌리다가 그친 항목 뒤에도 다음 항목은 제 낱말로 돕니다. 앞 항목의 표시와 낱말이 다음 항목에 남지 않습니다.
+    #[test]
+    fn a_bad_piece_does_not_stop_the_next_item() {
+        for shell in shells() {
+            let dev = Dev::new();
+            let (good, prefix) = scoped_item(&dev, shell, &["@demo/tool-two"]);
+            // 첫 항목은 멀쩡한 조각 하나를 인자로 바꾼 뒤에 둘째 조각에서 그친다.
+            let bad = UpItem {
+                pieces: vec!["@demo/tool-plat".into(), "@demo/other-plat".into()],
+                ..good.clone()
+            };
+            let ran = dev.run(shell, &[bad, UpItem { number: 2, ..good }]);
+            assert_eq!(ran.up_numbers(), [1, 2], "{shell}");
+            assert_eq!(
+                (
+                    ran.up(1).as_deref(),
+                    ran.up(2).as_deref(),
+                    ran.field(2, "code").as_deref()
+                ),
+                (Some("bad"), Some("ran"), Some("0")),
+                "{shell}"
+            );
+            // 둘째 항목의 인자에는 제 조각뿐이다.
+            assert_eq!(
+                dev.lines("fq-npm-args"),
+                [format!(
+                    "install -g --prefix {} --before=2026-12-15T03:04:05Z --min-release-age-exclude=@demo/tool --min-release-age-exclude=@demo/tool-two --replace-registry-host=never -- @demo/tool@3.1.1",
+                    prefix.display()
+                )],
+                "{shell}"
+            );
+            assert!(
+                String::from_utf8_lossy(&ran.stdout).contains(&format!("\nFQ1 {NONCE} end n=2\n")),
+                "{shell}"
+            );
+            // 기록에는 둘째 항목의 시작 줄과 끝 줄뿐이다.
+            let log = dev.log();
+            assert!(
+                log.len() == 2
+                    && log
+                        .iter()
+                        .all(|line| line.contains(&format!(" {NONCE}-2 "))),
+                "{shell}: {log:?}"
+            );
+            assert!(
+                ran.stderr.is_empty(),
+                "{shell}: {}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
         }
     }
 
@@ -2357,8 +2944,8 @@ mod tests {
         }
     }
 
-    // 깨 보다 떠올려 미리 막은 것입니다. 명령 줄을 고르는 자리가 모르는 방법 번호를 받으면 인자를 다시 짓지 못하고, 그대로 돌리면 항목 줄의 낱말들이 명령과 인자가 됩니다
-    // (첫 낱말은 번호라서, PATH에 이름이 1인 프로그램이 있으면 그것이 돕니다). 값을 다시 보는 걸음이 그런 번호를 막지만, 뒤에 방법이 늘 때 명령 줄을 빠뜨려도 돌지 않게 그 자리에서도 막습니다.
+    // 깨 보다 떠올려 미리 막은 것입니다. 명령 줄을 고르는 자리가 모르는 방법 번호를 받으면 인자를 다시 짓지 못합니다. 그 자리에 오기 전에 앞의 낱말 13개를 버리므로 항목 줄의 낱말이 명령이 되지는 않지만,
+    // 막지 않으면 지은 명령이 없는 채로 돌리는 걸음에 갑니다. 이 시험이 지금 붙잡는 것은 그 자리의 끝 갈래(`*)`)가 빠지는 것입니다. 값을 다시 보는 걸음이 그런 번호를 막지만, 뒤에 방법이 늘 때 명령 줄을 빠뜨려도 돌지 않게 그 자리에서도 막습니다.
     // 값을 다시 보는 걸음의 그 줄을 뺀 글(이 시험만 하는 바꿈)에 방법 번호 4를 넣어 봅니다.
     #[test]
     fn an_unknown_method_number_never_runs_the_item_words() {
@@ -2992,6 +3579,7 @@ mod tests {
                 name: "claude".into(),
                 from: "2.1.97".into(),
                 route: 'd',
+                pieces: Vec::new(),
             };
             let text =
                 build_update_script(NONCE, &[item], &Limits::default(), &UpdateLimits::default());
@@ -3116,7 +3704,7 @@ mod tests {
         }
     }
 
-    // 제 글이 정한 것 셋을 붙들어 둡니다. 낱말이 열셋이 아닌 줄은 어긋난 값입니다. 번호가 숫자가 아닌 줄에는 답하지 않습니다(그 번호를 답에 실을 수 없습니다).
+    // 제 글이 정한 것 셋을 붙들어 둡니다. 방법 1의 줄은 낱말이 열셋이 아니면 어긋난 값입니다(방법 2도 같고, 방법 3만 그 뒤에 조각의 이름을 32개까지 더 받습니다). 번호가 숫자가 아닌 줄에는 답하지 않습니다(그 번호를 답에 실을 수 없습니다).
     // 끝 기록의 수는 fq_up이 불린 수이고, 아무것도 시작하지 않은 장비에서는 0입니다.
     #[test]
     fn a_line_with_the_wrong_number_of_words_is_bad_and_every_line_is_counted() {
@@ -3230,7 +3818,8 @@ mod tests {
                     "{target}: {line}"
                 );
             }
-            // 파일을 만들거나 옮기거나 지우는 낱말이 없다. 명령 줄의 인자 install은 인자를 다시 짓는 세 줄(표의 두 줄과 예외의 한 줄)에만 있다.
+            // 파일을 만들거나 옮기거나 지우는 낱말이 없다. 명령 줄의 인자 install은 인자를 다시 짓는 다섯 줄 가운데 세 줄(표의 두 줄과 예외의 한 줄)에만 있다.
+            // 나머지 두 줄은 조각의 낱말을 돌리는 줄이다. 다섯 줄의 글은 command_lines_equal_the_install_table이 글자로 못 박는다.
             if !line.contains("set --") {
                 for word in words(line) {
                     assert!(
@@ -4520,12 +5109,12 @@ esac"#;
     #[test]
     fn the_wait_is_longer_than_the_device_limits() {
         let (limits, up) = (Limits::default(), UpdateLimits::default());
-        assert_eq!(update_wait(&limits, &up, 1), Duration::from_secs(403)); // 10 + 3 + 15 + 5 + 340 + 30
-        assert_eq!(update_wait(&limits, &up, 3), Duration::from_secs(1083));
-        assert_eq!(update_wait(&limits, &up, 4), Duration::from_secs(1263)); // 넷부터는 장비 하나의 윗값 1200초
+        assert_eq!(update_wait(&limits, &up, 1), Duration::from_secs(448)); // 10 + 3 + 60 + 5 + 340 + 30
+        assert_eq!(update_wait(&limits, &up, 3), Duration::from_secs(1128));
+        assert_eq!(update_wait(&limits, &up, 4), Duration::from_secs(1308)); // 넷부터는 장비 하나의 윗값 1200초
         assert_eq!(
             update_wait(&limits, &up, usize::MAX),
-            Duration::from_secs(1263)
+            Duration::from_secs(1308)
         ); // 넘치지 않는다
         // 항목 하나의 예산은 장비가 그 항목에 쓸 수 있는 시간보다 짧지 않다: 올리는 명령의 제한과 TERM 뒤의 기다림, 두 번의 --version(읽기 하나의 제한과 KILL까지의 기다림).
         assert!(up.budget >= up.upgrade + up.grace + 2 * (limits.program + limits.kill)); // 340 >= 300 + 10 + 2 × (10 + 2)
@@ -4929,6 +5518,7 @@ esac"#;
             name: "claude".into(),
             from: "2.1.97".into(),
             route: 'd',
+            pieces: Vec::new(),
         };
         assert_guard_refuses(|| {
             send_update(
@@ -4967,6 +5557,7 @@ esac"#;
                 name: "demo-pkg".into(),
                 from: "1.0.0".into(),
                 route: 'd',
+                pieces: Vec::new(),
             };
             assert_guard_refuses(|| {
                 send_update(

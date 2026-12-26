@@ -184,12 +184,16 @@ pub(crate) struct Parts<'p> {
     pub dates: &'p mut dyn FnMut(&ProgramSource) -> Result<Vec<Candidate>, DatesProblem>,
     /// 보안 조회: 열쇠마다의 사실.
     pub facts: &'p mut FactsAsk<'p>,
-    /// 그 곳의 그 버전에 선택 꾸러미가 있는가. 이미 읽은 나온 날의 문서로 답한다.
+    /// 그 곳의 그 버전의 선택 꾸러미: 없음, 모두 자기 것(별칭과 조각), 그 밖(남의 것이 있음, 32개를 넘음, 읽지 못함). 이미 읽은 나온 날의 문서로 답한다.
     pub optional: &'p mut dyn FnMut(&ProgramSource, Exact3) -> Optional,
     /// 그 장비에서 그 꾸러미 폴더의 올리기가 쓸 npm의 판.
     pub npm: &'p mut dyn FnMut(&Target, &str) -> Option<Exact3>,
+    /// 그 조각의 그 버전이 올라온 때. 보안 조회로 이번 실행에서 받는다. 읽지 못하면 `None`.
+    pub pieces: &'p mut dyn FnMut(&str, Exact3) -> Option<DateTime<Utc>>,
     /// 취약점 조회의 두 주소가 기본값이라 3일 대기의 보안 예외를 따져도 되는가.
     pub trusted: bool,
+    /// npm 레지스트리의 주소가 기본값이라 그 문서에 적힌 조각의 이름을 나이 검사에서 빼도 되는가.
+    pub npm_default: bool,
     pub nonce: &'p mut dyn FnMut() -> anyhow::Result<String>,
     pub limits: UpdateLimits,
 }
@@ -264,8 +268,12 @@ impl Started<'_> {
         let mut npm = |target: &Target, prefix: &str| npm_version_of(target, prefix, edge);
         // 보안 조회는 자기만의 Net으로 한다: 위의 것은 Dates가 쥐고 있고, 보안 조회는 제 Net의 시한을 바꾼다.
         let mut vuln_net = Net::new(&http, &cache, &sources, false, now);
-        let mut lookups = Lookups::new(&mut vuln_net, facts::CAP, std::time::Instant::now);
-        let mut facts = |keys: &[PackageKey], grade: bool| lookups.facts(keys, grade);
+        // 사실의 물음과 조각의 문서의 물음이 조회 하나를 함께 써 60초도 함께 쓴다. 두 물음은 겹쳐 불리지 않는다.
+        let lookups = Lookups::new(&mut vuln_net, facts::CAP, std::time::Instant::now);
+        let lookups = RefCell::new(lookups);
+        let mut facts = |keys: &[PackageKey], grade: bool| lookups.borrow_mut().facts(keys, grade);
+        let mut pieces =
+            |name: &str, version: Exact3| lookups.borrow_mut().piece_ready_at(name, version);
         let mut nonce =
             || new_nonce().map_err(|e| anyhow::anyhow!("올리는 글을 만들지 못했습니다: {e}"));
         self.finish_with(Parts {
@@ -273,7 +281,9 @@ impl Started<'_> {
             facts: &mut facts,
             optional: &mut optional,
             npm: &mut npm,
+            pieces: &mut pieces,
             trusted: sources.vuln_sources_are_default(),
+            npm_default: sources.npm_source_is_default(),
             nonce: &mut nonce,
             limits: UpdateLimits::default(),
         })
@@ -434,6 +444,7 @@ impl Started<'_> {
             let rule = Rule {
                 trusted: parts.trusted,
                 resting: resting(&aims[at].name, true),
+                npm_default: parts.npm_default,
             };
             // 장비의 npm은 이 줄을 고르는 도중에, 올리는 글을 보내기 전에 읽는다. 미리 보기에서도 읽는다.
             let mut npm = |prefix: &str| (parts.npm)(&target, prefix);
@@ -442,6 +453,7 @@ impl Started<'_> {
                 facts: &mut *parts.facts,
                 optional: &mut *parts.optional,
                 npm: &mut npm,
+                pieces: &mut *parts.pieces,
             };
             let now = self.env.now;
             let chosen = choose(&seen, homes, &sources, patterns, &mut asks, rule, now);
@@ -526,6 +538,7 @@ impl Started<'_> {
                 name: aims[going.at].name.clone(),
                 from: going.go.from.clone(),
                 route: req.route.letter(),
+                pieces: going.go.pieces.clone(),
             })
             .collect();
         let nonce = (parts.nonce)()?;
@@ -849,7 +862,7 @@ mod tests {
         dates::DatesProblem,
         exception::Fact,
         line::{Blocked, Failure, Line, Note, What},
-        version::{Candidate, Exact3},
+        version::{Alias, Candidate, Exact3, Own},
     };
     use crate::{
         reach::{
@@ -956,7 +969,9 @@ mod tests {
             facts: &mut facts,
             optional: &mut |_, _| Optional::Absent,
             npm: &mut |_, _| Some(NPM_FLOOR),
+            pieces: &mut no_pieces,
             trusted: false,
+            npm_default: false,
             nonce: &mut nonce,
             limits: UpdateLimits::default(),
         });
@@ -1010,7 +1025,9 @@ mod tests {
             facts: &mut answer,
             optional: &mut |_, _| Optional::Absent,
             npm: &mut |_, _| Some(NPM_FLOOR),
+            pieces: &mut no_pieces,
             trusted,
+            npm_default: false,
             nonce: &mut || Ok(NONCE.to_string()),
             limits: UpdateLimits::default(),
         });
@@ -1021,6 +1038,16 @@ mod tests {
             loads: loads.get(),
         };
         (run, questions)
+    }
+
+    // 불리면 안 되는 물음: 선택 꾸러미가 없는 줄과 예외를 따지지 않는 줄은 조각이 올라온 때를 묻지 않는다.
+    fn no_pieces(name: &str, _: Exact3) -> Option<DateTime<Utc>> {
+        unasked(name)
+    }
+
+    // 같은 가짜를 이름만 받는 꼴로 둔 것(run_npm_with의 pieces 자리에 넣는다).
+    fn unasked(_: &str) -> Option<DateTime<Utc>> {
+        panic!("조각이 올라온 때를 물었다")
     }
 
     fn fresh(version: &str) -> Candidate {
@@ -3557,13 +3584,27 @@ mod tests {
     }
 
     // run_sec에 npm 쪽의 두 답을 더한 것: 주소는 기본값(trusted), 지금은 now(), 판 목록은 평소 1.0.1과 갓 나온 1.0.2다.
-    // 돌려주는 것: 실행의 답과, npm 판을 물은 꾸러미 폴더들.
+    // 돌려주는 것: 실행의 답과, npm 판을 물은 꾸러미 폴더들. 조각이 올라온 때를 물으면 panic한다.
     fn run_npm(
         rig: &Rig,
         req: Request,
         facts: &dyn Fn(&str, bool) -> Fact<Exact3>,
         optional: Optional,
         npm: Option<&str>,
+    ) -> (Run, Vec<String>) {
+        let by_version = |key: &PackageKey, grade: bool| facts(&key.version, grade);
+        run_npm_with(rig, req, &by_version, optional, npm, &unasked)
+    }
+
+    // run_npm의 속이다. 사실은 열쇠(이름까지)를 보고 답하고, 조각이 올라온 때는 pieces가 이름으로 답한다.
+    // npm 레지스트리의 주소도 기본값으로 친다(npm_default).
+    fn run_npm_with(
+        rig: &Rig,
+        req: Request,
+        facts: &dyn Fn(&PackageKey, bool) -> Fact<Exact3>,
+        optional: Optional,
+        npm: Option<&str>,
+        pieces: &dyn Fn(&str) -> Option<DateTime<Utc>>,
     ) -> (Run, Vec<String>) {
         let loads = Cell::new(0);
         let load = || {
@@ -3589,7 +3630,7 @@ mod tests {
             Ok(vec![old("1.0.1"), fresh("1.0.2")])
         };
         let mut answer = |keys: &[PackageKey], grade: bool| -> Vec<Fact<Exact3>> {
-            keys.iter().map(|k| facts(&k.version, grade)).collect()
+            keys.iter().map(|key| facts(key, grade)).collect()
         };
         let mut npm_asked = Vec::new();
         let mut npm_of = |target: &Target, prefix: &str| {
@@ -3597,12 +3638,19 @@ mod tests {
             npm_asked.push(prefix.to_string());
             npm.map(|v| Exact3::parse(v).unwrap())
         };
+        // 조각은 늘 예외 버전(1.0.2)으로 묻는다.
+        let mut piece_of = |name: &str, version: Exact3| {
+            assert_eq!(version.to_string(), "1.0.2", "{name}");
+            pieces(name)
+        };
         let finished = started.finish_with(Parts {
             dates: &mut ask,
             facts: &mut answer,
-            optional: &mut |_, _| optional,
+            optional: &mut |_, _| optional.clone(),
             npm: &mut npm_of,
+            pieces: &mut piece_of,
             trusted: true,
+            npm_default: true,
             nonce: &mut || Ok(NONCE.to_string()),
             limits: UpdateLimits::default(),
         });
@@ -3872,6 +3920,194 @@ mod tests {
         }
     }
 
+    // scope가 붙은 npm 전역 꾸러미 @demo/tool을 둔 틀과 그 꾸러미 폴더. 명령과 항목의 이름은 demo-tool, 깔린 것은 1.0.0, 의견은 올려도 됨이다.
+    fn scoped_book() -> (Rig, std::path::PathBuf) {
+        let rig = Rig::new();
+        rig.demo();
+        let prefix = rig.npm_pkg_as("@demo/tool", "demo-tool", "1.0.0");
+        rig.edit(|c| {
+            let mut tool = ItemConfig::new(ItemKind::Program, "demo-tool");
+            (tool.device, tool.source, tool.update) = (
+                Some("demo-book".into()),
+                Some("npm:@demo/tool".into()),
+                Some("allow".into()),
+            );
+            c.items.push(tool);
+        });
+        (rig, prefix)
+    }
+
+    // 하루 전에 올라왔다고 답한다.
+    fn day_ago(_: &str) -> Option<DateTime<Utc>> {
+        Some(now() - chrono::Duration::days(1))
+    }
+
+    const TWO_PIECES: [&str; 2] = ["@demo/tool-plat", "@demo/tool-plat2"];
+
+    // 1.0.2의 선택 꾸러미가 모두 자기 것이다: 하루 전에 올라온 별칭 1.0.2-plat과 그 이름의 조각들.
+    fn own_with(pieces: &[&str]) -> Optional {
+        Optional::Own(Own {
+            aliases: vec![Alias {
+                version: "1.0.2-plat".into(),
+                at: day_ago(""),
+            }],
+            pieces: pieces.iter().map(|name| name.to_string()).collect(),
+        })
+    }
+
+    // 본체 @demo/tool에는 fixed_in_102와 같이, 별칭(꼬리가 붙은 버전)과 조각(다른 이름)에는 악성 기록이 없다고만 답한다.
+    fn own_facts(key: &PackageKey, grade: bool) -> Fact<Exact3> {
+        if key.name == "@demo/tool" && Exact3::parse(&key.version).is_some() {
+            fixed_in_102(&key.version, grade)
+        } else {
+            Fact::Ungraded { malicious: false }
+        }
+    }
+
+    const TOOL_EXC_LINE: &str =
+        "demo-book demo-tool: 1.0.0 → 1.0.2 올림 (보안 패치라 3일을 기다리지 않음)";
+
+    // 열린 예외는 문서에서 읽은 조각의 이름을 모두, 그 차례로 장비에 보낸다. 장비는 이름마다 나이 검사에서 빼는 인자 하나를 붙인다.
+    #[test]
+    fn an_open_exception_sends_every_piece_to_the_device() {
+        let (rig, prefix) = scoped_book();
+        let (floor, req) = (Some("11.17.0"), one(None, "demo-tool"));
+        let own = own_with(&TWO_PIECES);
+        let (got, npm_asked) = run_npm_with(&rig, req, &own_facts, own, floor, &day_ago);
+        assert_eq!(got.lines, [TOOL_EXC_LINE]);
+        assert_eq!(npm_asked, [prefix.to_str().unwrap()]);
+        assert_eq!(
+            rig.lines("fq-npm-args"),
+            [format!(
+                "install -g --prefix {} --before=2026-12-15T03:04:05Z --min-release-age-exclude=@demo/tool --min-release-age-exclude=@demo/tool-plat --min-release-age-exclude=@demo/tool-plat2 --replace-registry-host=never -- @demo/tool@1.0.2",
+                prefix.display()
+            )]
+        );
+        // 별칭뿐이면 나이 검사에서 빼는 이름은 본체 하나이고, 조각이 올라온 때는 묻지 않는다
+        let (rig, prefix) = scoped_book();
+        let req = one(None, "demo-tool");
+        let (got, _) = run_npm_with(&rig, req, &own_facts, own_with(&[]), floor, &unasked);
+        assert_eq!(got.lines, [TOOL_EXC_LINE]);
+        let sent = rig.lines("fq-npm-args");
+        assert_eq!(
+            sent,
+            [format!(
+                "install -g --prefix {} --before=2026-12-15T03:04:05Z --min-release-age-exclude=@demo/tool --replace-registry-host=never -- @demo/tool@1.0.2",
+                prefix.display()
+            )]
+        );
+        assert_eq!(sent[0].matches("--min-release-age-exclude=").count(), 1);
+    }
+
+    // 미리 보기도 조각이 올라온 때와 악성 여부를 묻고 같은 꼬리를 보이되, 아무것도 보내지 않는다.
+    #[test]
+    fn a_preview_asks_about_the_pieces_and_sends_nothing() {
+        let (rig, _) = scoped_book();
+        let dry = Request {
+            dry_run: true,
+            ..one(None, "demo-tool")
+        };
+        // 조각이 올라온 때를 물은 이름과, 등급 없이(악성 여부만) 물은 열쇠를 물은 차례로 적는다
+        let asked = RefCell::new(Vec::<String>::new());
+        let facts = |key: &PackageKey, grade: bool| {
+            if !grade {
+                asked
+                    .borrow_mut()
+                    .push(format!("{}@{}", key.name, key.version));
+            }
+            own_facts(key, grade)
+        };
+        let pieces = |name: &str| {
+            asked.borrow_mut().push(name.to_string());
+            day_ago(name)
+        };
+        let (own, floor) = (own_with(&TWO_PIECES), Some("11.17.0"));
+        let (got, npm_asked) = run_npm_with(&rig, dry, &facts, own, floor, &pieces);
+        assert_eq!(
+            got.lines,
+            ["demo-book demo-tool: 1.0.0 → 1.0.2 올릴 것 (보안 패치라 3일을 기다리지 않음)"]
+        );
+        assert_eq!(
+            asked.into_inner(),
+            [
+                "@demo/tool-plat",
+                "@demo/tool-plat2",
+                "@demo/tool@1.0.2-plat",
+                "@demo/tool-plat@1.0.2",
+                "@demo/tool-plat2@1.0.2"
+            ]
+        );
+        assert!(npm_asked.len() == 1 && rig.lines("fq-npm-args").is_empty());
+    }
+
+    // 설계 4.2절: 조각 하나를 읽지 못하면 닫고 같은 실행에서 평소 버전이 간다. 예외를 시도한 것이 아니라 예외의 쉼이 생기지 않고,
+    // 조각을 모두 읽은 다음 실행이 연다.
+    #[test]
+    fn an_unread_piece_installs_the_usual_version_and_leaves_no_rest() {
+        let (rig, prefix) = scoped_book();
+        let floor = Some("11.17.0");
+        let second_unread = |name: &str| day_ago(name).filter(|_| name != "@demo/tool-plat2");
+        let own = own_with(&TWO_PIECES);
+        let (got, _) = run_npm_with(&rig, book_only(), &own_facts, own, floor, &second_unread);
+        let closed = "demo-book demo-tool: 1.0.0 → 1.0.1 올림 (보안 예외는 열지 않음: 선택 꾸러미가 있는 꾸러미라 예외로 올리지 않음)";
+        assert!(got.lines.contains(&closed.to_string()), "{:?}", got.lines);
+        let sent = rig.lines("fq-npm-args");
+        assert_eq!(
+            sent,
+            [format!(
+                "install -g --prefix {} --before=2026-12-15T03:04:05Z --replace-registry-host=never -- @demo/tool@1.0.1",
+                prefix.display()
+            )]
+        );
+        assert!(!sent[0].contains("--min-release-age-exclude"));
+        // 평소 버전이 올라가 그 시도의 기록은 지워졌고, 예외의 기록은 생긴 적이 없다
+        let left = kept(&rig);
+        assert!(left.is_empty(), "{left:?}");
+        // 이어서 조각을 모두 읽은 실행: 깔린 것은 이제 1.0.1이고, 쉬지 않고 예외로 열린다
+        let own = own_with(&TWO_PIECES);
+        let (got, _) = run_npm_with(&rig, book_only(), &own_facts, own, floor, &day_ago);
+        let opened = "demo-book demo-tool: 1.0.1 → 1.0.2 올림 (보안 패치라 3일을 기다리지 않음)";
+        assert!(got.lines.contains(&opened.to_string()), "{:?}", got.lines);
+        let sent = rig.lines("fq-npm-args");
+        assert_eq!(
+            sent.last(),
+            Some(&format!(
+                "install -g --prefix {} --before=2026-12-15T03:04:05Z --min-release-age-exclude=@demo/tool --min-release-age-exclude=@demo/tool-plat --min-release-age-exclude=@demo/tool-plat2 --replace-registry-host=never -- @demo/tool@1.0.2",
+                prefix.display()
+            ))
+        );
+        assert_eq!(sent.len(), 2);
+    }
+
+    // 조각 하나에 악성 기록이 있으면 닫고 같은 실행에서 평소 버전이 간다.
+    #[test]
+    fn a_malicious_piece_installs_the_usual_version() {
+        let (rig, prefix) = scoped_book();
+        let bad_piece = |key: &PackageKey, grade: bool| {
+            if key.name == "@demo/tool-plat2" {
+                Fact::Ungraded { malicious: true }
+            } else {
+                own_facts(key, grade)
+            }
+        };
+        let (floor, req) = (Some("11.17.0"), one(None, "demo-tool"));
+        let own = own_with(&TWO_PIECES);
+        let (got, _) = run_npm_with(&rig, req, &bad_piece, own, floor, &day_ago);
+        assert_eq!(
+            got.lines,
+            [
+                "demo-book demo-tool: 1.0.0 → 1.0.1 올림 (보안 예외는 열지 않음: 고친 버전에도 급한 취약점이나 악성 기록이 있음)"
+            ]
+        );
+        assert_eq!(
+            rig.lines("fq-npm-args"),
+            [format!(
+                "install -g --prefix {} --before=2026-12-15T03:04:05Z --replace-registry-host=never -- @demo/tool@1.0.1",
+                prefix.display()
+            )]
+        );
+    }
+
     // own_lines에서 주석 줄을 빼고, 줄마다 앞뒤 공백을 뗀 것.
     fn code_lines(needle: &str) -> Vec<(String, String)> {
         let mut found: Vec<(String, String)> = own_lines(needle)
@@ -3923,8 +4159,8 @@ mod tests {
         assert_eq!(calls, ["config.rs", "update/mod.rs"]);
     }
 
-    // finish가 잇는 나머지 셋(선택 꾸러미, 장비의 npm 판, 보안 조회와 그 위)도 제품 코드에 꼭 한 번씩 있다.
-    // 예외가 열리는 시험은 이 셋을 지어낸 답으로 넣으므로, 잘못 이은 것은 여기서만 걸린다.
+    // finish가 잇는 나머지(선택 꾸러미, 장비의 npm 판, 보안 조회와 그 위, 조각의 문서, npm 주소의 검사)도 제품 코드에 꼭 한 번씩 있다.
+    // 예외가 열리는 시험은 이것들을 지어낸 답으로 넣으므로, 잘못 이은 것은 여기서만 걸린다.
     #[test]
     fn finish_wires_the_real_answers_into_the_exception() {
         assert_code_lines(
@@ -3957,8 +4193,60 @@ mod tests {
             code_lines("Lookups::new("),
             &[(
                 "update/mod.rs",
-                "let mut lookups = Lookups::new(&mut vuln_net, facts::CAP, std::time::Instant::now);",
+                "let lookups = Lookups::new(&mut vuln_net, facts::CAP, std::time::Instant::now);",
             )],
+        );
+        // 조각의 문서는 그 보안 조회(60초 하나)로 받는다: 받는 함수와 그것을 부르는 한 줄뿐이다.
+        assert_code_lines(
+            code_lines("piece_ready_at("),
+            &[
+                (
+                    "update/facts.rs",
+                    "pub fn piece_ready_at(&mut self, name: &str, version: Exact3) -> Option<DateTime<Utc>> {",
+                ),
+                (
+                    "update/mod.rs",
+                    "|name: &str, version: Exact3| lookups.borrow_mut().piece_ready_at(name, version);",
+                ),
+            ],
+        );
+        // npm 레지스트리의 주소가 기본값인지는 주소 검사의 답 한 줄로만 채운다.
+        assert_code_lines(
+            code_lines("npm_source_is_default("),
+            &[
+                ("config.rs", "pub fn npm_source_is_default(&self) -> bool {"),
+                (
+                    "update/mod.rs",
+                    "npm_default: sources.npm_source_is_default(),",
+                ),
+            ],
+        );
+        // 낱말 npm_default가 든 줄을 모두 글자까지 못 박는다: 그 값을 읽는 곳은 조각의 이름을 내보내도 되는지 보는 한 곳뿐이다.
+        let mut lines = code_lines("npm_default");
+        lines.retain(|(_, line)| {
+            line.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word == "npm_default")
+        });
+        assert_code_lines(
+            lines,
+            &[
+                (
+                    "update/choose.rs",
+                    "fn pieces_allowed(pieces: &[String], private: &[String], npm_default: bool) -> bool {",
+                ),
+                (
+                    "update/choose.rs",
+                    "if pieces_allowed(&own.pieces, held.private, held.rule.npm_default) =>",
+                ),
+                ("update/choose.rs", "pub npm_default: bool,"),
+                ("update/choose.rs", "|| (npm_default"),
+                ("update/mod.rs", "npm_default: parts.npm_default,"),
+                (
+                    "update/mod.rs",
+                    "npm_default: sources.npm_source_is_default(),",
+                ),
+                ("update/mod.rs", "pub npm_default: bool,"),
+            ],
         );
     }
 }

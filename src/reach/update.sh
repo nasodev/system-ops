@@ -212,8 +212,10 @@ fq_now() { date +%s 2>/dev/null; }
 # 무시는 이 perl 안에서 합니다. 셸에서 무시로 두면 그 설정이 올리는 명령에 물려갑니다. 올리는 명령은 다른 프로세스라 이 perl의 설정을 물려받지 않습니다. KILL은 막지 못합니다.
 fq_take() { "$FQ_PERL" -e '($n, $s, $m) = @ARGV; $m .= "\n"; $k = length($m) - 1; binmode STDIN; binmode STDOUT; $| = 1; $w = ""; $SIG{ALRM} = sub { $e = 1 }; $SIG{$_} = "IGNORE" for qw(HUP INT QUIT TERM PIPE); alarm $s; until ($e) { $v = ""; vec($v, 0, 1) = 1; $c = select($v, undef, undef, 1); next if !$c || $e; last unless sysread(STDIN, $b, 65536); $w .= $b; $i = index($w, $m); if ($i >= 0) { $w = substr($w, 0, $i); last } $t = length($w) - $k; if ($t > 0) { $o = substr(substr($w, 0, $t, ""), 0, $n); print $o; $n -= length $o } } print substr($w, 0, $n)' "$1" "$2" "$3" 4>&-; }
 
-# fq_up NUMBER xCOMMAND xREAL xOUT xERR METHOD xVERSION xPACKAGE xPREFIX xBEFORE xNAME xFROM ROUTE: 올릴 항목 하나입니다.
-# 받은 값을 다시 보고(어긋나면 st=bad), 장비 하나의 윗값을 보고(넘으면 st=late), 파일을 다시 찾아 실제 경로를 견주고, --version을 다시 읽어 두 흐름을 견줍니다(다르면 st=changed).
+# fq_up NUMBER xCOMMAND xREAL xOUT xERR METHOD xVERSION xPACKAGE xPREFIX xBEFORE xNAME xFROM ROUTE [xPIECE …]: 올릴 항목 하나입니다.
+# xPIECE는 METHOD가 3일 때만 받습니다. 나이 검사에서 꾸러미와 함께 뺄 조각의 이름이고, 낱말 하나에 이름 하나씩 32개까지입니다. 기록에는 적지 않습니다.
+# 받은 값을 다시 보고(어긋나면 st=bad. 낱말의 수가 맞지 않는 줄, METHOD가 3이 아닌데 조각이 붙은 줄, 조각의 이름이 하나라도 어긋난 줄도 그렇습니다),
+# 장비 하나의 윗값을 보고(넘으면 st=late), 파일을 다시 찾아 실제 경로를 견주고, --version을 다시 읽어 두 흐름을 견줍니다(다르면 st=changed).
 # 모두 지나면 (npm이면 쓸 npm을 정한 뒤. 없으면 st=nonpm) 기록에 시작 줄을 쓰고(쓰지 못하면 st=nolog), METHOD의 고정된 명령 줄을 제한 시간 안에서 돌리고, --version을 다시 읽고, 기록에 끝 줄을 씁니다.
 # 기록에는 실행한 것만 적습니다. 위에서 돌아간 항목은 한 줄도 적지 않습니다. 신호를 받은 뒤에 불린 항목은 시작하지 않고 답도 하지 않습니다.
 # 한 실행에서 시작 줄이나 끝 줄의 붙여 쓰기가 한 번 실패하면, 그 뒤에 불린 항목은 시작 줄을 쓰는 자리에서 st=nolog로 돌아갑니다. 쓰지도 돌리지도 않습니다. 그 앞의 걸음에서 돌아갈 항목은 제 낱말로 돌아갑니다.
@@ -226,8 +228,14 @@ fq_up() {
   fqu_k=$((fqu_k + 1))
   case "$1" in '' | *[!0-9]*) return ;; esac
   fqu_n="$1"
-  case "$#" in 13) ;; *) fq_rec "up i=$fqu_n st=bad z=1"; return ;; esac
+  # 낱말은 13개입니다. 방법 번호 3만 그 뒤에 조각의 이름을 32개까지 더 받습니다.
   fqu_e=
+  case "$#" in
+  13) ;;
+  1[4-9] | [23][0-9] | 4[0-5]) case "$6" in 3) ;; *) fqu_e=1 ;; esac ;;
+  *) fqu_e=1 ;;
+  esac
+  case "$fqu_e" in 1) fq_rec "up i=$fqu_n st=bad z=1"; return ;; esac
   case "$6" in 1 | 2 | 3) ;; *) fqu_e=1 ;; esac
   case "${13}" in d | a | s) ;; *) fqu_e=1 ;; esac
   # 16진 낱말 열은 x로 시작하고, x를 뗀 나머지가 0-9a-f뿐이며 짝수 길이입니다.
@@ -289,6 +297,38 @@ fq_up() {
     [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) ;;
     *) fqu_e=1 ;;
     esac
+    # 13개 뒤의 낱말은 조각의 이름입니다. 낱말을 한 바퀴 돌리며 1~13은 그대로 두고, 조각은 본 뒤에 인자의 글로 바꿔 제자리에 둡니다.
+    # 어긋난 것이 하나라도 있으면 거기서 그칩니다. 그때 낱말의 차례는 깨진 채이지만, 바로 아래에서 st=bad로 돌아가므로 더 쓰지 않습니다.
+    # 조각은 꼭 한 번 풀고, 본 그 값을 인자로 씁니다. 조각이 없는 줄(방법 2의 줄은 늘 그렇습니다)은 13번 돌아 제자리로 옵니다.
+    fqu_i=0
+    for fqu_w in "$@"; do
+      shift
+      fqu_i=$((fqu_i + 1))
+      case "$((fqu_i > 13))" in 0) set -- "$@" "$fqu_w"; continue ;; esac
+      # 풀기 전에: x로 시작하고, 나머지가 비지 않은 짝수 길이의 0-9a-f이고, 1024바이트(16진 2048자)까지입니다.
+      fqu_h="${fqu_w#x}"
+      case "$fqu_w" in x*) ;; *) fqu_e=1 ;; esac
+      case "$fqu_h" in '' | *[!0-9a-f]*) fqu_e=1 ;; esac
+      fqu_l="${#fqu_h}"
+      case "$((fqu_l % 2))" in 1) fqu_e=1 ;; esac
+      case "$((fqu_l > 2048))" in 1) fqu_e=1 ;; esac
+      case "$fqu_e" in 1) break ;; esac
+      fqu_q=$(fq_unhex "$fqu_h")
+      fqu_x=$(fq_x "$fqu_q")
+      case "$fqu_x" in "$fqu_h") ;; *) fqu_e=1 ;; esac
+      # npm은 이 인자의 값을 쉼표로 나눈 목록과 글롭으로 읽습니다. 그런 글자는 받지 않습니다.
+      case "$fqu_q" in *[!a-z0-9@/._-]*) fqu_e=1 ;; esac
+      # 받은 꾸러미가 @로 시작하고, 조각은 그 이름에 -와 비지 않은 꼬리(소문자, 숫자, -)를 붙인 것입니다.
+      # 꾸러미의 이름은 큰따옴표 안에 두어 글자 그대로 견줍니다. 따옴표 밖에 두면 이름에 든 *나 ?가 패턴으로 읽힙니다.
+      case "$fqu_pkg" in @*) ;; *) fqu_e=1 ;; esac
+      case "$fqu_q" in
+      "$fqu_pkg-" | "$fqu_pkg-"*[!a-z0-9-]*) fqu_e=1 ;;
+      "$fqu_pkg-"*) ;;
+      *) fqu_e=1 ;;
+      esac
+      case "$fqu_e" in 1) break ;; esac
+      set -- "$@" "--min-release-age-exclude=$fqu_q"
+    done
     ;;
   esac
   case "$fqu_e" in 1) fq_rec "up i=$fqu_n st=bad z=1"; return ;; esac
@@ -347,14 +387,18 @@ fq_up() {
   fqu_l="${#fqu_ls}"
   case "$((fqu_l + 1 > @LM@))" in 1) fq_rec "up i=$fqu_n st=nolog z=1"; return ;; esac
   { printf '%s\n' "$fqu_ls" >>"$FQ_LOG"; } 2>/dev/null || { fqu_nolog=1; fq_rec "up i=$fqu_n st=nolog z=1"; return; }
-  # 명령 줄은 설치 방법 표의 두 줄과 예외의 한 줄입니다. 예외의 줄(3)은 3일 대기의 보안 예외로 고른 npm 전역 버전에만 쓰고, 2의 줄에 그 꾸러미 하나를 나이 검사에서 빼는 낱말 하나가 더 붙습니다.
-  # 셋 모두 코드의 표가 찍는 글을 그대로 옮긴 것이고, 시험이 표와 글자 그대로 같은지 봅니다. 인자를 다시 짓는 줄은 이 셋뿐입니다.
+  # 명령 줄은 설치 방법 표의 두 줄과 예외의 한 줄입니다. 예외의 줄(3)은 3일 대기의 보안 예외로 고른 npm 전역 버전에만 쓰고, 2의 줄에 그 꾸러미를 나이 검사에서 빼는 낱말 하나가 더 붙습니다.
+  # 그 낱말 뒤에는 위에서 다시 본 조각마다 같은 꼴의 낱말이 하나씩, 받은 차례로 붙습니다. 조각이 없으면 붙는 것이 없습니다. 이름 여럿을 낱말 하나에 싣는 쉼표 목록과 글롭은 쓰지 않습니다.
+  # 셋 모두 코드의 표가 찍는 글을 그대로 옮긴 것이고, 시험이 표와 글자 그대로 같은지 봅니다. 인자를 다시 짓는 줄은 이 셋과 위에서 조각의 낱말을 돌리는 두 줄, 모두 다섯뿐입니다.
+  # 앞의 낱말 13개는 여기서 버립니다. 시작 줄까지 다 쓴 뒤이고, 버리고 남는 것은 조각마다의 낱말뿐입니다(조각이 없으면 하나도 남지 않습니다). 방법 번호는 버리기 전에 옮겨 둡니다.
   # Claude 설치 프로그램은 찾은 링크가 아니라 위에서 다시 확인한 실제 경로의 파일을 돌립니다.
-  # 모르는 방법 번호는 값을 다시 보는 걸음이 이미 막았지만 여기서도 막습니다. 인자를 다시 짓지 못한 채 돌리면 이 항목 줄의 낱말들이 명령과 인자가 됩니다.
-  case "$6" in
+  # 모르는 방법 번호는 값을 다시 보는 걸음이 이미 막았지만 여기서도 막습니다. 인자를 다시 짓지 못한 채 돌리면 그때 남아 있는 낱말들이 명령과 인자가 됩니다.
+  fqu_md="$6"
+  shift 13
+  case "$fqu_md" in
   1) set -- "$fqu_r" install "$fqu_vn" ;;
   2) set -- "$fqu_npm" install -g --prefix "$fqu_p" "--before=$fqu_t" --replace-registry-host=never -- "$fqu_pkg@$fqu_vn" ;;
-  3) set -- "$fqu_npm" install -g --prefix "$fqu_p" "--before=$fqu_t" "--min-release-age-exclude=$fqu_pkg" --replace-registry-host=never -- "$fqu_pkg@$fqu_vn" ;;
+  3) set -- "$fqu_npm" install -g --prefix "$fqu_p" "--before=$fqu_t" "--min-release-age-exclude=$fqu_pkg" "$@" --replace-registry-host=never -- "$fqu_pkg@$fqu_vn" ;;
   *) fq_rec "up i=$fqu_n st=bad z=1"; return ;;
   esac
   # 그 명령을 돌립니다. PATH는 위에서 정한 것이고, 제한은 @TU@초 뒤 TERM, 그 @TG@초 뒤 KILL입니다. 표준 입력은 글을 부르는 줄이 물려준 /dev/null입니다.

@@ -222,6 +222,7 @@ impl Rig {
             name: command.to_string(),
             from: "2.1.97".into(),
             route: 'd',
+            pieces: Vec::new(),
         }
     }
 
@@ -342,11 +343,16 @@ impl Rig {
     /// npm 전역 꼴의 가짜 꾸러미를 놓고 꾸러미 폴더 `<P>`(`home/prefix`)를 돌려준다.
     /// `<P>/lib/node_modules/<pkg>/cli`는 `home/fq-pkg-version`의 버전을 찍고, `home/bin/<pkg>`가 그것을 가리킨다. `<P>/bin/npm`은 가짜 npm이다.
     pub fn npm_pkg(&self, pkg: &str, version: &str) -> PathBuf {
+        self.npm_pkg_as(pkg, pkg, version)
+    }
+
+    /// `npm_pkg`와 같되 명령 이름을 따로 받아 `home/bin/<command>`가 그 꾸러미를 가리킨다. scope가 붙은 꾸러미는 명령 이름이 따로여야 한다.
+    pub fn npm_pkg_as(&self, pkg: &str, command: &str, version: &str) -> PathBuf {
         let cli = self.fake(
             &format!("prefix/lib/node_modules/{pkg}/cli"),
             "read v <\"$HOME/fq-pkg-version\"; echo \"$v\"",
         );
-        self.link(&cli, &format!("bin/{pkg}"));
+        self.link(&cli, &format!("bin/{command}"));
         self.write_exe("prefix/bin/npm", &FAKE_NPM.replace("WHICH", "prefix"));
         std::fs::write(self.home.join("fq-pkg-version"), format!("{version}\n")).unwrap();
         self.home.join("prefix")

@@ -394,6 +394,12 @@ impl Sources {
         normalized.osv == default_osv() && normalized.kev == default_kev()
     }
 
+    // npm 레지스트리의 주소가 기본값인지입니다. 끝의 `/`만 떼고 글자 그대로 견줍니다.
+    // 다른 주소는 보지 않습니다.
+    pub fn npm_source_is_default(&self) -> bool {
+        self.normalized().npm == default_npm()
+    }
+
     // 주소 끝의 `/`를 모두 뗀 복사본을 돌려줍니다. 조회 코드가 `{주소}/경로`로 이어 붙이기 때문입니다.
     pub fn normalized(&self) -> Sources {
         // 클로저: 주소 하나를 받아 끝의 `/`를 뗀 새 문자열을 만듭니다.
@@ -5374,6 +5380,29 @@ id = "plugin.dirty:demo-tools"
             (at(&cfg, None), at(&cfg, Some("demo-mac"))),
             (Some(0), None)
         );
+    }
+
+    #[test]
+    fn npm_source_is_default_looks_at_npm_only() {
+        let with = |npm: &str| Sources {
+            npm: npm.into(),
+            ..Sources::default()
+        };
+        assert!(Sources::default().npm_source_is_default());
+        assert!(with(&format!("{}/", default_npm())).npm_source_is_default());
+        assert!(with(&format!("{}//", default_npm())).npm_source_is_default());
+        for other in ["https://demo.invalid", "", "http://127.0.0.1:9"] {
+            assert!(!with(other).npm_source_is_default(), "{other}");
+        }
+        assert!(!with(&default_npm().to_uppercase()).npm_source_is_default());
+        assert!(!with(&format!("{}/demo", default_npm())).npm_source_is_default());
+        // 다른 주소는 보지 않고, 취약점 쪽의 검사도 npm을 보지 않는다
+        let osv = Sources {
+            osv: "https://demo.invalid".into(),
+            ..Sources::default()
+        };
+        assert!(osv.npm_source_is_default() && !osv.vuln_sources_are_default());
+        assert!(with("https://demo.invalid").vuln_sources_are_default());
     }
 
     #[test]
