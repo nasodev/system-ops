@@ -241,6 +241,9 @@ pub struct Upgrade {
     pub item: Name,
     pub from: Ver,
     pub to: Ver,
+    // 3일 대기의 보안 예외로 올릴 것인가. 아니면 칸을 적지 않고, 적혀 있지 않으면 아님으로 읽습니다.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub security_fix: bool,
 }
 
 // 목록에 싣지 않고 수만 센 것입니다.
@@ -280,6 +283,18 @@ mod tests {
     }
     fn quoted(text: &str) -> String {
         serde_json::to_string(text).unwrap()
+    }
+
+    #[test]
+    fn a_saved_upgrade_without_the_field_reads_as_not_a_security_fix() {
+        let old = r#"{"device":"demo-mini","item":"codex","from":"0.179.0","to":"0.180.1"}"#;
+        let upgrade: Upgrade = from_json(old);
+        assert!(!upgrade.security_fix);
+        assert_eq!(serde_json::to_string(&upgrade).unwrap(), old);
+        let new = r#"{"device":"demo-mini","item":"codex","from":"0.179.0","to":"0.180.1","security_fix":true}"#;
+        let upgrade: Upgrade = from_json(new);
+        assert!(upgrade.security_fix);
+        assert_eq!(serde_json::to_string(&upgrade).unwrap(), new);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use crate::agent::notice::Built;
 use crate::agent::state::secs;
 use crate::config::ItemKind;
 use crate::model::Severity;
+use crate::update::line::EXCEPTION_TAIL;
 
 // 저장하는 목록에 남기는 알림의 수입니다.
 pub const MAX_NOTICES: usize = 200;
@@ -102,6 +103,8 @@ struct UpgradeOut<'a> {
     item: &'a str,
     from: &'a str,
     to: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    security_fix: bool,
 }
 
 #[derive(Serialize)]
@@ -193,6 +196,7 @@ fn upgrade_out(upgrade: &Upgrade) -> UpgradeOut<'_> {
         item: upgrade.item.as_str(),
         from: upgrade.from.as_str(),
         to: upgrade.to.as_str(),
+        security_fix: upgrade.security_fix,
     }
 }
 
@@ -281,8 +285,13 @@ where
     }
     lines.push(format!("올릴 것 {}개", list.upgrades.len()));
     for upgrade in &list.upgrades {
+        let tail = if upgrade.security_fix {
+            format!(" ({EXCEPTION_TAIL})")
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "  {} {}: {} → {}",
+            "  {} {}: {} → {}{tail}",
             upgrade.device.as_str(),
             upgrade.item.as_str(),
             upgrade.from.as_str(),
@@ -375,6 +384,7 @@ mod tests {
             item: Name::of("demo-cli"),
             from: Ver::of(Some("1.2.3")),
             to: Ver::of(Some("1.2.5")),
+            security_fix: false,
         };
         Shown {
             list: SavedList {
@@ -444,6 +454,29 @@ mod tests {
     }
     fn kst() -> chrono::FixedOffset {
         chrono::FixedOffset::east_opt(9 * 3600).unwrap()
+    }
+
+    #[test]
+    fn a_security_fix_is_marked_in_both_forms() {
+        let mut shown = example();
+        shown.list.upgrades[0].security_fix = true;
+        let (_, json) = parsed(&shown);
+        assert_eq!(json["upgrades"][0]["security_fix"], true);
+        let printed = text(&shown, None, &kst());
+        assert!(
+            printed.lines().any(|line| line
+                == "  demo-server demo-cli: 1.2.3 → 1.2.5 (보안 패치라 3일을 기다리지 않음)"),
+            "{printed}"
+        );
+        // 아니면 칸이 없고 줄에 꼬리가 없다
+        let plain = example();
+        let (_, json) = parsed(&plain);
+        assert!(json["upgrades"][0].get("security_fix").is_none());
+        assert!(
+            text(&plain, None, &kst())
+                .lines()
+                .any(|line| line == "  demo-server demo-cli: 1.2.3 → 1.2.5")
+        );
     }
 
     #[test]
@@ -717,6 +750,7 @@ mod tests {
                 item: Name::of(&format!("demo-{i}")),
                 from: Ver::of(Some("1.2.3")),
                 to: Ver::of(Some("1.2.5")),
+                security_fix: false,
             })
             .collect();
         let (printed, value) = parsed(&shown);

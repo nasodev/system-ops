@@ -151,6 +151,44 @@ pub fn npm_candidates(body: &str) -> Result<Vec<Candidate>, Unparsed> {
     Ok(out)
 }
 
+/// 버전 하나의 문서 자리에서 읽은 선택 꾸러미(optionalDependencies).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Optional {
+    /// 칸이 없거나 빈 객체.
+    Absent,
+    /// 이름이 하나라도 있다.
+    Present,
+    /// 그 밖의 꼴이거나 읽은 것이 없다.
+    Unread,
+}
+
+/// npm 레지스트리 문서의 버전마다 선택 꾸러미(optionalDependencies)가 있는가. 세 자리 숫자의 버전만 싣는다.
+/// 문서를 풀 수 없거나 `versions`가 객체가 아니면 빈 목록.
+pub fn npm_optional(body: &str) -> Vec<(Exact3, Optional)> {
+    let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let Some(Value::Object(versions)) = doc.get("versions") else {
+        return Vec::new();
+    };
+    let of = |meta: &Value| {
+        // 자리 자체가 객체가 아니면 칸이 "없음"으로 읽히지 않게 먼저 가른다.
+        let Value::Object(meta) = meta else {
+            return Optional::Unread;
+        };
+        match meta.get("optionalDependencies") {
+            None => Optional::Absent,
+            Some(Value::Object(names)) if names.is_empty() => Optional::Absent,
+            Some(Value::Object(_)) => Optional::Present,
+            Some(_) => Optional::Unread,
+        }
+    };
+    versions
+        .iter()
+        .filter_map(|(key, meta)| Some((Exact3::parse(key)?, of(meta))))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,6 +204,37 @@ mod tests {
 
     fn rel(tag: &str) -> serde_json::Value {
         json!({"tag_name": tag, "prerelease": false, "draft": false, "published_at": "2026-12-01T00:00:00Z"})
+    }
+
+    #[test]
+    fn npm_optional_reads_the_field_of_each_version() {
+        let body = serde_json::json!({"versions": {
+            "3.1.0": {"name": "demo-tool"},
+            "3.1.1": {"optionalDependencies": {}},
+            "3.1.2": {"optionalDependencies": {"demo-dep": "^1.0.0"}},
+            "3.1.3": {"optionalDependencies": null},
+            "3.1.4": {"optionalDependencies": ["demo-dep"]},
+            "3.1.5": {"optionalDependencies": "demo-dep"},
+            "3.1.6": "odd",
+            "3.2.0-rc.1": {"optionalDependencies": {"demo-dep": "1"}},
+        }})
+        .to_string();
+        let got = npm_optional(&body);
+        let of = |version: &str| {
+            got.iter()
+                .find(|(have, _)| *have == v(version))
+                .map(|(_, optional)| *optional)
+        };
+        assert_eq!(of("3.1.0"), Some(Optional::Absent)); // 칸 없음
+        assert_eq!(of("3.1.1"), Some(Optional::Absent)); // 빈 칸
+        assert_eq!(of("3.1.2"), Some(Optional::Present));
+        for odd in ["3.1.3", "3.1.4", "3.1.5", "3.1.6"] {
+            assert_eq!(of(odd), Some(Optional::Unread), "{odd}");
+        }
+        assert_eq!(got.len(), 7); // 세 자리 숫자가 아닌 열쇠는 싣지 않는다
+        for broken in ["{", "{}", r#"{"versions": []}"#, r#"{"versions": null}"#] {
+            assert!(npm_optional(broken).is_empty(), "{broken}");
+        }
     }
 
     #[test]

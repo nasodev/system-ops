@@ -30,6 +30,27 @@ pub fn fetch_kev(net: &mut Net) -> HashSet<String> {
     }
 }
 
+// 이번 실행에서 망으로 받은 KEV 목록입니다. 받지 못했거나 풀지 못했거나 번호를 읽지 못한 항목이 하나라도 있으면
+// 빈 집합이나 일부가 아니라 None입니다. (parse_kev는 그런 항목을 말없이 뺍니다)
+// 조회 캐시는 24시간 안의 것도 읽지 않고, 쓰지도 지우지도 않습니다. 인증을 붙이지 않습니다.
+pub fn kev_strict(net: &mut Net) -> Option<HashSet<String>> {
+    let body = net.fetch_fresh(KEV, "kev/catalog", &net.sources.kev)?;
+    if !every_entry_has_an_id(&body) {
+        return None;
+    }
+    // 기본 주소의 목록이 비는 일은 없으므로 빈 목록도 읽지 못한 것입니다.
+    parse_kev(&body).filter(|cves| !cves.is_empty())
+}
+
+// 목록의 모든 항목에 글자로 된 cveID가 있는지 봅니다.
+fn every_entry_has_an_id(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
+        value["vulnerabilities"]
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| item["cveID"].is_string()))
+    })
+}
+
 fn parse_kev(body: &str) -> Option<HashSet<String>> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let items = value["vulnerabilities"].as_array()?;
@@ -163,6 +184,7 @@ mod tests {
     use crate::config::Sources;
     use crate::net::cache::Cache;
     use crate::net::http::Http;
+    use crate::net::token;
     use chrono::{TimeZone, Utc};
     use mockito::Matcher;
 
@@ -443,5 +465,92 @@ mod tests {
         // 캐시에 없던 CVE 때문에 오프라인 기록이 남습니다.
         assert_eq!(net.statuses.len(), 1);
         assert!(net.statuses[0].is_offline());
+    }
+
+    // 표 6·7: 이번 실행에서 받은 KEV만 쓴다. 24시간 안의 캐시가 있어도 받지 못하면 None이다. 캐시는 읽지도 쓰지도 않는다.
+    #[test]
+    fn kev_strict_takes_only_this_runs_answer() {
+        let mut server = mockito::Server::new();
+        let fx = fixture(&server);
+        // 토큰을 든 클라이언트라도 머리는 실리지 않는다.
+        let http = Http::with_token_at(token::demo_token("demo-token-1"), &server.url()).unwrap();
+        let old = r#"{"vulnerabilities":[{"cveID":"CVE-2099-0009"}]}"#;
+        fx.cache.put("kev/catalog", old).unwrap();
+
+        // (가) 500
+        let failed = server
+            .mock("GET", "/kev.json")
+            .with_status(500)
+            .expect(1)
+            .create();
+        let mut net = Net::new(&http, &fx.cache, &fx.sources, false, t0());
+        assert_eq!(kev_strict(&mut net), None);
+        failed.assert();
+        failed.remove();
+        assert_eq!(fx.cache.get_any_age("kev/catalog").as_deref(), Some(old));
+
+        // (나) 한 번 받아 두 번 답한다. 캐시의 0009가 아니다.
+        let live = server
+            .mock("GET", "/kev.json")
+            .match_header("authorization", Matcher::Missing)
+            .with_body(r#"{"vulnerabilities":[{"cveID":"CVE-2099-0001"}]}"#)
+            .expect(1)
+            .create();
+        let mut net = Net::new(&http, &fx.cache, &fx.sources, false, t0());
+        let expected = Some(HashSet::from(["CVE-2099-0001".to_string()]));
+        assert_eq!(kev_strict(&mut net), expected);
+        assert_eq!(kev_strict(&mut net), expected);
+        live.assert();
+        live.remove();
+        assert_eq!(fx.cache.get_any_age("kev/catalog").as_deref(), Some(old));
+
+        // (다) 풀 수 없는 글
+        let broken = server
+            .mock("GET", "/kev.json")
+            .with_body("oops")
+            .expect(1)
+            .create();
+        let mut net = Net::new(&http, &fx.cache, &fx.sources, false, t0());
+        assert_eq!(kev_strict(&mut net), None);
+        broken.assert();
+        broken.remove();
+        assert_eq!(fx.cache.get_any_age("kev/catalog").as_deref(), Some(old));
+
+        // (라) 오프라인: 요청이 나가지 않는다.
+        let idle = server.mock("GET", "/kev.json").expect(0).create();
+        let mut net = Net::new(&http, &fx.cache, &fx.sources, true, t0());
+        assert_eq!(kev_strict(&mut net), None);
+        idle.assert();
+        assert_eq!(fx.cache.get_any_age("kev/catalog").as_deref(), Some(old));
+    }
+
+    // 항목 하나라도 번호를 읽지 못하면 목록 전체가 읽지 못한 것이다. 알리기 쪽은 지금처럼 읽은 만큼 쓴다.
+    #[test]
+    fn kev_strict_refuses_a_catalog_with_an_odd_entry() {
+        let one = HashSet::from(["CVE-2099-0001".to_string()]);
+        for odd in [r#"{"cveID":7}"#, r#"{"vendorProject":"a"}"#, "7"] {
+            let body = format!(r#"{{"vulnerabilities":[{{"cveID":"CVE-2099-0001"}},{odd}]}}"#);
+            let mut server = mockito::Server::new();
+            server.mock("GET", "/kev.json").with_body(&body).create();
+            let fx = fixture(&server);
+            let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+            assert_eq!(kev_strict(&mut net), None, "{odd}");
+            assert_eq!(fetch_kev(&mut net), one, "{odd}");
+        }
+    }
+
+    // KEV 목록이 비는 일은 없다. 빈 목록은 "급한 것이 없음"이 아니라 읽지 못한 것이다.
+    #[test]
+    fn kev_strict_reads_an_empty_catalog_as_unread() {
+        let mut server = mockito::Server::new();
+        let live = server
+            .mock("GET", "/kev.json")
+            .with_body(r#"{"vulnerabilities":[]}"#)
+            .expect(1)
+            .create();
+        let fx = fixture(&server);
+        let mut net = Net::new(&fx.http, &fx.cache, &fx.sources, false, t0());
+        assert_eq!(kev_strict(&mut net), None);
+        live.assert();
     }
 }

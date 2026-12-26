@@ -39,7 +39,7 @@ pub struct UpItem {
     pub stdout: Vec<u8>,
     // 읽기에서 받은 --version의 표준 오류입니다. 답한 바이트 그대로입니다.
     pub stderr: Vec<u8>,
-    // 설치 방법 표의 방법입니다. 글에는 그 번호가 갑니다.
+    // 올리는 방법입니다. 설치 방법 표의 방법(번호 1, 2)이거나, 보안 예외로 고른 버전의 npm 줄(번호 3)입니다. 글에는 그 번호가 갑니다.
     pub method: Method,
     // 찍을 버전입니다. 숫자.숫자.숫자 꼴입니다.
     pub version: String,
@@ -353,7 +353,13 @@ fn rig_guard(target: &Target, items: &[UpItem], edge: &Edge) {
                 .join("home")
         }
     };
-    if items.iter().any(|item| item.method == Method::NpmGlobal) {
+    // npm을 돌리는 방법은 둘입니다(평소의 줄과 예외의 줄). 아래의 두 지킴은 둘 모두에 듭니다.
+    // 방법을 빠짐없이 갈라 두어, 방법이 늘면 그것이 npm을 돌리는지를 여기서 정해야 컴파일됩니다.
+    let runs_npm = |item: &UpItem| match item.method {
+        Method::ClaudeNative => false,
+        Method::NpmGlobal | Method::NpmException => true,
+    };
+    if items.iter().any(runs_npm) {
         let fakes_only = std::fs::read_to_string(device_home.join(MARK))
             .is_ok_and(|text| text.contains("path=fakes-only"));
         assert!(
@@ -377,7 +383,7 @@ fn rig_guard(target: &Target, items: &[UpItem], edge: &Edge) {
             "항목의 실제 경로는 {MARK} 홈의 윗폴더 아래에만 둡니다: {}",
             real.display()
         );
-        if item.method == Method::NpmGlobal {
+        if runs_npm(item) {
             assert!(
                 under(std::path::Path::new(&item.prefix), &device_home),
                 "npm 전역 항목의 꾸러미 폴더는 {MARK} 홈 아래에만 둡니다: {}",
@@ -1474,21 +1480,23 @@ mod tests {
 
     #[test]
     fn command_lines_equal_the_install_table() {
-        let want: Vec<String> = INSTALL_TABLE
+        let mut want: Vec<String> = INSTALL_TABLE
             .iter()
             .filter_map(|row| match row.upgrade {
                 Upgrade::Run(method) => Some(method.script_line()),
                 _ => None,
             })
             .collect();
-        assert_eq!(want.len(), 2);
+        // 예외의 줄은 표가 내지 않는다(표의 줄이 아니라 고르기가 정한다). 표의 두 줄 뒤에 온다.
+        want.push(Method::NpmException.script_line());
+        assert_eq!(want.len(), 3);
         let own = own_text(UPDATE);
         let code: Vec<&str> = own
             .lines()
             .map(str::trim)
             .filter(|line| !line.starts_with('#'))
             .collect();
-        // 인자를 다시 짓는 줄(set --)은 표의 줄뿐이고 표의 차례다.
+        // 인자를 다시 짓는 줄(set --)은 표의 두 줄과 예외의 한 줄뿐이고 이 차례다.
         let got: Vec<&str> = code
             .iter()
             .copied()
@@ -1649,6 +1657,57 @@ mod tests {
                 dev.lines("fq-npm-args").is_empty() && dev.lines("fq-pkg-version") == ["1.0.0"],
                 "{shell}"
             );
+        }
+    }
+
+    #[test]
+    fn npm_exception_runs_the_fixed_words_with_the_exclude_flag() {
+        for shell in shells() {
+            let dev = Dev::new();
+            let (item, prefix) = dev.npm_item(shell, 1, "demo-pkg", "1.0.0", "1.0.1");
+            let item = UpItem {
+                method: Method::NpmException,
+                ..item
+            };
+            let ran = dev.run(shell, &[item]);
+            assert_eq!(
+                (
+                    ran.up(1).as_deref(),
+                    ran.field(1, "code").as_deref(),
+                    ran.field(1, "npm").as_deref()
+                ),
+                (Some("ran"), Some("0"), Some("p")),
+                "{shell}"
+            );
+            assert_eq!(ran.text(1, "after"), "1.0.1", "{shell}");
+            assert_eq!(
+                dev.lines("fq-npm-args"),
+                [format!(
+                    "install -g --prefix {} --before=2026-12-15T03:04:05Z --min-release-age-exclude=demo-pkg --replace-registry-host=never -- demo-pkg@1.0.1",
+                    prefix.display()
+                )],
+                "{shell}"
+            );
+            // npm을 정하는 차례는 방법 2와 같다: <P>/bin/npm이 없으면 읽은 PATH의 npm
+            let dev = Dev::new();
+            let (item, prefix) = dev.npm_item(shell, 1, "demo-pkg", "1.0.0", "1.0.1");
+            std::fs::remove_file(prefix.join("bin/npm")).unwrap();
+            let ran = dev.run(
+                shell,
+                &[UpItem {
+                    method: Method::NpmException,
+                    ..item
+                }],
+            );
+            assert_eq!(
+                (
+                    ran.field(1, "code").as_deref(),
+                    ran.field(1, "npm").as_deref()
+                ),
+                (Some("0"), Some("s")),
+                "{shell}"
+            );
+            assert_eq!(dev.lines("fq-npm-which"), ["path"], "{shell}");
         }
     }
 
@@ -2300,7 +2359,7 @@ mod tests {
 
     // 깨 보다 떠올려 미리 막은 것입니다. 명령 줄을 고르는 자리가 모르는 방법 번호를 받으면 인자를 다시 짓지 못하고, 그대로 돌리면 항목 줄의 낱말들이 명령과 인자가 됩니다
     // (첫 낱말은 번호라서, PATH에 이름이 1인 프로그램이 있으면 그것이 돕니다). 값을 다시 보는 걸음이 그런 번호를 막지만, 뒤에 방법이 늘 때 명령 줄을 빠뜨려도 돌지 않게 그 자리에서도 막습니다.
-    // 값을 다시 보는 걸음의 그 줄을 뺀 글(이 시험만 하는 바꿈)에 방법 번호 3을 넣어 봅니다.
+    // 값을 다시 보는 걸음의 그 줄을 뺀 글(이 시험만 하는 바꿈)에 방법 번호 4를 넣어 봅니다.
     #[test]
     fn an_unknown_method_number_never_runs_the_item_words() {
         for shell in shells() {
@@ -2314,14 +2373,14 @@ mod tests {
                 &Limits::default(),
                 &UpdateLimits::default(),
             );
-            let check = "  case \"$6\" in 1 | 2) ;; *) fqu_e=1 ;; esac\n";
+            let check = "  case \"$6\" in 1 | 2 | 3) ;; *) fqu_e=1 ;; esac\n";
             let line = up_line(&item);
             assert_eq!(
                 (text.matches(check).count(), text.matches(&line).count()),
                 (1, 1),
                 "{shell}"
             );
-            let loose = text.replace(check, "").replace(&line, &word(&line, 6, "3"));
+            let loose = text.replace(check, "").replace(&line, &word(&line, 6, "4"));
             let ran = dev.run_text(shell, &loose);
             assert_eq!(
                 (ran.up(1).as_deref(), ran.ended()),
@@ -2430,7 +2489,7 @@ mod tests {
                     "/로 시작하지 않는 실제 경로",
                     word(&g, 3, &h("demo/claude")),
                 ),
-                ("방법 번호 3", word(&g, 6, "3")),
+                ("방법 번호 4", word(&g, 6, "4")),
                 ("길 z", word(&g, 13, "z")),
                 ("빈 기록 이름", word(&g, 11, "x")),
                 ("16진이 아닌 기록 이름", word(&g, 11, "xzz")),
@@ -2562,6 +2621,11 @@ mod tests {
             let good = dev.item(shell, 1, "claude");
             let mut items = vec![hostile_item()];
             items.extend((0..5).map(|field| with_hostile(&good, field)));
+            // npm 칸이 사나운 셋은 예외의 방법 번호로도 보낸다. 값 검사는 방법 2와 같아야 한다.
+            items.extend((2..5).map(|field| UpItem {
+                method: Method::NpmException,
+                ..with_hostile(&good, field)
+            }));
             for (at, item) in items.iter_mut().enumerate() {
                 item.number = at + 1;
             }
@@ -3166,7 +3230,7 @@ mod tests {
                     "{target}: {line}"
                 );
             }
-            // 파일을 만들거나 옮기거나 지우는 낱말이 없다. 명령 줄의 인자 install은 표의 두 줄에만 있다.
+            // 파일을 만들거나 옮기거나 지우는 낱말이 없다. 명령 줄의 인자 install은 인자를 다시 짓는 세 줄(표의 두 줄과 예외의 한 줄)에만 있다.
             if !line.contains("set --") {
                 for word in words(line) {
                     assert!(
@@ -4880,38 +4944,41 @@ esac"#;
 
     #[test]
     fn the_guard_refuses_an_npm_item_whose_prefix_is_outside_the_device_home() {
-        // 꾸러미와 실제 경로는 홈 안이고, 꾸러미 폴더 <P>만 뿌리 밖이다. <P>/bin/npm은 기록만 하는 가짜다.
-        let rig = Rig::fakes_only();
-        let inside = rig.npm_pkg("demo-pkg", "1.0.0");
-        let (outside, _npm, called) = outside_fake("bin/npm");
-        let item = UpItem {
-            number: 1,
-            command: "demo-pkg".into(),
-            real: inside
-                .join("lib/node_modules/demo-pkg/cli")
-                .into_os_string()
-                .into_encoded_bytes(),
-            stdout: b"1.0.0\n".to_vec(),
-            stderr: Vec::new(),
-            method: Method::NpmGlobal,
-            version: "1.0.1".into(),
-            package: "demo-pkg".into(),
-            prefix: outside.path().to_str().unwrap().into(),
-            before: "2026-12-15T03:04:05Z".into(),
-            name: "demo-pkg".into(),
-            from: "1.0.0".into(),
-            route: 'd',
-        };
-        assert_guard_refuses(|| {
-            send_update(
-                &Target::ThisDevice,
-                &[item],
-                &rig.edge(),
-                &UpdateLimits::default(),
-                NONCE,
-            )
-        });
-        assert!(!called.exists());
+        // npm을 돌리는 두 방법(평소의 줄, 예외의 줄)을 모두 본다. 틀과 뿌리 밖의 가짜는 돌 때마다 새로 짓는다.
+        for method in [Method::NpmGlobal, Method::NpmException] {
+            // 꾸러미와 실제 경로는 홈 안이고, 꾸러미 폴더 <P>만 뿌리 밖이다. <P>/bin/npm은 기록만 하는 가짜다.
+            let rig = Rig::fakes_only();
+            let inside = rig.npm_pkg("demo-pkg", "1.0.0");
+            let (outside, _npm, called) = outside_fake("bin/npm");
+            let item = UpItem {
+                number: 1,
+                command: "demo-pkg".into(),
+                real: inside
+                    .join("lib/node_modules/demo-pkg/cli")
+                    .into_os_string()
+                    .into_encoded_bytes(),
+                stdout: b"1.0.0\n".to_vec(),
+                stderr: Vec::new(),
+                method,
+                version: "1.0.1".into(),
+                package: "demo-pkg".into(),
+                prefix: outside.path().to_str().unwrap().into(),
+                before: "2026-12-15T03:04:05Z".into(),
+                name: "demo-pkg".into(),
+                from: "1.0.0".into(),
+                route: 'd',
+            };
+            assert_guard_refuses(|| {
+                send_update(
+                    &Target::ThisDevice,
+                    &[item],
+                    &rig.edge(),
+                    &UpdateLimits::default(),
+                    NONCE,
+                )
+            });
+            assert!(!called.exists(), "{method:?}");
+        }
     }
 
     // 아래의 사나운 항목은 실제 경로의 지킴에도 걸린다. npm 지킴이 빠지면 이 시험이 떨어지도록, 그 지킴의 글에만 있는 낱말로 붙든다.
@@ -4924,6 +4991,24 @@ esac"#;
             &Target::ThisDevice,
             &[UpItem {
                 method: Method::NpmGlobal,
+                ..hostile_item()
+            }],
+            &rig.edge(),
+            &UpdateLimits::default(),
+            NONCE,
+        );
+    }
+
+    // 예외의 방법 번호도 npm을 돌린다. 같은 지킴이 방법 3에도 들어야 한다(넓히기가 빠지면 실제 경로의 지킴이 다른 글로 먼저 멈춰 이 시험이 떨어진다).
+    #[test]
+    #[should_panic(expected = "가짜 npm이 있는")]
+    fn the_guard_refuses_an_npm_exception_item_without_a_fake_npm() {
+        let rig = Rig::new();
+        std::fs::remove_file(rig.bin.join("npm")).unwrap(); // PATH에 /usr/bin이 있는 홈에서 가짜 npm이 없으면 장비의 진짜 npm이 잡힐 수 있다
+        send_update(
+            &Target::ThisDevice,
+            &[UpItem {
+                method: Method::NpmException,
                 ..hostile_item()
             }],
             &rig.edge(),

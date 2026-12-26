@@ -238,6 +238,7 @@ pub(crate) mod testing {
             item: Name::of("claude"),
             from: Ver::of(Some("2.1.97")),
             to: Ver::of(Some("2.1.98")),
+            security_fix: false,
         }
     }
 

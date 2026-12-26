@@ -392,11 +392,13 @@ impl<'a> Table<'a> {
         }
 
         // failed: 실패한 올리기의 결과(낱말 없음)나 시도의 기록(그 낱말). 둘 다면 하나이고 기록의 낱말입니다.
+        // 평소의 기록과 예외의 기록이 함께 있으면 늦게 시작한 것의 낱말이고, 시작한 때가 같으면 예외의 것입니다.
         let failed = found(format!("{UPDATE_FAILED}{dev}/{name}"));
         let tried = inputs
             .attempts
             .iter()
-            .find(|attempt| attempt.device == dev && attempt.name == name);
+            .filter(|attempt| attempt.device == dev && attempt.name == name)
+            .max_by_key(|attempt| (attempt.started, attempt.exception));
         if failed.is_some() || tried.is_some() {
             let word = tried.map_or_else(Word::none, |attempt| Word::fixed(word(attempt)));
             let key = format!("failed:{dev}/{name}");
@@ -521,6 +523,7 @@ impl<'a> Table<'a> {
                 item: Name::of(&item.name),
                 from: Ver::of(Some(from)),
                 to: Ver::of(Some(to)),
+                security_fix: line.note.exception,
             });
         }
     }
@@ -656,7 +659,8 @@ fn unfit_skip(skip: &Skip) -> Option<&'static str> {
         | Skip::Kind
         | Skip::Changed
         | Skip::NotifyOnly
-        | Skip::Resting { .. } => None,
+        | Skip::Resting { .. }
+        | Skip::Malicious => None,
     }
 }
 
@@ -734,7 +738,7 @@ pub(crate) mod tests {
         ReportFile, UpdateKind, UpdateLog, UpdateLogState, UpdateRecord, UpdateResult, UpdateRoute,
     };
     use crate::update::attempts::{Attempt, End};
-    use crate::update::line::{Blocked, Failure, Line, Skip, What};
+    use crate::update::line::{Blocked, Closed, Failure, Line, Note as Tail, Skip, What};
     use chrono::{DateTime, Utc};
     use std::collections::BTreeMap;
     const BOOK: &str = "demo-book";
@@ -899,6 +903,7 @@ pub(crate) mod tests {
             device: MINI.into(),
             name: Some(name.into()),
             what,
+            note: crate::update::line::Note::default(),
         }
     }
     fn dev_line(device: &str, what: What) -> Line {
@@ -906,6 +911,7 @@ pub(crate) mod tests {
             device: device.into(),
             name: None,
             what,
+            note: crate::update::line::Note::default(),
         }
     }
     fn attempt(name: &str, end: Option<End>) -> Attempt {
@@ -915,6 +921,7 @@ pub(crate) mod tests {
             to: "2.1.4".into(),
             started: now(),
             end,
+            exception: false,
         }
     }
     fn prev_of(notices: Vec<Notice>) -> SavedList {
@@ -1434,6 +1441,48 @@ pub(crate) mod tests {
         }
     }
 
+    // Review Focus 4: 한 항목의 기록이 둘이어도 failed 알림은 하나이고, 늦게 시작한 것의 낱말이다.
+    #[test]
+    fn two_records_of_one_item_make_one_failed_notice_with_the_later_word() {
+        let cfg = conf(Personal, vec![prog("claude", true)]);
+        let report = rep(
+            Personal,
+            vec![sect(MINI, vec![row("claude", Latest)])],
+            vec![],
+        );
+        let words = |attempts: &[Attempt]| {
+            build(&Inputs {
+                attempts,
+                ..inputs(&cfg, &report, None)
+            })
+            .notices
+            .iter()
+            .filter(|n| n.key == "failed:demo-mini/claude")
+            .map(|n| n.word.as_str().to_string())
+            .collect::<Vec<_>>()
+        };
+        let hour = chrono::Duration::hours(1);
+        let usual = attempt("claude", Some(End::Failed));
+        let exception = |started| Attempt {
+            exception: true,
+            started,
+            end: Some(End::Unknown),
+            ..usual.clone()
+        };
+        // (예외가 시작한 때, 낱말): 늦으면 예외의 것, 같은 때면 예외의 것, 이르면 평소의 것
+        for (started, word) in [
+            (now() + hour, "unknown"),
+            (now(), "unknown"),
+            (now() - hour, "failed"),
+        ] {
+            let other = exception(started);
+            assert_eq!(words(&[usual.clone(), other.clone()]), [word], "{started}");
+            assert_eq!(words(&[other, usual.clone()]), [word], "{started}");
+        }
+        // 기록이 하나뿐이면 지금처럼 그 낱말
+        assert_eq!(words(std::slice::from_ref(&usual)), ["failed"]);
+    }
+
     #[test]
     fn each_blocked_line_has_its_plan_word() {
         let lines = [
@@ -1491,6 +1540,7 @@ pub(crate) mod tests {
             What::Skip(Skip::Resting { hint: false }),
             What::Skip(Skip::NotifyOnly),
             What::Skip(Skip::Kind),
+            What::Skip(Skip::Malicious),
             What::Blocked(Blocked::NoPerl),
             What::Blocked(Blocked::NoPath),
             What::Blocked(Blocked::NoNpm),
@@ -1599,11 +1649,59 @@ pub(crate) mod tests {
                     device: Name::of(MINI),
                     item: Name::of("claude"),
                     from: Ver::of(Some("2.1.0")),
-                    to: Ver::of(Some("2.1.4"))
+                    to: Ver::of(Some("2.1.4")),
+                    security_fix: false
                 }],
                 0
             )
         );
+    }
+
+    #[test]
+    fn an_exception_plan_line_becomes_an_upgrade_with_the_flag() {
+        let planned = |note: Tail| Line {
+            note,
+            ..line(
+                "claude",
+                What::Planned {
+                    from: "2.1.0".into(),
+                    to: "2.1.4".into(),
+                },
+            )
+        };
+        for (note, want) in [
+            (
+                Tail {
+                    exception: true,
+                    ..Tail::default()
+                },
+                true,
+            ),
+            // 미확인 꼬리는 칸이 되지 않는다
+            (
+                Tail {
+                    unverified: true,
+                    ..Tail::default()
+                },
+                false,
+            ),
+            // 열지 않은 까닭도 칸이 되지 않는다
+            (
+                Tail {
+                    closed: Some(Closed::Unread),
+                    ..Tail::default()
+                },
+                false,
+            ),
+        ] {
+            let built = claude(row("claude", Behind), &[planned(note)]);
+            let flags: Vec<bool> = built
+                .upgrades
+                .iter()
+                .map(|upgrade| upgrade.security_fix)
+                .collect();
+            assert_eq!((flags, built.notices.len()), (vec![want], 0), "{note:?}");
+        }
     }
 
     #[test]

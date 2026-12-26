@@ -614,6 +614,7 @@ mod tests {
                 from: from.into(),
                 to: to.into(),
             },
+            note: crate::update::line::Note::default(),
         }
     }
 
@@ -900,6 +901,7 @@ mod tests {
                 to: to.into(),
                 started: now(),
                 end: None,
+                exception: false,
             };
             attempts::change(&self.data(), ZERO, |all| attempts::put(all, attempt)).unwrap();
         }

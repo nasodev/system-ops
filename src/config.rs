@@ -387,6 +387,13 @@ impl Sources {
         *self == Sources::default()
     }
 
+    // 취약점 조회의 두 주소(osv, kev)가 기본값인지입니다. 끝의 `/`만 떼고 글자 그대로 견줍니다.
+    // 다른 주소는 보지 않습니다.
+    pub fn vuln_sources_are_default(&self) -> bool {
+        let normalized = self.normalized();
+        normalized.osv == default_osv() && normalized.kev == default_kev()
+    }
+
     // 주소 끝의 `/`를 모두 뗀 복사본을 돌려줍니다. 조회 코드가 `{주소}/경로`로 이어 붙이기 때문입니다.
     pub fn normalized(&self) -> Sources {
         // 클로저: 주소 하나를 받아 끝의 `/`를 뗀 새 문자열을 만듭니다.
@@ -5367,5 +5374,56 @@ id = "plugin.dirty:demo-tools"
             (at(&cfg, None), at(&cfg, Some("demo-mac"))),
             (Some(0), None)
         );
+    }
+
+    #[test]
+    fn vuln_sources_are_default_looks_at_osv_and_kev_only() {
+        let base = Sources::default();
+        assert!(base.vuln_sources_are_default());
+        // 다른 여섯 주소는 보지 않는다
+        let others = Sources {
+            endoflife: "http://127.0.0.1:9".into(),
+            epss: "http://127.0.0.1:9".into(),
+            npm: "http://127.0.0.1:9".into(),
+            pypi: "http://127.0.0.1:9".into(),
+            packagist: "http://127.0.0.1:9".into(),
+            github_api: "http://127.0.0.1:9".into(),
+            ..Sources::default()
+        };
+        assert!(others.vuln_sources_are_default());
+        // 끝의 /는 뗀 뒤 견준다
+        let slashed = Sources {
+            osv: format!("{}//", base.osv),
+            kev: format!("{}/", base.kev),
+            ..Sources::default()
+        };
+        assert!(slashed.vuln_sources_are_default());
+        // 둘 가운데 하나라도 다르면 기본이 아니다. 대소문자와 공백도 다른 것이다.
+        for osv in [
+            "http://127.0.0.1:9".to_string(),
+            base.osv.to_uppercase(),
+            format!(" {}", base.osv),
+            String::new(),
+        ] {
+            assert!(
+                !Sources {
+                    osv,
+                    ..Sources::default()
+                }
+                .vuln_sources_are_default()
+            );
+        }
+        for kev in [
+            "http://127.0.0.1:9/kev.json".to_string(),
+            format!("{}?x=1", base.kev),
+        ] {
+            assert!(
+                !Sources {
+                    kev,
+                    ..Sources::default()
+                }
+                .vuln_sources_are_default()
+            );
+        }
     }
 }

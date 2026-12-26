@@ -146,12 +146,15 @@ const KNOWN_SOURCES: &[KnownRow] = &[
     },
 ];
 
-// 올리는 명령 줄의 두 방법입니다. 실제로 도는 줄은 src/reach/update.sh에 고정 글 둘로 적혀 있고, 정적 시험
-// command_lines_equal_the_install_table(reach::update)이 그 둘을 이 표의 줄(script_line)과 글자 그대로 견줍니다.
+// 올리는 명령 줄의 세 방법입니다. 실제로 도는 줄은 src/reach/update.sh에 고정 글 셋으로 적혀 있고, 정적 시험
+// command_lines_equal_the_install_table(reach::update)이 그 셋을 이 표의 줄(script_line)과 글자 그대로 견줍니다.
+// NpmException은 설치 방법 표가 내지 않습니다. 3일 대기의 보안 예외로 고른 npm 전역 버전에만 쓰는 줄이고,
+// NpmGlobal의 줄에 그 꾸러미 하나를 나이 검사에서 빼는 낱말 하나가 더 붙습니다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     ClaudeNative,
     NpmGlobal,
+    NpmException,
 }
 
 impl Method {
@@ -160,6 +163,7 @@ impl Method {
         match self {
             Method::ClaudeNative => 1,
             Method::NpmGlobal => 2,
+            Method::NpmException => 3,
         }
     }
 
@@ -168,6 +172,7 @@ impl Method {
         match n {
             1 => Some(Method::ClaudeNative),
             2 => Some(Method::NpmGlobal),
+            3 => Some(Method::NpmException),
             _ => None,
         }
     }
@@ -184,6 +189,18 @@ impl Method {
                 "--prefix",
                 "{prefix}",
                 "--before={before}",
+                "--replace-registry-host=never",
+                "--",
+                "{package}@{version}",
+            ],
+            Method::NpmException => &[
+                "{npm}",
+                "install",
+                "-g",
+                "--prefix",
+                "{prefix}",
+                "--before={before}",
+                "--min-release-age-exclude={package}",
                 "--replace-registry-host=never",
                 "--",
                 "{package}@{version}",
@@ -563,7 +580,7 @@ fn refetch_place(
 }
 
 // 줄 하나의 깔린 버전을 취약점 조회(OSV)에 물을 때의 열쇠(생태계, 이름, 버전)입니다. 묻지 않는 줄은 None입니다.
-// 취약점을 물을 때는 이 함수의 답만 이 장비 밖으로 나갈 수 있습니다. 조회, 출처 기록, 결과(program_vuln_findings), 표시(fill_vuln_missed)가
+// 취약점을 물을 때는 이 함수(와 뒤쪽 절반인 vuln_key_of)의 답만 이 장비 밖으로 나갈 수 있습니다. 조회, 출처 기록, 결과(program_vuln_findings), 표시(fill_vuln_missed)가
 // 모두 이 함수를 불러 같은 줄을 봅니다. 여기서 걸린 줄은 묻지 못한 것이 아니라 묻지 않는 것이라 표시(vuln_missed)도 붙지 않습니다.
 //  1) 이번에 버전을 읽은 줄만 봅니다. (fill_program_latest와 같은 거르개)
 //  2) 읽는 곳(ProgramSources::pick)이 npm 꾸러미이거나 Claude의 GitHub 저장소일 때만 이름이 있습니다.
@@ -585,7 +602,25 @@ pub fn vuln_key(
         return None;
     }
     let version = program.version.as_deref()?;
-    let name = match sources.pick(&program.name, program.install_kind()) {
+    vuln_key_of(
+        &program.name,
+        program.install.as_ref(),
+        version,
+        sources,
+        private_patterns,
+    )
+}
+
+// vuln_key의 뒤쪽 절반(위의 2~5)입니다. 줄 대신 이름, 설치, 버전을 받아, 깔리지 않은 버전으로도 같은 규칙으로 묻는 열쇠를 짓습니다.
+// 상태와 버전 칸(위의 1)은 보지 않으므로 줄을 거르는 일은 부르는 쪽의 몫입니다.
+pub fn vuln_key_of(
+    name: &str,
+    install: Option<&Install>,
+    version: &str,
+    sources: &ProgramSources,
+    private_patterns: &[String],
+) -> Option<PackageKey> {
+    let name = match sources.pick(name, install.map(|install| install.kind)) {
         ProgramSource::Npm(package) => package,
         ProgramSource::GithubRelease(repo) if repo == CLAUDE_REPO => CLAUDE_PACKAGE.to_string(),
         ProgramSource::GithubRelease(_) | ProgramSource::EndOfLife(_) | ProgramSource::Unknown => {
@@ -593,7 +628,7 @@ pub fn vuln_key(
         }
     };
     // 깔린 꾸러미의 이름입니다. None이면 모르는 줄입니다. (설치 방법이 늘면 여기서 컴파일이 멈춥니다)
-    let known = match &program.install {
+    let known = match install {
         None => None,
         Some(install) => match install.kind {
             InstallKind::NpmGlobal => {
@@ -3856,15 +3891,20 @@ mod tests {
             (vec![K::BrewFormula, K::Rustup], 12)
         );
         assert_eq!(
-            (Method::ClaudeNative.number(), Method::NpmGlobal.number()),
-            (1, 2)
+            (
+                Method::ClaudeNative.number(),
+                Method::NpmGlobal.number(),
+                Method::NpmException.number()
+            ),
+            (1, 2, 3)
         );
         assert_eq!(
-            [0, 1, 2, 3].map(Method::from_number),
+            [0, 1, 2, 3, 4].map(Method::from_number),
             [
                 None,
                 Some(Method::ClaudeNative),
                 Some(Method::NpmGlobal),
+                Some(Method::NpmException),
                 None
             ]
         );
@@ -3888,7 +3928,20 @@ mod tests {
             Method::NpmGlobal.script_line(),
             r#"2) set -- "$fqu_npm" install -g --prefix "$fqu_p" "--before=$fqu_t" --replace-registry-host=never -- "$fqu_pkg@$fqu_vn" ;;"#
         );
-        for method in [Method::ClaudeNative, Method::NpmGlobal] {
+        // 예외의 줄은 방법 2에서 `--before` 바로 뒤에 낱말 하나가 늘 뿐이다.
+        assert_eq!(
+            Method::NpmException.words().join(" "),
+            "{npm} install -g --prefix {prefix} --before={before} --min-release-age-exclude={package} --replace-registry-host=never -- {package}@{version}"
+        );
+        assert_eq!(
+            Method::NpmException.script_line(),
+            r#"3) set -- "$fqu_npm" install -g --prefix "$fqu_p" "--before=$fqu_t" "--min-release-age-exclude=$fqu_pkg" --replace-registry-host=never -- "$fqu_pkg@$fqu_vn" ;;"#
+        );
+        for method in [
+            Method::ClaudeNative,
+            Method::NpmGlobal,
+            Method::NpmException,
+        ] {
             assert!(
                 !method
                     .words()
@@ -3965,6 +4018,106 @@ mod tests {
             name: name.into(),
             version: version.into(),
         }
+    }
+
+    #[test]
+    fn vuln_key_of_builds_the_key_from_the_parts() {
+        let install = |kind: K, detail: Option<&str>| Install {
+            kind,
+            detail: detail.map(str::to_string),
+        };
+        let listed = |name: &str, text: &str| sources_of(&[program_item(name, Some(text))], &[]);
+        // npm 전역: 깔린 꾸러미 이름으로 묻는다
+        let tool = install(K::NpmGlobal, Some("demo-tool"));
+        let src = listed("demo-tool", "npm:demo-tool");
+        assert_eq!(
+            vuln_key_of("demo-tool", Some(&tool), "3.1.0", &src, &[]),
+            Some(key("demo-tool", "3.1.0"))
+        );
+        // 같은 줄을 버전만 바꿔 다시 묻는다(고르기가 평소 버전과 후보를 물을 때의 꼴)
+        assert_eq!(
+            vuln_key_of("demo-tool", Some(&tool), "3.2.2", &src, &[]),
+            Some(key("demo-tool", "3.2.2"))
+        );
+        // Claude 설치 프로그램: 표의 꾸러미 이름
+        let claude = install(K::ClaudeNative, None);
+        assert_eq!(
+            vuln_key_of(
+                "claude",
+                Some(&claude),
+                "2.1.97",
+                &ProgramSources::default(),
+                &[]
+            ),
+            Some(key(CLAUDE_PACKAGE, "2.1.97"))
+        );
+        // 설치 방법을 모르는 줄은 지금처럼 읽는 곳의 이름으로 묻는다(the_asked_name_follows_what_is_installed의 끝 줄과 같은 규칙)
+        assert_eq!(
+            vuln_key_of("demo-tool", None, "3.1.0", &src, &[]),
+            Some(key("demo-tool", "3.1.0"))
+        );
+        // 닫히는 쪽: 세 자리 숫자가 아닌 버전, 읽는 곳이 깔린 것과 다름, 깔린 꾸러미 이름이 빔, 읽는 곳을 모름
+        assert_eq!(
+            vuln_key_of("demo-tool", Some(&tool), "3.1.0-rc.1", &src, &[]),
+            None
+        );
+        assert_eq!(
+            vuln_key_of("demo-tool", Some(&tool), "3.1", &src, &[]),
+            None
+        );
+        assert_eq!(
+            vuln_key_of(
+                "demo-tool",
+                Some(&tool),
+                "3.1.0",
+                &listed("demo-tool", "npm:demo-other"),
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            vuln_key_of(
+                "demo-tool",
+                Some(&install(K::NpmGlobal, Some(""))),
+                "3.1.0",
+                &src,
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            vuln_key_of(
+                "demo-tool",
+                Some(&tool),
+                "3.1.0",
+                &ProgramSources::default(),
+                &[]
+            ),
+            None
+        );
+        // 비공개 이름이면 묻지 않는다
+        let scoped = install(K::NpmGlobal, Some("@demo/cli"));
+        let src = listed("demo-cli", "npm:@demo/cli");
+        assert_eq!(
+            vuln_key_of(
+                "demo-cli",
+                Some(&scoped),
+                "1.2.3",
+                &src,
+                &["@demo/".to_string()]
+            ),
+            None
+        );
+        assert_eq!(
+            vuln_key_of(
+                "demo-cli",
+                Some(&scoped),
+                "1.2.3",
+                &src,
+                &["@demo-corp/".to_string()]
+            ),
+            Some(key("@demo/cli", "1.2.3"))
+        );
     }
 
     #[test]

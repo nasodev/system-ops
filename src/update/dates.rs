@@ -6,7 +6,9 @@ use crate::lookup::{GITHUB, NPM};
 use crate::net::Net;
 use crate::net::http::Login;
 use crate::rules::program::ProgramSource;
-use crate::update::version::{Candidate, Unparsed, github_candidates, npm_candidates};
+use crate::update::version::{
+    Candidate, Exact3, Optional, Unparsed, github_candidates, npm_candidates, npm_optional,
+};
 
 /// GitHub 릴리스 목록 응답의 윗값(4 MiB).
 pub const GITHUB_CAP: usize = 4 << 20;
@@ -29,6 +31,8 @@ pub struct Dates<'n, 'a> {
     net: &'n mut Net<'a>,
     // ProgramSource에 Hash가 없어 목록으로 둔다.
     asked: Vec<(ProgramSource, Answer)>,
+    // 후보를 푼 npm 문서에서 함께 읽은 버전마다의 선택 꾸러미.
+    optional: Vec<(ProgramSource, Vec<(Exact3, Optional)>)>,
 }
 
 impl<'n, 'a> Dates<'n, 'a> {
@@ -36,6 +40,7 @@ impl<'n, 'a> Dates<'n, 'a> {
         Dates {
             net,
             asked: Vec::new(),
+            optional: Vec::new(),
         }
     }
 
@@ -47,6 +52,15 @@ impl<'n, 'a> Dates<'n, 'a> {
         let answer = self.ask(source);
         self.asked.push((source.clone(), answer.clone()));
         answer
+    }
+
+    /// 이 부름에서 이미 읽은 그 곳의 문서로 답한다. 새로 묻지 않는다. 모르면 Optional::Unread.
+    pub fn optional_of(&self, source: &ProgramSource, version: Exact3) -> Optional {
+        self.optional
+            .iter()
+            .find(|(s, _)| s == source)
+            .and_then(|(_, table)| table.iter().find(|(have, _)| *have == version))
+            .map_or(Optional::Unread, |(_, optional)| *optional)
     }
 
     fn ask(&mut self, source: &ProgramSource) -> Answer {
@@ -78,7 +92,13 @@ impl<'n, 'a> Dates<'n, 'a> {
             }
         };
         match self.net.get_result_capped_with(login, name, &url, cap) {
-            Ok(body) => parse(&body).map_err(|Unparsed| DatesProblem::Failed),
+            Ok(body) => {
+                let candidates = parse(&body).map_err(|Unparsed| DatesProblem::Failed)?;
+                if matches!(source, ProgramSource::Npm(_)) {
+                    self.optional.push((source.clone(), npm_optional(&body)));
+                }
+                Ok(candidates)
+            }
             Err(_) if self.net.last_limited() => Err(DatesProblem::Limited),
             Err(_) => Err(DatesProblem::Failed),
         }
@@ -277,6 +297,78 @@ mod tests {
         for repo in ["demo-org/big", "demo-org/odd", "demo-org/gone"] {
             assert_eq!(d.of(&gh(repo)), Err(DatesProblem::Failed), "{repo}");
         }
+    }
+
+    #[test]
+    fn optional_of_answers_from_the_document_already_read() {
+        let v = |text: &str| Exact3::parse(text).unwrap();
+        let mut server = mockito::Server::new();
+        let doc = serde_json::json!({
+            "dist-tags": {"latest": "3.1.1"},
+            "versions": {
+                "3.1.0": {},
+                "3.1.1": {"optionalDependencies": {"demo-dep": "1"}},
+            },
+            "time": {
+                "3.1.0": "2026-12-01T00:00:00Z",
+                "3.1.1": "2026-12-02T00:00:00Z",
+            },
+        })
+        .to_string();
+        let read = server
+            .mock("GET", "/demo-tool")
+            .with_body(&doc)
+            .expect(1)
+            .create();
+        let broken = server
+            .mock("GET", "/demo-gone")
+            .with_status(500)
+            .expect(1)
+            .create();
+        // 200이고 3.1.0의 자리도 있지만 나온 때의 칸(time)이 없어 후보를 풀지 못하는 문서
+        let odd = server
+            .mock("GET", "/demo-odd")
+            .with_body(r#"{"dist-tags":{"latest":"3.1.0"},"versions":{"3.1.0":{}}}"#)
+            .expect(1)
+            .create();
+        let other = server.mock("GET", "/demo-other").expect(0).create();
+        let s = spot(&server.url());
+        dates!(s, net, d);
+        let src = ProgramSource::Npm("demo-tool".into());
+        // 묻기 전에는 모른다.
+        assert_eq!(d.optional_of(&src, v("3.1.1")), Optional::Unread);
+        let expected = Ok(vec![
+            Candidate {
+                version: v("3.1.0"),
+                at: "2026-12-01T00:00:00Z".parse().unwrap(),
+            },
+            Candidate {
+                version: v("3.1.1"),
+                at: "2026-12-02T00:00:00Z".parse().unwrap(),
+            },
+        ]);
+        assert_eq!(d.of(&src), expected);
+        assert_eq!(d.optional_of(&src, v("3.1.0")), Optional::Absent);
+        assert_eq!(d.optional_of(&src, v("3.1.1")), Optional::Present);
+        assert_eq!(d.optional_of(&src, v("3.9.9")), Optional::Unread);
+        assert_eq!(d.of(&src), expected);
+        for unasked in [
+            ProgramSource::Npm("demo-other".into()),
+            gh("demo-org/demo-tool"),
+        ] {
+            assert_eq!(d.optional_of(&unasked, v("3.1.0")), Optional::Unread);
+        }
+        let gone = ProgramSource::Npm("demo-gone".into());
+        assert_eq!(d.of(&gone), Err(DatesProblem::Failed));
+        assert_eq!(d.optional_of(&gone, v("3.1.0")), Optional::Unread);
+        // 후보를 풀지 못한 문서로는 선택 꾸러미가 없다고 답하지 않는다.
+        let unparsed = ProgramSource::Npm("demo-odd".into());
+        assert_eq!(d.of(&unparsed), Err(DatesProblem::Failed));
+        assert_eq!(d.optional_of(&unparsed, v("3.1.0")), Optional::Unread);
+        read.assert();
+        broken.assert();
+        odd.assert();
+        other.assert();
     }
 
     #[test]

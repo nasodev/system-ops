@@ -234,6 +234,7 @@ mod tests {
             item: Name::of("demo-cli"),
             from: Ver::of(Some("1.2.3")),
             to: Ver::of(Some("1.2.5")),
+            security_fix: false,
         };
         let list = SavedList {
             made_at: t,

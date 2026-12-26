@@ -352,6 +352,18 @@ impl Rig {
         self.home.join("prefix")
     }
 
+    /// `home/<rel>`에 판을 답하는 가짜 npm을 놓는다. 가짜 npm(`FAKE_NPM`)과 같은 일을 하고(받은 인자, PATH, 자리를 적음),
+    /// 첫 인자가 `--version`이면 그 판을 한 줄로 찍는다. 자리는 `rel`이 `prefix/`로 시작하면 prefix, 아니면 path다.
+    pub fn npm_says(&self, rel: &str, version: &str) {
+        let which = if rel.starts_with("prefix/") {
+            "prefix"
+        } else {
+            "path"
+        };
+        let says = format!("case $1 in --version) printf '%s\\n' '{version}' ;; esac\n");
+        self.write_exe(rel, &(FAKE_NPM.replace("WHICH", which) + &says));
+    }
+
     /// 손잡이 파일 `home/<name>`을 만든다.
     pub fn knob(&self, name: &str) {
         std::fs::write(self.home.join(name), "").unwrap();
