@@ -14,6 +14,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -22,6 +23,7 @@ use super::api::{ApiError, load_config, parse, with_config_lock};
 use super::registration::{
     PathBody, PathQuery, change_path, present, query_path, refusal, scrub_set,
 };
+use crate::agent::orders::{self, Look, Why};
 use crate::config::{Config, ItemConfig, ItemKind, Opinion};
 use crate::manage::{self, AddItem, EditItem, ItemRef};
 use crate::model::Scope;
@@ -72,18 +74,83 @@ pub struct ItemView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub update: Option<Opinion>,
-    // 지금 의견의 반대쪽으로 바꾸는 터미널 명령입니다. 장비가 정해진 프로그램에만 있고, 이름을 감쌀 수 없으면 없습니다.
+    // 지금 의견의 반대쪽(손대지 않음이면 알리기만)으로 바꾸는 터미널 명령입니다. 장비가 정해진 프로그램에만 있고, 이름을 감쌀 수 없으면 없습니다.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub opinion_command: Option<String>,
+    // 봇도 올리지 못해 알리기만 하는 장비(회사 서버, 회사 서버와 같은 ssh 별칭, ssh 별칭 없음)의 프로그램이면 true입니다.
+    // 의견과 상관없이 장비만 봅니다. 그 밖에는 칸째 없습니다. (update::target::refuse_device)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tell_only: Option<bool>,
     // 도구에 딸린 스킬 수입니다. 도구가 아니거나 다른 장비의 도구면 0입니다.
     pub skills: u32,
     // 그 항목이 있는 장비입니다. (Config::item_device) 장비가 정해지지 않은 항목은 칸을 빼지 않고 null입니다.
     pub device: Option<String>,
+    // 처리 봇에게 넘겨 기다리는 것입니다. 프로그램에만 있고, 없거나 넘긴 것을 읽지 못하면 칸째 없습니다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub order: Option<ItemOrder>,
+}
+
+// 넘겨 기다리는 것의 버전, 까닭, 넘긴 때입니다.
+#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ItemOrder {
+    pub to: String,
+    pub why: OrderWhy,
+    pub at: DateTime<Utc>,
+}
+
+// orders::Why에서 화면에 내보내는 두 낱말입니다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum OrderWhy {
+    Settled,
+    Urgent,
+}
+
+// 그 항목의 화면 칸입니다. 기다리는 것이고 지금도 봇이 깔 수 있는 것만, 그 장비의 같은 이름 프로그램에 붙습니다.
+fn order_of(cfg: &Config, item: &ItemConfig, looks: &[Look]) -> Option<ItemOrder> {
+    if item.kind != ItemKind::Program {
+        return None;
+    }
+    let device = cfg.item_device(item)?;
+    let order = &looks
+        .iter()
+        .find(|look| {
+            look.state == orders::State::Waiting
+                && look.yours
+                && look.order.device == device
+                && look.order.name == item.name
+        })?
+        .order;
+    let why = match order.why {
+        Why::Settled => OrderWhy::Settled,
+        Why::Urgent => OrderWhy::Urgent,
+        Why::Unknown => return None,
+    };
+    Some(ItemOrder {
+        to: order.to.as_str().to_string(),
+        why,
+        at: order.at,
+    })
+}
+
+// 넘긴 것을 지금 때로 봅니다. 읽지 못하면 빈 것이라 어느 항목에도 칸이 없습니다.
+fn order_looks(state: &AppState, cfg: &Config) -> Vec<Look> {
+    orders::look(cfg, &state.data_dir, &state.config_path, Utc::now()).unwrap_or_default()
 }
 
 impl ItemView {
-    fn new(cfg: &Config, item: &ItemConfig, counts: &HashMap<String, u32>) -> ItemView {
+    fn new(
+        cfg: &Config,
+        item: &ItemConfig,
+        counts: &HashMap<String, u32>,
+        looks: &[Look],
+    ) -> ItemView {
         // 수는 도구 이름으로 찾지만 스킬 폴더의 링크는 이 장비의 것입니다. 그래서 이 장비의 도구에만 붙이고,
         // 다른 장비에 남은 같은 이름의 도구는 0입니다.
         let counted = item.kind == ItemKind::Tool && cfg.is_local_item(item);
@@ -106,20 +173,32 @@ impl ItemView {
                     let to = match item.opinion() {
                         Opinion::Allow => Opinion::Notify,
                         Opinion::Notify => Opinion::Allow,
+                        Opinion::Never => Opinion::Notify,
                     };
                     crate::guide::opinion_command(&item.name, device, to)
                 })
             } else {
                 None
             },
+            tell_only: tell_only(cfg, item).then_some(true),
             skills: if counted {
                 counts.get(&item.name).copied().unwrap_or(0)
             } else {
                 0
             },
             device: cfg.item_device(item).map(str::to_string),
+            order: order_of(cfg, item, looks),
         }
     }
+}
+
+// 등록한 장비의 프로그램인데 그 장비 탓에 올리지 않는지입니다. 장비를 정할 수 없는 항목은 아닙니다.
+fn tell_only(cfg: &Config, item: &ItemConfig) -> bool {
+    item.kind == ItemKind::Program
+        && cfg
+            .item_device(item)
+            .and_then(|name| cfg.devices.iter().find(|device| device.name == name))
+            .is_some_and(|device| crate::update::target::refuse_device(cfg, device).is_some())
 }
 
 // 항목을 고친 답입니다. 그 항목의 보이는 모양에 칸 하나를 더한 꼴입니다.
@@ -153,11 +232,13 @@ fn skill_counts(state: &AppState, cfg: &Config) -> HashMap<String, u32> {
 }
 
 // 등록한 항목 전체를 설정 순서대로 보입니다. 스킬 폴더를 읽으므로 멈춰 기다리는 코드입니다.
+// 처리 봇에게 넘긴 것의 파일도 읽고, 넘긴 것이 있으면 봇의 기록과 보고서도 읽습니다.
 pub(super) fn item_views(state: &AppState, cfg: &Config) -> Vec<ItemView> {
     let counts = skill_counts(state, cfg);
+    let looks = order_looks(state, cfg);
     cfg.items
         .iter()
-        .map(|item| ItemView::new(cfg, item, &counts))
+        .map(|item| ItemView::new(cfg, item, &counts, &looks))
         .collect()
 }
 
@@ -165,7 +246,8 @@ pub(super) fn item_views(state: &AppState, cfg: &Config) -> Vec<ItemView> {
 fn view_of(state: &AppState, item: &ItemConfig) -> Result<ItemView, ApiError> {
     let cfg = load_config(state)?;
     let counts = skill_counts(state, &cfg);
-    Ok(ItemView::new(&cfg, item, &counts))
+    let looks = order_looks(state, &cfg);
+    Ok(ItemView::new(&cfg, item, &counts, &looks))
 }
 
 #[derive(Serialize, TS)]
@@ -679,6 +761,92 @@ mod tests {
                 .ends_with("'demo-on' --device 'demo-mac' --update notify")
         );
         assert!(items[2].get("opinionCommand").is_none(), "{items}");
+    }
+
+    #[tokio::test]
+    async fn a_never_program_offers_the_notify_command() {
+        let mut cfg = base_config();
+        let mut held = item(ItemKind::Program, "demo-cli");
+        held.update = Some("never".into());
+        cfg.items = vec![held];
+        let env = env_with(cfg);
+        register_company_device(&env);
+        let items = config_items(&env).await;
+        assert_eq!(items[0]["update"], json!("never"));
+        assert_eq!(
+            items[0]["opinionCommand"],
+            json!("system-ops item edit program 'demo-cli' --device 'demo-mac' --update notify")
+        );
+    }
+
+    #[tokio::test]
+    async fn tell_only_is_there_only_for_devices_the_bot_cannot_reach() {
+        use crate::model::DeviceKind;
+        let mut cfg = base_config();
+        cfg.devices = [
+            (
+                "demo-corp",
+                DeviceKind::Server,
+                Scope::Company,
+                Some("demo-corp-alias"),
+            ),
+            (
+                "demo-old",
+                DeviceKind::Pc,
+                Scope::Personal,
+                Some("demo-corp-alias"),
+            ),
+            ("demo-bare", DeviceKind::Pc, Scope::Personal, None),
+            (
+                "demo-mini",
+                DeviceKind::Pc,
+                Scope::Personal,
+                Some("demo-mini-alias"),
+            ),
+        ]
+        .map(|(name, kind, scope, ssh)| crate::config::DeviceEntry {
+            name: name.into(),
+            kind,
+            scope,
+            ssh: ssh.map(str::to_string),
+        })
+        .to_vec();
+        let on = |device: Option<&str>, kind: ItemKind, update: Option<&str>| ItemConfig {
+            device: device.map(str::to_string),
+            update: update.map(str::to_string),
+            ..item(kind, "demo-cli")
+        };
+        // 의견과 상관없이 장비만 본다. 끝의 둘은 장비 칸이 빈 프로그램과 프로그램이 아닌 항목이다.
+        cfg.items = vec![
+            on(Some("demo-corp"), ItemKind::Program, None),
+            on(Some("demo-old"), ItemKind::Program, Some("allow")),
+            on(Some("demo-bare"), ItemKind::Program, Some("never")),
+            on(Some("demo-mini"), ItemKind::Program, None),
+            on(None, ItemKind::Program, None),
+            on(Some("demo-corp"), ItemKind::Skill, None),
+        ];
+        let env = env_with(cfg);
+        let seen = |items: &Value| -> Vec<Option<Value>> {
+            (0..6)
+                .map(|at| items[at].get("tellOnly").cloned())
+                .collect()
+        };
+        let want = vec![
+            Some(json!(true)),
+            Some(json!(true)),
+            Some(json!(true)),
+            None,
+            None,
+            None,
+        ];
+        // 이 장비가 없으면 장비 칸이 빈 항목은 장비가 정해지지 않은 것이라 칸이 없다.
+        let items = config_items(&env).await;
+        assert_eq!(seen(&items), want, "{items}");
+        // 이 장비(별칭 없음)를 등록하면 그 항목은 이 장비의 것이고, 이 장비에는 별칭이 없어도 칸이 없다.
+        register_company_device(&env);
+        let items = config_items(&env).await;
+        assert_eq!(items[4]["device"], json!("demo-mac"));
+        assert_eq!(seen(&items), want, "{items}");
     }
 
     #[tokio::test]
@@ -1420,7 +1588,7 @@ mod tests {
             (status, body),
             (
                 StatusCode::CREATED,
-                json!({ "kind": "program", "name": "node", "scopeLocked": false, "update": "notify", "opinionCommand": "system-ops item edit program 'node' --device 'demo-mini' --update allow", "skills": 0, "device": "demo-mini" })
+                json!({ "kind": "program", "name": "node", "scopeLocked": false, "update": "notify", "opinionCommand": "system-ops item edit program 'node' --device 'demo-mini' --update allow", "tellOnly": true, "skills": 0, "device": "demo-mini" })
             )
         );
         let items = config_items(&env).await;
@@ -1615,8 +1783,8 @@ mod tests {
             ..Config::default()
         };
         let counts = std::collections::HashMap::from([("demo-kit".to_string(), 2)]);
-        assert_eq!(super::ItemView::new(&cfg, &local, &counts).skills, 2);
-        assert_eq!(super::ItemView::new(&cfg, &other, &counts).skills, 0);
+        assert_eq!(super::ItemView::new(&cfg, &local, &counts, &[]).skills, 2);
+        assert_eq!(super::ItemView::new(&cfg, &other, &counts, &[]).skills, 0);
     }
 
     #[tokio::test]
@@ -1722,5 +1890,82 @@ mod tests {
             (&body["name"], &body["update"], &body["opinionsReverted"]),
             (&json!("demo-cli"), &json!("notify"), &json!(1))
         );
+    }
+
+    // 넘겨 기다리는 것만, 그 장비의 그 이름 항목에 붙습니다. 끝난 것, 버린 것, 봇이 깔 수 없게 된 것, 다른 장비의 같은 이름,
+    // 읽을 수 없는 파일은 칸째 없고 오류도 없습니다.
+    #[tokio::test]
+    async fn a_waiting_order_shows_on_its_item_only() {
+        let device = |name: &str| crate::config::DeviceEntry {
+            name: name.to_string(),
+            kind: crate::model::DeviceKind::Pc,
+            scope: Scope::Personal,
+            ssh: Some(name.to_string()),
+        };
+        let program = |device: &str, name: &str| ItemConfig {
+            device: Some(device.to_string()),
+            ..item(ItemKind::Program, name)
+        };
+        let mut cfg = base_config();
+        cfg.devices = vec![device("demo-mini"), device("demo-nas")];
+        cfg.items = vec![
+            program("demo-mini", "demo-tool"),
+            program("demo-nas", "demo-tool"),
+            program("demo-mini", "demo-done"),
+            program("demo-mini", "demo-old"),
+            ItemConfig {
+                update: Some("never".into()),
+                ..program("demo-mini", "demo-held")
+            },
+        ];
+        let env = env_with(cfg);
+        let at = chrono::Utc::now() - chrono::Duration::hours(1);
+        let order = |name: &str, at: chrono::DateTime<chrono::Utc>, end: Option<&str>| {
+            json!({
+                "device": "demo-mini", "name": name, "to": "1.2.4", "why": "urgent",
+                "early": true, "at": at, "version": "1.2.3", "install": "npm-global",
+                "method": "run", "daemon": false, "end": end
+            })
+        };
+        let file = env.data.join(crate::agent::orders::FILE);
+        let text = json!({"schema": 1, "orders": [
+            order("demo-tool", at, None),
+            order("demo-done", at, Some("ok")),
+            order("demo-old", at - chrono::Duration::days(8), None),
+            order("demo-held", at, None),
+        ]});
+        write(&file, &text.to_string());
+        // (장비, 이름)마다의 order 칸입니다. 칸이 없으면 None입니다.
+        let orders = |items: Value| -> Vec<(String, String, Option<Value>)> {
+            let text = |value: &Value| value.as_str().unwrap().to_string();
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| {
+                    let order = item.as_object().unwrap().get("order").cloned();
+                    (text(&item["device"]), text(&item["name"]), order)
+                })
+                .collect()
+        };
+        let shown = orders(config_items(&env).await);
+        let with: Vec<_> = shown
+            .iter()
+            .filter_map(|(device, name, order)| Some((device, name, order.as_ref()?)))
+            .collect();
+        assert_eq!(shown.len(), 5);
+        assert_eq!(
+            with,
+            [(
+                &"demo-mini".to_string(),
+                &"demo-tool".to_string(),
+                &json!({"to": "1.2.4", "why": "urgent", "at": at})
+            )]
+        );
+
+        write(&file, "{");
+        let broken = orders(config_items(&env).await);
+        assert_eq!(broken.len(), 5);
+        assert!(broken.iter().all(|(_, _, order)| order.is_none()));
     }
 }

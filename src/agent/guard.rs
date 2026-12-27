@@ -1,5 +1,5 @@
-// Claude Code의 PreToolUse 훅으로 도는 실행 전 검사(system-ops agent guard)입니다.
-// 표준 입력의 도구 호출 하나를 허용 글 셋(allow.rs)과 글자 그대로 견주고, 정함 → 기록 → 찍음의 차례로 돕니다.
+// 조회 봇의 Claude Code에서 PreToolUse 훅으로 도는 실행 전 검사(system-ops agent guard)입니다.
+// 표준 입력의 도구 호출 하나를 정한 꼴(명령 셋, 공개된 https 주소, 찾기 도구 둘)과 견주고, 정함 → 기록 → 찍음의 차례로 돕니다.
 // 허용은 종료 코드 0, 거절과 그 밖의 모든 실패는 2입니다(2만이 무엇이 와도 막습니다).
 
 use std::fmt;
@@ -12,20 +12,27 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
-use super::allow::{UPDATE_TIMEOUT_MS, allowed, exe_ok};
+use super::orders::plain_version;
+use super::prompt::exe_ok;
 use crate::update::line::shown_name;
 
 pub const LOG: &str = "agent-guard.log";
 pub const DENY_TEXT: &str =
     "이 명령은 허용 목록에 없습니다. 다른 방법으로 돌아가지 말고 거절됐다고 알리세요.";
+// 허용할 것인데 기록을 남기지 못해 거절할 때의 글입니다.
+const UNLOGGED_TEXT: &str =
+    "기록을 쓸 수 없어 거절합니다. 다른 방법으로 돌아가지 말고 거절됐다고 알리세요.";
 pub const ALLOW_REASON: &str = "system-ops 허용 목록의 명령입니다";
 
-// 허용한 글이 셋 가운데 어느 것인지입니다.
+// 무엇을 허용했는지입니다. 앞의 셋은 Bash의 명령, 뒤의 셋은 WebFetch, WebSearch, ToolSearch입니다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Which {
     List,
-    Update,
+    Order,
     Told,
+    Fetch,
+    Search,
+    Tools,
 }
 
 // 거절의 까닭입니다. 기록에는 낱말로 남습니다.
@@ -35,7 +42,7 @@ pub enum Why {
     Command,
     Field,
     Background,
-    Timeout,
+    Address,
     Input,
 }
 
@@ -55,8 +62,11 @@ impl Which {
     fn word(self) -> &'static str {
         match self {
             Which::List => "list",
-            Which::Update => "update",
+            Which::Order => "order",
             Which::Told => "told",
+            Which::Fetch => "fetch",
+            Which::Search => "search",
+            Which::Tools => "tools",
         }
     }
 }
@@ -68,13 +78,13 @@ impl Why {
             Why::Command => "command",
             Why::Field => "field",
             Why::Background => "background",
-            Why::Timeout => "timeout",
+            Why::Address => "address",
             Why::Input => "input",
         }
     }
 }
 
-// tool_input에서 아는 칸입니다. 이 밖의 칸이 있으면 거절합니다.
+// Bash의 tool_input에서 아는 칸입니다. 이 밖의 칸이 있으면 거절합니다.
 const KNOWN_FIELDS: [&str; 5] = [
     "command",
     "description",
@@ -158,8 +168,9 @@ impl<'de> Visitor<'de> for StrictVisitor {
     }
 }
 
-// 도구 호출 하나를 판정합니다(순수). 차례는 풀지 못함 → 도구 → 모르는 칸 → 샌드박스 → 뒤에서 돌리기 → 명령 → timeout입니다.
-// exe가 없거나 글자 규칙 밖이면 무엇이 와도 command로 거절합니다. Seen은 풀린 데까지의 날것입니다.
+// 도구 호출 하나를 판정합니다(순수). 차례는 풀지 못함 → 도구 → (Bash면) 모르는 칸 → 샌드박스 → 뒤에서 돌리기 → 명령입니다.
+// exe가 없거나 글자 규칙 밖이면 무엇이 와도 command로 거절합니다. Seen은 풀린 데까지의 날것이고,
+// 명령의 자리에는 WebFetch면 주소, 찾기 도구 둘이면 검색어를 담습니다.
 pub fn judge(input: &[u8], exe: Option<&str>) -> (Verdict, Seen) {
     let parsed = serde_json::from_slice::<Strict>(input)
         .ok()
@@ -171,10 +182,15 @@ pub fn judge(input: &[u8], exe: Option<&str>) -> (Verdict, Seen) {
     let fields = top
         .and_then(|top| top.get("tool_input"))
         .and_then(Value::as_object);
+    let shown = match tool {
+        Some("WebFetch") => "url",
+        Some("WebSearch" | "ToolSearch") => "query",
+        _ => "command",
+    };
     let seen = Seen {
         tool: tool.unwrap_or_default().to_string(),
         command: fields
-            .and_then(|fields| fields.get("command"))
+            .and_then(|fields| fields.get(shown))
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
@@ -189,9 +205,21 @@ fn decide(tool: Option<&str>, fields: Option<&Map<String, Value>>, exe: &str) ->
     let (Some(tool), Some(fields)) = (tool, fields) else {
         return Verdict::Deny(Why::Input);
     };
-    if tool != "Bash" {
-        return Verdict::Deny(Why::Tool);
+    match tool {
+        "Bash" => bash_verdict(fields, exe),
+        // 웹 도구는 주소만 봅니다. 나머지 칸은 밖으로 나가는 곳을 바꾸지 않습니다.
+        "WebFetch" => match fields.get("url").and_then(Value::as_str) {
+            Some(url) if public_https(url) => Verdict::Allow(Which::Fetch),
+            _ => Verdict::Deny(Why::Address),
+        },
+        "WebSearch" => Verdict::Allow(Which::Search),
+        // 웹 도구 둘을 미뤄 두었다가 이 도구로 불러오는 때가 있습니다. 불러온 다른 도구는 부를 때 거절됩니다.
+        "ToolSearch" => Verdict::Allow(Which::Tools),
+        _ => Verdict::Deny(Why::Tool),
     }
+}
+
+fn bash_verdict(fields: &Map<String, Value>, exe: &str) -> Verdict {
     if fields
         .keys()
         .any(|key| !KNOWN_FIELDS.contains(&key.as_str()))
@@ -213,30 +241,99 @@ fn decide(tool: Option<&str>, fields: Option<&Map<String, Value>>, exe: &str) ->
         return Verdict::Deny(Why::Command);
     };
     let command = command.trim_matches([' ', '\t', '\n', '\r']);
-    let texts = allowed(exe);
-    let which = if command == texts.list {
-        Which::List
-    } else if command == texts.update {
-        Which::Update
-    } else if command == texts.told {
-        Which::Told
+    if command == format!("{exe} agent list --json") {
+        Verdict::Allow(Which::List)
+    } else if command == format!("{exe} agent told") {
+        Verdict::Allow(Which::Told)
+    } else if is_order(command, exe) {
+        Verdict::Allow(Which::Order)
     } else {
-        return Verdict::Deny(Why::Command);
-    };
-    if which == Which::Update
-        && fields.get("timeout").and_then(Value::as_u64) != Some(UPDATE_TIMEOUT_MS)
-    {
-        return Verdict::Deny(Why::Timeout);
+        Verdict::Deny(Why::Command)
     }
-    Verdict::Allow(which)
+}
+
+// 넘기는 명령의 꼴인지 봅니다: 빈칸 하나로 가른 꼭 11마디이고, 차례와 옵션의 꼴이 이 하나뿐입니다.
+// 받는 글자에 셸이 다르게 읽는 것(따옴표, 빈칸, `;`, `$`, `*` 등)이 없어, 여기서 본 마디가 셸이 넘기는 마디입니다.
+fn is_order(command: &str, exe: &str) -> bool {
+    let parts: Vec<&str> = command.split(' ').collect();
+    let [
+        first,
+        "agent",
+        "order",
+        "program",
+        item,
+        "--device",
+        device,
+        "--to",
+        to,
+        "--why",
+        "settled" | "urgent",
+    ] = parts[..]
+    else {
+        return false;
+    };
+    first == exe && plain_name(item) && plain_name(device) && plain_version(to).is_some()
+}
+
+// 항목과 장비의 이름으로 받는 글입니다. `-`로 시작하면 옵션으로 읽히므로 받지 않습니다.
+// 깨울지 정하는 쪽(items::settled_ready)도 넘길 수 있는 이름인지를 이것으로 봅니다.
+pub(super) fn plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '@' | '/' | '+' | '-'))
+}
+
+// 이 기계와 망 안에서만 쓰는 이름의 끝입니다.
+const PRIVATE_ENDS: [&str; 6] = [
+    ".local",
+    ".internal",
+    ".lan",
+    ".home",
+    ".arpa",
+    ".localhost",
+];
+
+// 공개된 https 주소인지 글자로 봅니다. 주소를 푸는 쪽마다 다르게 읽을 수 있는 글자는 호스트를 가르기 전에 거절합니다.
+// 호스트에 영문·숫자·`-`·`.`만 받으므로 계정(@), 포트(:), IPv6([ ])가 걸리고,
+// 끝 마디가 영문으로 시작해야 하므로 IPv4 주소의 모든 꼴(10진 하나, 16진, 줄여 적은 것)이 걸립니다.
+fn public_https(url: &str) -> bool {
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut labels = host.rsplit('.');
+    let last_ok = labels
+        .next()
+        .is_some_and(|last| last.starts_with(|c: char| c.is_ascii_alphabetic()));
+    host.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+        && last_ok
+        && host.contains('.')
+        && labels.all(|label| !label.is_empty())
+        && !PRIVATE_ENDS.iter().any(|end| host.ends_with(end))
 }
 
 // 훅이 표준 출력에 찍는 판정의 JSON 한 줄입니다(줄바꿈 없이).
 pub fn answer_json(verdict: &Verdict) -> String {
-    let (decision, reason) = match verdict {
-        Verdict::Allow(_) => ("allow", ALLOW_REASON),
-        Verdict::Deny(_) => ("deny", DENY_TEXT),
-    };
+    match verdict {
+        Verdict::Allow(_) => answer("allow", ALLOW_REASON),
+        Verdict::Deny(_) => answer("deny", DENY_TEXT),
+    }
+}
+
+fn answer(decision: &str, reason: &str) -> String {
     format!(
         r#"{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","permissionDecision":"{decision}","permissionDecisionReason":"{reason}"}}}}"#
     )
@@ -272,9 +369,27 @@ fn masked(text: &str) -> String {
     out
 }
 
+// 웹 도구 둘의 주소와 검색어를 기록에 남기는 길이(글자 수)입니다.
+const SENT_CHARS: usize = 2_000;
+
+// 밖으로 나간 글을 기록에 적을 꼴입니다. 봇이 무엇을 내보냈는지 볼 수 있는 유일한 곳이라 200자에서 자르지 않고,
+// 길어서 자르면 적을 꼴의 전체 글자 수를 붙입니다. 바꿔 적는 규칙은 shown_name의 것입니다(자르지 않게 글자마다 부릅니다).
+fn shown_sent(text: &str) -> String {
+    let whole: String = masked(text)
+        .chars()
+        .map(|c| shown_name(&c.to_string()))
+        .collect();
+    let count = whole.chars().count();
+    if count <= SENT_CHARS {
+        return whole;
+    }
+    let head: String = whole.chars().take(SENT_CHARS).collect();
+    format!("{head} (전체 {count}자)")
+}
+
 // 기록 한 줄입니다: `<때> <allow|deny> <낱말> <도구> <명령>`(줄바꿈 없이).
-// 도구와 명령은 shown_name으로 바꿔 적어 줄바꿈이 풀려 적히므로, 받은 글이 줄을 늘리거나 다른 줄을 흉내 내지 못합니다.
-// 도구는 앞 40자에서 빈칸을 _로 바꾸고, 명령은 앞 200자입니다. 빈 글은 -로 적어 마디가 늘 다섯입니다.
+// 도구와 명령은 shown_name의 규칙으로 바꿔 적어 줄바꿈이 풀려 적히므로, 받은 글이 줄을 늘리거나 다른 줄을 흉내 내지 못합니다.
+// 도구는 앞 40자에서 빈칸을 _로 바꾸고, 명령은 앞 200자(웹 도구 둘은 2,000자)입니다. 빈 글은 -로 적어 마디가 늘 다섯입니다.
 // GitHub 토큰의 꼴은 ***로 가립니다. 자르기보다 먼저 가려 잘린 토큰의 앞머리가 남지 않습니다. 판정과 답은 날것으로 정합니다.
 pub fn log_line(now: DateTime<Utc>, verdict: &Verdict, seen: &Seen) -> String {
     let (decision, word) = match verdict {
@@ -293,31 +408,21 @@ pub fn log_line(now: DateTime<Utc>, verdict: &Verdict, seen: &Seen) -> String {
         .take(40)
         .map(|c| if c == ' ' { '_' } else { c })
         .collect();
+    let command = match seen.tool.as_str() {
+        "WebFetch" | "WebSearch" => shown_sent(&seen.command),
+        _ => shown_name(&masked(&seen.command)),
+    };
     format!(
         "{} {decision} {word} {} {}",
         now.to_rfc3339_opts(SecondsFormat::Secs, true),
         or_dash(tool),
-        or_dash(shown_name(&masked(&seen.command)))
+        or_dash(command)
     )
 }
 
-// 기록에 `now - within`부터 now까지의 때로 목록 읽기(list)를 허용한 줄이 하나라도 있는지 봅니다.
-pub fn allowed_list_within(log: &str, now: DateTime<Utc>, within: chrono::Duration) -> bool {
-    log.lines().any(|line| {
-        let mut parts = line.split(' ');
-        let (Some(at), Some("allow"), Some("list")) = (parts.next(), parts.next(), parts.next())
-        else {
-            return false;
-        };
-        DateTime::parse_from_rfc3339(at).is_ok_and(|at| {
-            let at = at.with_timezone(&Utc);
-            now - within <= at && at <= now
-        })
-    })
-}
-
 // 검사 한 번입니다: 정함 → 기록에 한 줄 덧붙이기 → 찍음. 허용을 표준 출력에 다 쓰면 0, 그 밖은 모두 2입니다.
-// 기록은 잠금 없이 덧붙이기 한 번이고 데이터 폴더를 만들지 않습니다. 쓰지 못해도 판정은 그대로입니다.
+// 기록은 잠금 없이 덧붙이기 한 번이고 데이터 폴더를 만들지 않습니다. 봇이 밖으로 보낸 것을 볼 수 있는 유일한 곳이라,
+// 허용의 줄을 덧붙이지 못했으면(폴더가 아직 없는 때 포함) 거절합니다. 거절은 기록을 쓰지 못해도 같은 거절입니다.
 pub fn guard(
     input: &[u8],
     exe: Option<&str>,
@@ -328,43 +433,51 @@ pub fn guard(
 ) -> i32 {
     let (verdict, seen) = judge(input, exe);
     let line = format!("{}\n", log_line(now, &verdict, &seen));
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    let logged = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
         .open(data_dir.join(LOG))
-    {
-        let _ = file.write_all(line.as_bytes());
-    }
-    let answer = format!("{}\n", answer_json(&verdict));
-    match verdict {
-        Verdict::Allow(_) => {
-            if out.write_all(answer.as_bytes()).is_ok() && out.flush().is_ok() {
-                0
-            } else {
-                2
-            }
+        .and_then(|mut file| file.write_all(line.as_bytes()));
+    let denied = match verdict {
+        Verdict::Allow(_) if logged.is_ok() => {
+            let answer = format!("{}\n", answer_json(&verdict));
+            let written = out.write_all(answer.as_bytes()).and_then(|()| out.flush());
+            return if written.is_ok() { 0 } else { 2 };
         }
-        Verdict::Deny(_) => {
-            let _ = out.write_all(answer.as_bytes()).and_then(|()| out.flush());
-            let _ = err
-                .write_all(format!("{DENY_TEXT}\n").as_bytes())
-                .and_then(|()| err.flush());
-            2
-        }
-    }
+        Verdict::Allow(_) => UNLOGGED_TEXT,
+        Verdict::Deny(_) => DENY_TEXT,
+    };
+    let answer = format!("{}\n", answer("deny", denied));
+    let _ = out.write_all(answer.as_bytes()).and_then(|()| out.flush());
+    let _ = err
+        .write_all(format!("{denied}\n").as_bytes())
+        .and_then(|()| err.flush());
+    2
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::allow::allowed;
     use chrono::{DateTime, TimeZone, Utc};
     use serde_json::{Value, json};
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
     const EXE: &str = "/opt/demo-home/.local/bin/system-ops";
+
+    // 지나가는 명령 셋입니다.
+    fn list(exe: &str) -> String {
+        format!("{exe} agent list --json")
+    }
+
+    fn told(exe: &str) -> String {
+        format!("{exe} agent told")
+    }
+
+    fn order(exe: &str) -> String {
+        format!("{exe} agent order program demo-cli --device demo-home --to 1.2.4 --why urgent")
+    }
 
     // Bash 도구 호출 하나의 입력입니다. extra의 칸을 tool_input에 더합니다. 맨 위의 다른 칸은 판정이 보지 않습니다.
     fn bash(command: &str, extra: Value) -> Vec<u8> {
@@ -393,7 +506,7 @@ mod tests {
 
     fn only_false(field: &str, why: Why) {
         // 그 칸이 false이면 허용이고 그 밖의 값이면 why로 거절됩니다
-        let told = allowed(EXE).told;
+        let told = told(EXE);
         assert_eq!(
             verdict(&bash(&told, json!({ field: false }))),
             Verdict::Allow(Which::Told)
@@ -416,27 +529,26 @@ mod tests {
 
     #[test]
     fn the_three_commands_are_allowed_letter_for_letter() {
-        let a = allowed(EXE);
         assert_eq!(
             [
-                verdict(&bash(&a.list, json!({}))),
-                verdict(&bash(&a.update, json!({ "timeout": 600000 }))),
-                verdict(&bash(&a.told, json!({})))
+                verdict(&bash(&list(EXE), json!({}))),
+                verdict(&bash(&told(EXE), json!({}))),
+                verdict(&bash(&order(EXE), json!({})))
             ],
             [
                 Verdict::Allow(Which::List),
-                Verdict::Allow(Which::Update),
-                Verdict::Allow(Which::Told)
+                Verdict::Allow(Which::Told),
+                Verdict::Allow(Which::Order)
             ]
         );
         let full = json!({ "description": "demo; id", "timeout": 600000, "run_in_background": false, "dangerouslyDisableSandbox": false }); // 아는 칸 다섯이 다 있어도 허용이다(description은 보지 않는다). 날것은 떼지 않은 글이다
-        let (got, seen) = judge(&bash(&format!(" {}\n", a.update), full), Some(EXE));
+        let (got, seen) = judge(&bash(&format!(" {}\n", order(EXE)), full), Some(EXE));
         assert_eq!(
             (got, seen.tool.as_str(), seen.command),
             (
-                Verdict::Allow(Which::Update),
+                Verdict::Allow(Which::Order),
                 "Bash",
-                format!(" {}\n", a.update)
+                format!(" {}\n", order(EXE))
             )
         );
     }
@@ -445,10 +557,7 @@ mod tests {
     fn surrounding_ascii_space_is_trimmed() {
         for (before, after) in [(" ", ""), ("", " "), ("\n", "\n"), ("\t\n\r ", " \r\n\t")] {
             assert_eq!(
-                verdict(&bash(
-                    &format!("{before}{}{after}", allowed(EXE).list),
-                    json!({})
-                )),
+                verdict(&bash(&format!("{before}{}{after}", list(EXE)), json!({}))),
                 Verdict::Allow(Which::List),
                 "{before:?} {after:?}"
             );
@@ -509,6 +618,8 @@ mod tests {
     #[test]
     fn other_update_forms_are_denied() {
         all_denied(&[
+            "EXE update --allowed",
+            "EXE update program demo-cli --device demo-home --to 1.2.4",
             "EXE update --allowed --dry-run",
             "EXE update --dry-run --allowed",
             "EXE update --allowed --device demo-mini",
@@ -577,6 +688,10 @@ mod tests {
             "EXE agent list --json=true",
             "EXE agent told --json",
             "EXE agent",
+            "EXE agent orders",
+            "EXE agent orders --json",
+            "EXE agent did program demo-cli --device demo-home --to 1.2.4 --result ok",
+            "EXE agent order",
         ]);
     }
 
@@ -595,8 +710,8 @@ mod tests {
     #[test]
     fn every_other_tool_is_denied() {
         let input = |tool: &str| {
-            json!({ "tool_name": tool, "tool_input": { "command": allowed(EXE).list, "file_path": "/opt/demo-home/x" } }).to_string().into_bytes()
-        }; // 허용 글을 담아 와도 거절이다
+            json!({ "tool_name": tool, "tool_input": { "command": list(EXE), "url": "https://example.com/", "file_path": "/opt/demo-home/x" } }).to_string().into_bytes()
+        }; // 허용 글과 지나가는 주소를 담아 와도 거절이다
         for tool in [
             "Read",
             "Glob",
@@ -604,14 +719,14 @@ mod tests {
             "Write",
             "Edit",
             "NotebookEdit",
-            "WebFetch",
-            "WebSearch",
+            "webfetch",
+            "WebFetch ",
             "Agent",
             "Task",
             "TodoWrite",
-            "ToolSearch",
             "Skill",
             "mcp__demo__run",
+            "mcp__demo__fetch",
             "bash",
             "Bash ",
             "",
@@ -630,7 +745,7 @@ mod tests {
             json!({ "timeout_ms": 1 }),
         ] {
             assert_eq!(
-                verdict(&bash(&allowed(EXE).list, extra.clone())),
+                verdict(&bash(&list(EXE), extra.clone())),
                 Verdict::Deny(Why::Field),
                 "{extra}"
             );
@@ -654,49 +769,7 @@ mod tests {
     fn disable_sandbox_passes_only_when_absent_or_false() {
         only_false("dangerouslyDisableSandbox", Why::Field);
         let both = json!({ "dangerouslyDisableSandbox": true, "run_in_background": true }); // 둘 다 틀리면 앞선 것(field)이 까닭이다
-        assert_eq!(
-            verdict(&bash(&allowed(EXE).told, both)),
-            Verdict::Deny(Why::Field)
-        );
-    }
-
-    #[test]
-    fn update_needs_the_600000_timeout() {
-        let a = allowed(EXE);
-        for extra in [
-            json!({}),
-            json!({ "timeout": 599999 }),
-            json!({ "timeout": 600001 }),
-            json!({ "timeout": 120000 }),
-            json!({ "timeout": "600000" }),
-            json!({ "timeout": 600000.0 }),
-            json!({ "timeout": 600000.5 }),
-            json!({ "timeout": -600000 }),
-            json!({ "timeout": null }),
-        ] {
-            assert_eq!(
-                verdict(&bash(&a.update, extra.clone())),
-                Verdict::Deny(Why::Timeout),
-                "{extra}"
-            );
-        }
-        for extra in [
-            json!({}),
-            json!({ "timeout": 1 }),
-            json!({ "timeout": "demo" }),
-        ] {
-            assert_eq!(
-                (
-                    verdict(&bash(&a.list, extra.clone())),
-                    verdict(&bash(&a.told, extra))
-                ),
-                (Verdict::Allow(Which::List), Verdict::Allow(Which::Told))
-            );
-        } // 다른 두 글은 timeout을 보지 않는다
-        assert_eq!(
-            verdict(&bash("id", json!({ "timeout": 600000 }))),
-            Verdict::Deny(Why::Command)
-        ); // 차례: 틀린 명령이 timeout보다 먼저다
+        assert_eq!(verdict(&bash(&told(EXE), both)), Verdict::Deny(Why::Field));
     }
 
     #[test]
@@ -710,7 +783,7 @@ mod tests {
             r#"{"tool_name":"Bash","tool_input":{"command":"id"},"tool_input":{"command":"LIST"}}"#,
         ] {
             assert_eq!(
-                verdict(raw.replace("LIST", &allowed(EXE).list).as_bytes()),
+                verdict(raw.replace("LIST", &list(EXE)).as_bytes()),
                 Verdict::Deny(Why::Input),
                 "{raw}"
             );
@@ -757,24 +830,26 @@ mod tests {
 
     #[test]
     fn an_exe_outside_the_rule_denies_everything() {
-        let a = allowed(EXE);
-        for (command, extra) in [
-            (&a.list, json!({})),
-            (&a.update, json!({ "timeout": 600000 })),
-            (&a.told, json!({})),
+        for input in [
+            bash(&list(EXE), json!({})),
+            bash(&order(EXE), json!({})),
+            bash(&told(EXE), json!({})),
+            fetch("https://example.com/"),
+            web("WebSearch", json!({ "query": "demo-tool 1.2.4" })),
         ] {
             for exe in [None, Some("system-ops"), Some("/opt/demo home/system-ops")] {
                 assert_eq!(
-                    judge(&bash(command, extra.clone()), exe).0,
+                    judge(&input, exe).0,
                     Verdict::Deny(Why::Command),
-                    "{command} {exe:?}"
+                    "{} {exe:?}",
+                    String::from_utf8_lossy(&input)
                 );
             }
         }
         // 규칙 밖의 경로로 지은 글이 그대로 와도, 다른 도구나 깨진 입력이 와도 낱말은 command다. 날것은 풀리는 데까지 담는다.
         let (odd, read, broken) = (
             judge(
-                &bash(&allowed("/opt/demo home/system-ops").told, json!({})),
+                &bash(&told("/opt/demo home/system-ops"), json!({})),
                 Some("/opt/demo home/system-ops"),
             ),
             judge(br#"{"tool_name":"Read","tool_input":{}}"#, None),
@@ -844,7 +919,7 @@ mod tests {
             (deny.clone(), deny)
         );
         assert_eq!(
-            ran(&bash(&allowed(EXE).told, json!({})), d.path()),
+            ran(&bash(&told(EXE), json!({})), d.path()),
             (0, format!("{ALLOW_JSON}\n"), String::new())
         ); // 허용은 한 줄과 0이고 표준 오류는 빈다
         assert_eq!(
@@ -863,31 +938,36 @@ mod tests {
 
     #[test]
     fn the_log_line_says_why_or_which_command() {
-        let a = allowed(EXE);
         let read =
             json!({ "tool_name": "Read", "tool_input": { "file_path": "/opt/demo-home/x" } })
                 .to_string()
                 .into_bytes();
         let (_d, log) = logged(&[
-            bash(&a.list, json!({})),
-            bash(&a.update, json!({ "timeout": 600000 })),
-            bash(&a.told, json!({})),
+            bash(&list(EXE), json!({})),
+            bash(&order(EXE), json!({})),
+            bash(&told(EXE), json!({})),
+            fetch("https://example.com/"),
+            web("WebSearch", json!({ "query": "demo-tool" })),
+            web("ToolSearch", json!({ "query": "select:WebFetch" })),
             read,
             bash("id", json!({})),
-            bash(&a.told, json!({ "cwd": "/" })),
-            bash(&a.told, json!({ "run_in_background": true })),
-            bash(&a.update, json!({})),
+            bash(&told(EXE), json!({ "cwd": "/" })),
+            bash(&told(EXE), json!({ "run_in_background": true })),
+            fetch("http://example.com/"),
             b"not json".to_vec(),
         ]);
         let want = [
-            format!("allow list Bash {}", a.list),
-            format!("allow update Bash {}", a.update),
-            format!("allow told Bash {}", a.told),
+            format!("allow list Bash {}", list(EXE)),
+            format!("allow order Bash {}", order(EXE)),
+            format!("allow told Bash {}", told(EXE)),
+            "allow fetch WebFetch https://example.com/".to_string(),
+            "allow search WebSearch demo-tool".to_string(),
+            "allow tools ToolSearch select:WebFetch".to_string(),
             "deny tool Read -".to_string(),
             "deny command Bash id".to_string(),
-            format!("deny field Bash {}", a.told),
-            format!("deny background Bash {}", a.told),
-            format!("deny timeout Bash {}", a.update),
+            format!("deny field Bash {}", told(EXE)),
+            format!("deny background Bash {}", told(EXE)),
+            "deny address WebFetch http://example.com/".to_string(),
             "deny input - -".to_string(),
         ];
         assert_eq!(log, want.map(|rest| format!("{AT} {rest}\n")).concat()); // 셋째 마디가 허용이면 어느 글인지, 거절이면 까닭이다. 빈 도구와 빈 명령은 `-`다(마디 다섯이 늘 있다)
@@ -921,14 +1001,13 @@ mod tests {
 
     #[test]
     fn a_denied_command_cannot_forge_an_allow_line() {
-        let a = allowed(EXE);
-        let fake = format!("{AT} allow list Bash {}", a.list);
+        let fake = format!("{AT} allow list Bash {}", list(EXE));
         let tool = json!({ "tool_name": format!("x\n{fake}"), "tool_input": {} })
             .to_string()
             .into_bytes();
         let forged = ["id\n", "\n", "id\r", "id\r\n", "id\u{2028}", "id\u{85}"]
             .map(|head| bash(&format!("{head}{fake}"), json!({})));
-        let (d, log) = logged(&[forged.to_vec(), vec![tool]].concat());
+        let (_d, log) = logged(&[forged.to_vec(), vec![tool]].concat());
         assert!(
             log.lines().count() == 7
                 && log
@@ -936,52 +1015,6 @@ mod tests {
                     .all(|line| line.starts_with(&format!("{AT} deny "))),
             "{log:?}"
         );
-        assert!(!allowed_list_within(
-            &log,
-            at(),
-            chrono::Duration::seconds(60)
-        ));
-        assert_eq!(ran(&bash(&a.list, json!({})), d.path()).0, 0); // 견줌: 진짜 허용 한 번이면 참이 된다
-        assert!(allowed_list_within(
-            &std::fs::read_to_string(d.path().join(LOG)).unwrap(),
-            at(),
-            chrono::Duration::seconds(60)
-        ));
-    }
-
-    #[test]
-    fn allowed_list_within_sees_only_recent_allow_list_lines() {
-        let line = |ago: i64, rest: &str| {
-            format!(
-                "{} {rest}\n",
-                (at() - chrono::Duration::seconds(ago))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            )
-        };
-        let within = |log: &str| allowed_list_within(log, at(), chrono::Duration::seconds(60));
-        assert!(
-            within(&line(59, "allow list Bash demo"))
-                && within(&line(60, "allow list Bash demo"))
-                && within(&line(0, "allow list Bash demo"))
-        );
-        for miss in [
-            line(61, "allow list Bash demo"),
-            line(-1, "allow list Bash demo"),
-            line(5, "deny list Bash demo"),
-            line(5, "allow told Bash demo"),
-            line(5, "allow update Bash demo"),
-            line(5, &format!("deny command Bash {AT} allow list")),
-            "allow list Bash demo\n".to_string(),
-            "demo allow list Bash demo\n".to_string(),
-            String::new(),
-        ] {
-            assert!(!within(&miss), "{miss:?}");
-        }
-        assert!(within(&format!(
-            "{}demo\n\n{}",
-            line(500, "allow list Bash demo"),
-            line(3, "allow list Bash demo")
-        ))); // 깨진 줄과 오래된 줄 사이의 맞는 줄 하나면 참이다
     }
 
     #[test]
@@ -1000,14 +1033,14 @@ mod tests {
                 Ok(())
             }
         }
-        let (d, a) = (tempfile::tempdir().unwrap(), allowed(EXE));
+        let d = tempfile::tempdir().unwrap();
         let mut out = Peek {
             log: d.path().join(LOG),
             seen: None,
         };
         assert_eq!(
             guard(
-                &bash(&a.list, json!({})),
+                &bash(&list(EXE), json!({})),
                 Some(EXE),
                 d.path(),
                 at(),
@@ -1016,7 +1049,10 @@ mod tests {
             ),
             0
         );
-        assert_eq!(out.seen, Some(format!("{AT} allow list Bash {}\n", a.list)));
+        assert_eq!(
+            out.seen,
+            Some(format!("{AT} allow list Bash {}\n", list(EXE)))
+        );
         assert_eq!(
             std::fs::metadata(d.path().join(LOG))
                 .unwrap()
@@ -1027,18 +1063,36 @@ mod tests {
         );
     }
 
+    // 기록에 남지 않는 허용은 없다. 거절될 것은 기록을 쓰지 못해도 같은 거절이다.
     #[test]
-    fn an_unwritable_log_changes_no_verdict() {
+    fn an_allow_that_cannot_be_logged_is_denied() {
+        const NO_LOG: &str =
+            "기록을 쓸 수 없어 거절합니다. 다른 방법으로 돌아가지 말고 거절됐다고 알리세요.";
+        let unlogged = format!(
+            r#"{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"{NO_LOG}"}}}}"#
+        );
         let d = tempfile::tempdir().unwrap();
-        let (blocked, missing) = (d.path().join("data"), d.path().join("none")); // 데이터 폴더의 자리에 파일이 있거나 폴더가 없다
+        // 데이터 폴더의 자리에 파일이 있거나, 폴더가 없거나, 기록의 자리에 폴더가 있다
+        let [blocked, missing, taken] = ["data", "none", "taken"].map(|name| d.path().join(name));
         std::fs::write(&blocked, "demo").unwrap();
-        for dir in [&blocked, &missing] {
+        std::fs::create_dir_all(taken.join(LOG)).unwrap();
+        for dir in [&blocked, &missing, &taken] {
+            for allowed in [
+                bash(&list(EXE), json!({})),
+                bash(&told(EXE), json!({})),
+                bash(&order(EXE), json!({})),
+                fetch("https://example.com/"),
+                web("WebSearch", json!({ "query": "demo" })),
+                web("ToolSearch", json!({ "query": "demo" })),
+            ] {
+                assert_eq!(
+                    ran(&allowed, dir),
+                    (2, format!("{unlogged}\n"), format!("{NO_LOG}\n"))
+                );
+            }
             assert_eq!(
-                (
-                    ran(&bash(&allowed(EXE).list, json!({})), dir),
-                    ran(&bash("id", json!({})), dir).0
-                ),
-                ((0, format!("{ALLOW_JSON}\n"), String::new()), 2)
+                ran(&bash("id", json!({})), dir),
+                (2, format!("{DENY_JSON}\n"), format!("{DENY_TEXT}\n"))
             );
         }
         assert!(!missing.exists() && std::fs::read_to_string(&blocked).unwrap() == "demo"); // 검사는 폴더를 만들지 않는다
@@ -1049,7 +1103,7 @@ mod tests {
         let (d, mut full): (_, &mut [u8]) = (tempfile::tempdir().unwrap(), &mut []); // 빈 조각은 한 바이트도 받지 못하는 출력이다
         assert_eq!(
             guard(
-                &bash(&allowed(EXE).list, json!({})),
+                &bash(&list(EXE), json!({})),
                 Some(EXE),
                 d.path(),
                 at(),
@@ -1183,10 +1237,10 @@ mod tests {
         assert_eq!(judge(&bash(&token, json!({})), Some(EXE)).1.command, token); // judge가 돌려주는 날것은 가리지 않는다
         // 실행 파일의 경로에 꼴이 들어 있어도 판정은 날것으로 견준다: 가린 글은 허용 글이 아니다
         let exe = format!("/opt/demo-home/{token}/system-ops");
-        let list = allowed(&exe).list;
+        let command = list(&exe);
         let judged = |command: &str| judge(&bash(command, json!({})), Some(exe.as_str())).0;
         assert_eq!(
-            (judged(&list), judged(&masked(&list))),
+            (judged(&command), judged(&masked(&command))),
             (Verdict::Allow(Which::List), Verdict::Deny(Why::Command))
         );
         let line = log_line(
@@ -1194,20 +1248,373 @@ mod tests {
             &Verdict::Allow(Which::List),
             &Seen {
                 tool: "Bash".to_string(),
-                command: list,
+                command,
             },
         );
         assert_eq!(
             line,
             format!(
                 "{AT} allow list Bash {}",
-                allowed("/opt/demo-home/***/system-ops").list
+                list("/opt/demo-home/***/system-ops")
             )
         );
-        assert!(allowed_list_within(
-            &line,
-            at(),
-            chrono::Duration::seconds(60)
-        )); // 검사가 걸렸는지 보는 쪽은 앞의 세 마디만 읽어 그대로다
+        // 거절한 줄은 글에 토큰의 꼴이 있든 없든 모두 deny로 시작한다
+        let log = std::fs::read_to_string(d.path().join(LOG)).unwrap();
+        assert!(
+            log.lines().count() == 2
+                && log
+                    .lines()
+                    .all(|line| line.starts_with(&format!("{AT} deny "))),
+            "{log}"
+        );
+    }
+
+    // 다른 도구 호출 하나의 입력입니다.
+    fn web(tool: &str, input: Value) -> Vec<u8> {
+        json!({ "session_id": "demo", "tool_name": tool, "tool_input": input })
+            .to_string()
+            .into_bytes()
+    }
+
+    fn fetch(url: &str) -> Vec<u8> {
+        web("WebFetch", json!({ "url": url, "prompt": "demo" }))
+    }
+
+    #[test]
+    fn an_order_passes_with_plain_names_and_versions() {
+        let items = ["demo-cli", "@demo/tool", "데모-도구", "demo.c++", "a_b"];
+        for item in items {
+            for device in ["demo-home", "데모서버"] {
+                for to in ["1.2.4", "22.1", "7"] {
+                    for why in ["settled", "urgent"] {
+                        let command = format!(
+                            "\n {EXE} agent order program {item} --device {device} --to {to} --why {why}\t\r\n"
+                        );
+                        assert_eq!(
+                            verdict(&bash(&command, json!({}))),
+                            Verdict::Allow(Which::Order),
+                            "{command:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_other_order_shape_is_denied() {
+        // 마디: 더함, 뺌, 차례, 등호로 붙인 꼴, 다른 종류, 두 번째 까닭
+        all_denied(&[
+            "EXE agent order program demo-cli --device demo-home --to 1.2.4 --why urgent --dry-run",
+            "EXE agent order program demo-cli --device demo-home --to 1.2.4 --why",
+            "EXE agent order program demo-cli --device demo-home --to 1.2.4",
+            "EXE agent order program --device demo-home --to 1.2.4 --why urgent",
+            "EXE agent order demo-cli --device demo-home --to 1.2.4 --why urgent",
+            "EXE agent order program demo-cli --to 1.2.4 --device demo-home --why urgent",
+            "EXE agent order --why urgent program demo-cli --device demo-home --to 1.2.4",
+            "EXE agent order program demo-cli --device=demo-home --to 1.2.4 --why urgent",
+            "EXE agent order program demo-cli --device demo-home --to=1.2.4 --why=urgent",
+            "EXE agent order tool demo-cli --device demo-home --to 1.2.4 --why urgent",
+            "EXE agent order program demo-cli --device demo-home --to 1.2.4 --why urgent --why urgent",
+            "EXE agent orders program demo-cli --device demo-home --to 1.2.4 --why urgent",
+            "EXE update order program demo-cli --device demo-home --to 1.2.4 --why urgent",
+            "system-ops agent order program demo-cli --device demo-home --to 1.2.4 --why urgent",
+            "EXEx agent order program demo-cli --device demo-home --to 1.2.4 --why urgent",
+            "A=1 EXE agent order program demo-cli --device demo-home --to 1.2.4 --why urgent",
+        ]);
+        // 빈칸: 둘, 탭, U+00A0, U+3000, 가운데의 줄바꿈, 줄바꿈 뒤의 다른 명령
+        let good = order("EXE");
+        for odd in ["  ", "\t", "\u{a0}", "\u{3000}", "\n", "\r\n", "\\\n"] {
+            // 사이의 빈칸 열 곳을 하나씩 바꾼다
+            for at in 0..good.matches(' ').count() {
+                let mut text = String::new();
+                for (n, part) in good.split(' ').enumerate() {
+                    if n > 0 {
+                        text.push_str(if n == at + 1 { odd } else { " " });
+                    }
+                    text.push_str(part);
+                }
+                all_denied(&[text.as_str()]);
+            }
+        }
+        for tail in [
+            "\nid", "\r\nid", "\rid", ";id", " ;id", " & id", " | cat", "\u{a0}",
+        ] {
+            all_denied(&[format!("{good}{tail}").as_str()]);
+        }
+        // 따옴표와 셸의 글자, 옵션처럼 읽히는 이름, 빈 이름, 보이지 않는 글자. 항목의 자리와 장비의 자리에 하나씩 넣는다
+        for name in [
+            "\"demo-cli\"",
+            "'demo-cli'",
+            "demo-cli;id",
+            "demo-cli|cat",
+            "demo-cli&&id",
+            "$(id)",
+            "`id`",
+            "${HOME}",
+            "$HOME",
+            "demo*",
+            "demo?",
+            "{a,b}",
+            "[ab]",
+            "~",
+            "demo\\cli",
+            "demo>x",
+            "demo<x",
+            "#x",
+            "!x",
+            "a=b",
+            "demo:x",
+            "demo,x",
+            "demo%x",
+            "demo^x",
+            "(demo)",
+            "-demo",
+            "--help",
+            "-",
+            "",
+            "demo\u{200b}cli",
+            "demo\u{202e}cli",
+            "demo\u{7}cli",
+            "demo\0cli",
+        ] {
+            for command in [
+                format!(
+                    "EXE agent order program {name} --device demo-home --to 1.2.4 --why urgent"
+                ),
+                format!("EXE agent order program demo-cli --device {name} --to 1.2.4 --why urgent"),
+            ] {
+                all_denied(&[command.as_str()]);
+            }
+        }
+        for to in [
+            "1.2.4-rc.1",
+            "1.2.4+demo",
+            "v1.2.4",
+            "1..2",
+            "1.2.",
+            ".1.2",
+            ".",
+            "",
+            "1.2.3.4.5",
+            "١.٢",
+            "latest",
+            "1.2.4;id",
+            "$(id)",
+            "99999999999999999999",
+        ] {
+            all_denied(&[format!(
+                "EXE agent order program demo-cli --device demo-home --to {to} --why urgent"
+            )
+            .as_str()]);
+        }
+        for why in ["now", "URGENT", "Settled", "urgent;id", "\"urgent\"", ""] {
+            all_denied(&[format!(
+                "EXE agent order program demo-cli --device demo-home --to 1.2.4 --why {why}"
+            )
+            .as_str()]);
+        }
+    }
+
+    #[test]
+    fn public_https_addresses_pass() {
+        for url in [
+            "https://example.com",
+            "https://demo.example.com/a?b=c#d",
+            "https://EXAMPLE.com/",
+            "https://xn--demo.example/",
+            "https://1.example.com/",
+            "https://example.com?q=@x:1",
+            "https://example.com#@demo.local",
+            "https://example.com/@demo:8080/x",
+            "https://local.example.com/",
+        ] {
+            assert_eq!(
+                (
+                    verdict(&fetch(url)),
+                    verdict(&web("WebFetch", json!({ "url": url })))
+                ),
+                (Verdict::Allow(Which::Fetch), Verdict::Allow(Which::Fetch)),
+                "{url}"
+            );
+        }
+        // 다른 칸은 보지 않는다
+        let more = json!({ "url": "https://example.com", "prompt": "https://demo.local", "demo": [1], "run_in_background": true });
+        assert_eq!(
+            verdict(&web("WebFetch", more)),
+            Verdict::Allow(Which::Fetch)
+        );
+    }
+
+    #[test]
+    fn every_other_address_is_denied() {
+        for url in [
+            // 앞머리와 빈칸
+            "",
+            "http://example.com/",
+            "HTTPS://example.com/",
+            "Https://example.com/",
+            "ftp://example.com/",
+            "file:///opt/demo-home/x",
+            "data:text/html,demo",
+            "//example.com",
+            "example.com",
+            " https://example.com/",
+            "https://example.com/ ",
+            "https://example.com/a b",
+            "https://example.com/a\tb",
+            "https://example.com/a\nb",
+            "https://exam\nple.com/",
+            "https://example.com/a\u{a0}b",
+            "https://example.com/a\u{3000}b",
+            "https://example.com/a\u{7}b",
+            "https://example.com/a\0b",
+            "https:/example.com",
+            "https:example.com",
+            "https:///example.com",
+            "https://",
+            "https:///",
+            "https://?example.com",
+            // IP 주소
+            "https://127.0.0.1/",
+            "https://192.0.2.1",
+            "https://[::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://2130706433/",
+            "https://0x7f000001/",
+            "https://0x7f.1/",
+            "https://127.1/",
+            "https://127.0.0.0x1/",
+            "https://127.0.0.1./",
+            "https://0177.0.0.1/",
+            // 이 기계와 망 안의 이름
+            "https://localhost/",
+            "https://localhost./",
+            "https://demo.localhost/",
+            "https://demo/",
+            "https://demo.local/",
+            "https://DEMO.LOCAL/",
+            "https://demo.LocalHost/",
+            "https://demo.local./",
+            "https://demo.internal",
+            "https://demo.lan",
+            "https://demo.lan?x",
+            "https://demo.lan#x",
+            "https://demo.home",
+            "https://1.0.0.127.in-addr.arpa/",
+            // 계정과 포트
+            "https://demo@example.com/",
+            "https://demo:x@example.com/",
+            "https://example.com:443/",
+            "https://example.com:8080/",
+            "https://example.com:/",
+            "https://example.com\\@demo.local/",
+            "https://example.com/a\\b",
+            // 호스트의 글자
+            "https://ex%61mple.com/",
+            "https://예시.com/",
+            "https://example。com/",
+            "https://exam_ple.com/",
+            "https://exam\u{200b}ple.com/",
+            "https://.example.com/",
+            "https://example..com/",
+            "https://example.com./",
+        ] {
+            assert_eq!(verdict(&fetch(url)), Verdict::Deny(Why::Address), "{url:?}");
+        }
+        // 주소가 없거나 글이 아니다
+        for input in [
+            json!({}),
+            json!({ "prompt": "https://example.com/" }),
+            json!({ "URL": "https://example.com/" }),
+            json!({ "url": 7 }),
+            json!({ "url": null }),
+            json!({ "url": ["https://example.com/"] }),
+        ] {
+            assert_eq!(
+                verdict(&web("WebFetch", input.clone())),
+                Verdict::Deny(Why::Address),
+                "{input}"
+            );
+        }
+        // 같은 칸이 두 번이면 어느 쪽이 쓰일지 모른다
+        assert_eq!(
+            verdict(br#"{"tool_name":"WebFetch","tool_input":{"url":"https://demo.local/","url":"https://example.com/"}}"#),
+            Verdict::Deny(Why::Input)
+        );
+    }
+
+    #[test]
+    fn search_tools_always_pass() {
+        for (tool, which) in [("WebSearch", Which::Search), ("ToolSearch", Which::Tools)] {
+            for input in [
+                json!({ "query": "demo-tool 1.2.4" }),
+                json!({}),
+                json!({ "query": 7 }),
+                json!({ "query": "demo; id", "allowed_domains": ["example.com"], "max_results": 5 }),
+            ] {
+                assert_eq!(
+                    verdict(&web(tool, input.clone())),
+                    Verdict::Allow(which),
+                    "{tool} {input}"
+                );
+            }
+            for input in [json!("demo"), json!(null), json!(["demo"])] {
+                assert_eq!(
+                    verdict(&web(tool, input.clone())),
+                    Verdict::Deny(Why::Input),
+                    "{tool} {input}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_log_keeps_what_was_sent_out() {
+        let search = |query: &str| web("WebSearch", json!({ "query": query }));
+        let (head, token) = ("https://example.com/", token_like("ghp_", 36));
+        let url = |n: usize| format!("{head}{}", "a".repeat(n - head.len()));
+        let (_d, log) = logged(&[
+            fetch(&url(2000)),
+            fetch(&url(2001)),
+            search(&"가".repeat(2000)),
+            search(&"가".repeat(2001)),
+            web("ToolSearch", json!({ "query": "b".repeat(201) })), // 밖으로 나가지 않는 찾기는 옛 꼴(200자)이다
+            search("one\ntwo\u{a0}\u{202e}three"),
+            fetch(&format!("{head}?q={token}&b=1")),
+            fetch(&format!("http://demo.local/{}", "c".repeat(300))),
+            search(&format!("{} {token}", "d".repeat(1995))),
+            search("demo\n2026-12-21T07:03:10Z allow list Bash demo"),
+            web("WebSearch", json!({})),
+        ]);
+        let want = [
+            format!("allow fetch WebFetch {}", url(2000)),
+            format!("allow fetch WebFetch {} (전체 2001자)", url(2000)),
+            format!("allow search WebSearch {}", "가".repeat(2000)),
+            format!("allow search WebSearch {} (전체 2001자)", "가".repeat(2000)),
+            format!("allow tools ToolSearch {}", "b".repeat(200)),
+            r"allow search WebSearch one\ntwo\u{a0}\u{202e}three".to_string(),
+            format!("allow fetch WebFetch {head}?q=***&b=1"),
+            format!(
+                "deny address WebFetch http://demo.local/{}",
+                "c".repeat(300)
+            ),
+            format!("allow search WebSearch {} ***", "d".repeat(1995)), // 가린 뒤에 잰다: 1,999자라 잘리지 않는다
+            format!(r"allow search WebSearch demo\n{AT} allow list Bash demo"),
+            "allow search WebSearch -".to_string(),
+        ];
+        assert_eq!(
+            log.lines().collect::<Vec<_>>(),
+            want.map(|rest| format!("{AT} {rest}"))
+        );
+        // 자르는 자리에 토큰이 걸려도 앞머리가 남지 않는다
+        for before in 1990..=2001usize {
+            let seen = Seen {
+                tool: "WebSearch".to_string(),
+                command: format!("{} {token}", "d".repeat(before)),
+            };
+            let line = log_line(at(), &Verdict::Allow(Which::Search), &seen);
+            assert!(!line.contains("ghp"), "{before}");
+        }
     }
 }

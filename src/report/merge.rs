@@ -3,17 +3,18 @@
 use std::collections::HashSet;
 
 use super::{
-    DeploySection, DeployState, DeviceSection, DeviceState, Report, UPDATE_FAILED, UpdateLog,
-    UpdateLogState, carry, drop_section, is_deploy, program_of,
+    BotMark, DeploySection, DeployState, DeviceSection, DeviceState, Report, UPDATE_FAILED,
+    UpdateLog, UpdateLogState, carry, drop_section, is_deploy, program_of,
 };
 use crate::collect::device::ProgramStatus;
 use crate::config::KeptDevice;
 use crate::model::{Finding, Menu};
+use crate::rules::program::{Try, latest_try};
 
 // 지우는 규칙 하나입니다. 목록 밖 장비의 구역과 그 프로그램 결과, 목록의 장비에서 항목이 없어진 줄과 그 결과,
 // host가 목록에 없는 프로그램 결과를 지우고, 구역은 목록 순서로, 줄은 그 장비의 프로그램 순서로 놓습니다. 떠 있는 것의 결과(deploy.*)는 프로그램 이름을 읽기 전에 가려 그 장비의 deployed 목록에 project가 있을 때만 남기고, 구역의 deploy는 deployed가 None이면 지우고 목록이 있으면 목록의 줄만 목록의 차례로 둡니다.
 // 구역을 지워 프로젝트 줄·플러그인·구역이 하나도 남지 않으면 조회 기록도 지웁니다(drop_section).
-// 올리기의 기록을 묻지 않는 장비(uplog가 거짓)는 그 구역의 기록 칸을 지웁니다(결정 25).
+// 올리기의 기록을 묻지 않는 장비(uplog가 거짓)는 그 구역의 기록 칸과 봇이 한 일의 칸(bot_log)을 지웁니다(결정 25).
 // 기록을 묻지 않는 장비의 실패한 올리기 결과(program.update-failed)도 지웁니다(결정 25).
 pub fn keep_devices(report: Report, keep: &[KeptDevice]) -> Report {
     let kept = |name: &str| keep.iter().find(|k| k.name == name);
@@ -47,6 +48,7 @@ pub fn keep_devices(report: Report, keep: &[KeptDevice]) -> Report {
         if let Some(k) = kept(&section.name) {
             if !k.uplog {
                 section.update_log = None;
+                section.bot_log = None;
             }
             section
                 .programs
@@ -120,7 +122,7 @@ pub fn merge_devices(
             // 읽었으면 구역과 줄은 이번 것입니다. 지난 값을 가져온 줄의 지난 eol·outdated·vuln만 표시를 붙여 둡니다.
             // 떠 있는 것의 지난 결과(deploy.*)는 묻지 않았으면 표시 없이 두고, 물었는데 읽지 못했으면 모두 표시를 붙여 둡니다.
             // 떠 있는 것도 읽었으면 여기서 잇지 않습니다(이번 결과가 대신합니다).
-            // 실패한 올리기의 지난 결과(program.update-failed)도 기록 칸과 같은 가름입니다: 묻지 않았으면 표시 없이, 읽지 못했으면 표시를 붙여 두고, 그 밖(읽음·없음·모르는 낱말)이면 잇지 않습니다.
+            // 실패한 올리기의 지난 결과(program.update-failed)도 기록 칸과 같은 가름입니다: 묻지 않았으면 표시 없이, 읽지 못했으면 표시를 붙여 두고(마지막이 확인된 봇의 것이면 빼고), 그 밖(읽음·없음·모르는 낱말)이면 잇지 않습니다.
             (Some(now), _) if now.state == DeviceState::Read => {
                 let (section, filled) = read_section(now, last);
                 let last_results: Vec<&Finding> = last_results.collect();
@@ -155,8 +157,21 @@ pub fn merge_devices(
                     .cloned();
                 match &now.update_log {
                     None => carried.extend(past_failures),
+                    // 읽지 못했어도 마지막으로 올려 본 것이 봇의 것이고 이번에 확인됐으면 그 실패는 끝난 것입니다. 기록은 이어 온 목록까지 봅니다.
                     Some(log) if log.state == UpdateLogState::Unread => {
-                        carried.extend(past_failures.map(carry))
+                        let bot = section.bot_log.as_deref().unwrap_or_default();
+                        let confirmed = |f: &Finding| {
+                            let last = program_of(&f.id).and_then(|name| {
+                                latest_try(
+                                    name,
+                                    section.update_log.as_ref(),
+                                    bot,
+                                    fresh.generated_at,
+                                )
+                            });
+                            matches!(last, Some(Try::Bot(record)) if record.mark == BotMark::Confirmed)
+                        };
+                        carried.extend(past_failures.filter(|f| !confirmed(f)).map(carry))
                     }
                     Some(_) => {}
                 }
@@ -207,6 +222,7 @@ fn results_of<'a>(report: &'a Report, name: &'a str) -> impl Iterator<Item = &'a
 // 가져옵니다. 파일을 찾지 못했으면(file이 None) 파일·실제 파일·설치 방법·다른 사본도 가져옵니다.
 // deploy는 묻지 않았으면(None) 지난 것, 읽었으면 이번 것이고, 읽지 못했으면 state·tried_at만 이번 것이고 읽은 때·두 수·두 목록은 지난 것입니다(지난 것이 없으면 없음, 0, 빈 목록).
 // update_log는 묻지 않았으면(None) 지난 것, unread가 아니면(읽음·없음) 이번 것이고, unread면 state·tried_at만 이번 것이고 읽은 때·버린 수·목록은 지난 것입니다(지난 것이 없으면 없음, 0, 빈 목록).
+// bot_log는 늘 이번 것입니다. 장비가 아니라 이 설치의 파일에서 오고, 이어 갈 표시는 점검이 이미 이어 두었습니다.
 // 지난 값을 가져온 줄의 이름도 돌려줍니다. 그 줄의 지난 결과를 이어 가는 데 씁니다.
 fn read_section(now: &DeviceSection, last: Option<&DeviceSection>) -> (DeviceSection, Vec<String>) {
     let mut section = now.clone();
@@ -265,7 +281,7 @@ fn read_section(now: &DeviceSection, last: Option<&DeviceSection>) -> (DeviceSec
     (section, filled)
 }
 
-// 닿지 못했거나 닿았지만 읽지 못한 장비의 구역입니다. 읽으려 해 본 끝(state·reason·tried_at)만 이번 것이고,
+// 닿지 못했거나 닿았지만 읽지 못한 장비의 구역입니다. 읽으려 해 본 끝(state·reason·tried_at)과 bot_log만 이번 것이고,
 // 마지막으로 읽은 때·PATH·줄·deploy·update_log는 지난 구역의 것입니다. 지난 구역이 없으면 읽은 적이 없는 것으로 둡니다.
 fn tried_section(now: &DeviceSection, last: Option<&DeviceSection>) -> DeviceSection {
     DeviceSection {
@@ -278,6 +294,7 @@ fn tried_section(now: &DeviceSection, last: Option<&DeviceSection>) -> DeviceSec
         programs: last.map(|last| last.programs.clone()).unwrap_or_default(),
         deploy: last.and_then(|last| last.deploy.clone()),
         update_log: last.and_then(|last| last.update_log.clone()),
+        bot_log: now.bot_log.clone(),
     }
 }
 
@@ -290,9 +307,10 @@ mod tests {
     use crate::net::{LookupStatus, UsedSources};
     use crate::report::tests::{candidate, deploy_result, linked, section};
     use crate::report::{
-        DeploySection, DeployState, DeviceReason, DeviceSection, DeviceState, Install, InstallKind,
-        OtherCopy, ProgramProblem, Report, ShellPath, UpdateKind, UpdateLog, UpdateLogState,
-        UpdateRecord, UpdateResult, UpdateRoute, build_reports, drop_item, merge_reports,
+        BotMark, BotRecord, BotResult, DeploySection, DeployState, DeviceReason, DeviceSection,
+        DeviceState, Install, InstallKind, OtherCopy, ProgramProblem, Report, ShellPath,
+        UpdateKind, UpdateLog, UpdateLogState, UpdateRecord, UpdateResult, UpdateRoute,
+        build_reports, drop_item, merge_reports,
     };
     use chrono::{DateTime, TimeZone, Utc};
 
@@ -1318,6 +1336,7 @@ mod tests {
                 programs: vec![],
                 deploy: None,
                 update_log: None,
+                bot_log: None,
             };
             let fresh = local(day(2), vec![tried.clone()], vec![]);
             let (devices, findings) = merge_devices(Some(&previous), &fresh, Some(&keep));
@@ -1465,6 +1484,7 @@ mod tests {
             programs: vec![],
             deploy: None,
             update_log: None,
+            bot_log: None,
         };
         let fresh = local(
             day(2),
@@ -1771,6 +1791,86 @@ mod tests {
         assert_eq!(log_of(&devices, "demo-twin"), Some(twin_log));
     }
 
+    // 봇이 한 일의 칸입니다. claude를 2.0.0으로 깔았다는 기록 하나이고 표시는 mark입니다.
+    fn with_bot(mut section: DeviceSection, mark: BotMark) -> DeviceSection {
+        section.bot_log = Some(vec![BotRecord {
+            at: day(1),
+            name: "claude".into(),
+            from: Some("1.0.0".into()),
+            to: "2.0.0".into(),
+            result: BotResult::Ok,
+            mark,
+        }]);
+        section
+    }
+
+    // 이번에 읽지 않은 장비는 지난 칸 그대로이고, 읽으려 한 장비는 읽었든 닿지 못했든 이번 칸(없으면 없음)이다.
+    // 회사 서버처럼 기록을 묻지 않는 장비는 어느 갈래에서도 칸을 버린다.
+    #[test]
+    fn the_bot_log_of_a_device_that_was_not_read_is_kept() {
+        let marks = |devices: &[DeviceSection]| -> Option<Vec<BotMark>> {
+            let log = devices[0].bot_log.as_ref()?;
+            Some(log.iter().map(|record| record.mark).collect())
+        };
+        let previous = local(
+            day(1),
+            vec![with_bot(
+                read("demo-mini", day(1), vec![]),
+                BotMark::Mismatch,
+            )],
+            vec![],
+        );
+        let unreachable = || {
+            DeviceSection::not_read(
+                "demo-mini",
+                day(2),
+                DeviceState::Unreachable,
+                DeviceReason::Timeout,
+            )
+        };
+        let cases = [
+            ("읽지 않음", vec![], Some(vec![BotMark::Mismatch])),
+            (
+                "읽음",
+                vec![with_bot(
+                    read("demo-mini", day(2), vec![]),
+                    BotMark::Confirmed,
+                )],
+                Some(vec![BotMark::Confirmed]),
+            ),
+            (
+                "읽음, 기록 없음",
+                vec![read("demo-mini", day(2), vec![])],
+                None,
+            ),
+            (
+                "닿지 못함",
+                vec![with_bot(unreachable(), BotMark::Pending)],
+                Some(vec![BotMark::Pending]),
+            ),
+            ("닿지 못함, 기록 없음", vec![unreachable()], None),
+        ];
+        let asked = [kept("demo-mini", &["claude"])];
+        let refused = [KeptDevice {
+            uplog: false,
+            ..kept("demo-mini", &["claude"])
+        }];
+        for (why, devices, want) in cases {
+            let fresh = local(day(2), devices, vec![]);
+            for keep in [None, Some(&asked[..])] {
+                let (merged, _) = merge_devices(Some(&previous), &fresh, keep);
+                assert_eq!(marks(&merged), want, "{why}");
+            }
+            let (merged, _) = merge_devices(Some(&previous), &fresh, Some(&refused));
+            assert_eq!(marks(&merged), None, "{why}");
+        }
+        assert_eq!(
+            marks(&keep_devices(previous.clone(), &asked).devices),
+            Some(vec![BotMark::Mismatch])
+        );
+        assert_eq!(marks(&keep_devices(previous, &refused).devices), None);
+    }
+
     // demo-mini 구역(Read 칸)과 그 장비의 실패 결과 하나가 든 지난 보고서입니다.
     fn failed_before() -> Report {
         local(
@@ -1819,6 +1919,53 @@ mod tests {
         let kept =
             finding_named(&findings, MINI_FAILED).unwrap_or_else(|| panic!("{:?}", ids(&findings)));
         assert_eq!(kept.evidence, [NOTE]);
+    }
+
+    // 지난 실패 뒤에, 기록 칸은 읽지 못하고(Unread) 봇이 한 일(day(1), 표시 mark)만 있는 day(3)의 점검을 합친 결과입니다.
+    // logged는 지난 칸의 claude 기록의 때입니다.
+    fn merged_with_bot(logged: DateTime<Utc>, mark: BotMark) -> Vec<Finding> {
+        let mut previous = failed_before();
+        previous.devices[0].update_log = Some(ulog(UpdateLogState::Read, logged, &["claude"]));
+        let unread = with_log(
+            read("demo-mini", day(3), vec![]),
+            Some(ulog(UpdateLogState::Unread, day(3), &[])),
+        );
+        let fresh = local(day(3), vec![with_bot(unread, mark)], vec![]);
+        merge_devices(Some(&previous), &fresh, None).1
+    }
+
+    // 기록 칸을 읽지 못해도 마지막으로 올려 본 것이 봇의 것이고 확인됐으면 지난 실패 결과를 잇지 않습니다.
+    #[test]
+    fn a_confirmed_bot_record_ends_the_past_failure_when_the_log_is_unread() {
+        // 이어 온 기록이 더 이르거나 같은 때(같은 때면 봇의 것)
+        for logged in [day(1) - chrono::Duration::hours(1), day(1)] {
+            let findings = merged_with_bot(logged, BotMark::Confirmed);
+            assert!(
+                finding_named(&findings, MINI_FAILED).is_none(),
+                "{logged}: {:?}",
+                ids(&findings)
+            );
+        }
+    }
+
+    // 확인된 봇의 것보다 이어 온 기록이 더 늦으면 지난 실패 결과를 표시를 붙여 잇습니다.
+    #[test]
+    fn a_later_carried_record_keeps_the_past_failure_despite_a_confirmed_bot_record() {
+        let findings = merged_with_bot(day(2), BotMark::Confirmed);
+        let kept =
+            finding_named(&findings, MINI_FAILED).unwrap_or_else(|| panic!("{:?}", ids(&findings)));
+        assert_eq!(kept.evidence, [NOTE]);
+    }
+
+    // 봇의 것이 마지막이어도 확인되지 않았으면 지난 실패 결과를 표시를 붙여 잇습니다.
+    #[test]
+    fn an_unconfirmed_bot_record_keeps_the_past_failure_when_the_log_is_unread() {
+        for mark in [BotMark::Pending, BotMark::Skipped, BotMark::Unknown] {
+            let findings = merged_with_bot(day(1) - chrono::Duration::hours(1), mark);
+            let kept = finding_named(&findings, MINI_FAILED)
+                .unwrap_or_else(|| panic!("{mark:?}: {:?}", ids(&findings)));
+            assert_eq!(kept.evidence, [NOTE], "{mark:?}");
+        }
     }
 
     // 이번 칸이 읽음·없음·모르는 낱말이면 이번 판정이 대신하므로, 이번 점검이 내지 않은 실패 결과는 사라집니다.

@@ -18,6 +18,7 @@ pub fn opinion_command(name: &str, device: &str, to: Opinion) -> Option<String> 
     let word = match to {
         Opinion::Allow => "allow",
         Opinion::Notify => "notify",
+        Opinion::Never => "never",
     };
     Some(format!(
         "system-ops item edit program {} --device {} --update {}",
@@ -65,6 +66,10 @@ mod tests {
         assert_eq!(
             notify,
             "system-ops item edit program 'demo-cli' --device 'demo-mini' --update notify"
+        );
+        assert_eq!(
+            opinion_command("demo-cli", "demo-mini", Opinion::Never).as_deref(),
+            Some("system-ops item edit program 'demo-cli' --device 'demo-mini' --update never")
         );
         assert!(!allow.contains("--yes") && !notify.contains("--yes"));
         let odd = opinion_command("a'b", "demo-mini", Opinion::Allow).unwrap();

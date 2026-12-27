@@ -2,6 +2,8 @@
 // 상태(status)는 Rust가 정해 보고서에 넣습니다(src/rules/program.rs). 여기서는 글과 안내 명령만 고릅니다.
 import type {
   AheadOf,
+  BotMark,
+  BotRecord,
   DeviceReason,
   DeviceSection,
   DeviceState,
@@ -12,6 +14,7 @@ import type {
   ItemView,
   NoUpdateReason,
   Opinion,
+  OrderWhy,
   ProgramEnded,
   ProgramProblem,
   ProgramStatus,
@@ -149,7 +152,7 @@ export type ProgramRow = {
   status: ProgramStatus;
   // 배지에 보일 글입니다. 상태의 글이고, 최신을 얻지 못한 줄만 다릅니다.
   statusLabel: string;
-  // 업데이트 안내 명령(finding의 suggestion). 없으면 null입니다. 화면은 보여 주고 복사만 합니다.
+  // 업데이트 안내 명령(finding의 suggestion). 없거나, 손대지 않음인 항목이라 거절될 system-ops 명령이면 null입니다. 화면은 보여 주고 복사만 합니다.
   suggestion: string | null;
   // 설치 방법 칸의 글입니다.
   installText: string;
@@ -165,21 +168,33 @@ export type ProgramRow = {
   vulnMissed: boolean;
   // 업데이트 방식 칸의 첫 줄(의견)입니다. 그 장비의 같은 이름 프로그램 항목이 없으면 null입니다.
   opinionLine: string | null;
-  // 업데이트 방식 칸의 둘째 줄(이름이 같은 가장 새 기록)입니다. 기록이 없으면 null입니다.
+  // 업데이트 방식 칸에서 의견과 올리기의 진행 아래의 줄(처리 봇에게 넘겨 기다리는 것)입니다. 없으면 null입니다.
+  orderLine: string | null;
+  // 업데이트 방식 칸의 넷째 줄(이름이 같은 가장 새 기록이나 봇이 한 일)입니다. 둘 다 없으면 null입니다.
   lastUpdate: string | null;
-  // 둘째 줄을 흐리게 그릴지입니다. 이번에 읽은 구역인데 기록 칸이 지난 것일 때만 참입니다(닿지 못한 구역은 표 전체가 흐립니다).
+  // 넷째 줄을 흐리게 그릴지입니다. 이번에 읽은 구역인데 기록 칸이 지난 것일 때만 참입니다(닿지 못한 구역은 표 전체가 흐립니다).
   lastUpdateDimmed: boolean;
-  // 업데이트 방식 칸의 셋째 줄에서 안내 명령 앞에 놓는 글(어느 장비의 터미널에서 치는지)입니다. suggestion이 null이면 null입니다.
+  // 업데이트 방식 칸의 다섯째 줄에서 안내 명령 앞에 놓는 글(어느 장비의 터미널에서 치는지)입니다. suggestion이 null이면 null입니다.
   guidePlace: string | null;
   // `올리기` 단추의 조건 1~3(설계 7.6)이 모두 참일 때만 그 장비 이름입니다. 4·5는 showsUpdateButton이 봅니다.
   update: { device: string } | null;
 };
 
-// 의견마다 업데이트 방식 칸의 첫 줄 글입니다.
+// 의견마다 보일 글입니다. 등록 화면의 항목과 업데이트 방식 칸의 첫 줄이 함께 씁니다.
 export const OPINION_LABEL: Record<Opinion, string> = {
-  notify: "알리기만",
+  notify: "봇에게 맡김",
   allow: "올려도 됨",
+  never: "손대지 않음",
 };
+
+// 봇에게 맡긴 항목인데 봇이 깔지 않는 장비(회사 서버, ssh 별칭 없음)의 것이거나 장비가 정해지지 않았을 때의 글입니다.
+export const TELL_ONLY_LABEL = "알리기만";
+
+// 프로그램 항목의 의견을 보이는 글입니다. update가 없으면 봇에게 맡김으로 봅니다.
+export function opinionLabel(item: ItemView): string {
+  if (item.update === "never" || item.update === "allow") return OPINION_LABEL[item.update];
+  return item.tellOnly === true || item.device === null ? TELL_ONLY_LABEL : OPINION_LABEL.notify;
+}
 
 // 올려도 됨인데 system-ops가 올리지 못하는 줄의 까닭 낱말마다 의견 뒤에 붙이는 글입니다.
 export const NO_UPDATE_TEXT: Record<Exclude<NoUpdateReason, "unknown">, string> = {
@@ -208,19 +223,19 @@ export const UPDATE_RESULT_LABEL: Record<UpdateResult, string> = {
 };
 
 // 업데이트 방식 칸의 첫 줄입니다. item은 그 장비의 같은 이름 프로그램 항목이고, 없으면 null입니다.
-// 항목의 update가 없으면 알리기만입니다. 올려도 됨인데 줄의 updatable.ok가 거짓이면 까닭을 붙입니다.
+// 글은 opinionLabel의 것이고, 올려도 됨인데 줄의 updatable.ok가 거짓이면 까닭을 붙입니다.
 // 칸이 없는 줄(읽지 못해 지난 값으로 채운 줄)은 까닭 없이 올려도 됨입니다.
 export function opinionLine(item: ItemView | undefined, program: ProgramVersion): string | null {
   if (!item) return null;
-  if (item.update !== "allow") return OPINION_LABEL.notify;
-  if (program.updatable?.ok !== false) return OPINION_LABEL.allow;
+  const label = opinionLabel(item);
+  if (item.update !== "allow" || program.updatable?.ok !== false) return label;
   // 낱말로 글을 찾을 때는 제 열쇠만 봅니다. 이 화면이 모르는 낱말(constructor 같은 것도)은 대신하는 글입니다.
   const why = program.updatable.why;
   const reason =
     why !== undefined && why !== "unknown" && Object.hasOwn(NO_UPDATE_TEXT, why)
       ? NO_UPDATE_TEXT[why]
       : NO_UPDATE_FALLBACK;
-  return `${OPINION_LABEL.allow} · ${reason}`;
+  return `${label} · ${reason}`;
 }
 
 // 기록의 때를 화면을 보는 곳의 시각으로 "12월 16일 21:40" 꼴로 적습니다. 읽을 수 없는 글은 "—"입니다.
@@ -229,6 +244,21 @@ export function updateTime(iso: string): string {
   if (Number.isNaN(at.getTime())) return "—";
   const two = (n: number) => String(n).padStart(2, "0");
   return `${at.getMonth() + 1}월 ${at.getDate()}일 ${two(at.getHours())}:${two(at.getMinutes())}`;
+}
+
+// 처리 봇에게 넘긴 까닭의 낱말마다 보일 글입니다.
+const ORDER_WHY_LABEL: Record<OrderWhy, string> = {
+  settled: "3일이 지남",
+  urgent: "급함",
+};
+
+// 처리 봇에게 넘겨 기다리는 것의 줄입니다. 그 항목에 넘긴 것이 없으면 null이고, 이 화면이 모르는 까닭 낱말은 그 마디를 뺍니다.
+export function orderLine(item: ItemView | undefined): string | null {
+  const order = item?.order;
+  if (!order) return null;
+  const why = Object.hasOwn(ORDER_WHY_LABEL, order.why) ? ORDER_WHY_LABEL[order.why] : null;
+  const parts = [`처리 봇에게 넘김: ${order.to}`, why, updateTime(order.at)];
+  return parts.filter((part) => part !== null).join(" · ");
 }
 
 // 결과 낱말의 글입니다. 이 화면이 모르는 낱말은 알 수 없음입니다.
@@ -244,11 +274,54 @@ function logIsPast(log: UpdateLog): boolean {
   return log.state !== "read" && log.state !== "absent";
 }
 
-// 업데이트 방식 칸의 둘째 줄입니다. 구역의 기록 목록(새 것부터)에서 종류가 프로그램이고 이름이 글자 그대로 같은
-// 처음 기록으로 "<때>   <앞> → <찍은>   <결과>"를 짓습니다. 이 화면이 모르는 종류의 기록은 건너뜁니다.
-// 구역이나 기록 칸이 없거나 그 이름의 기록이 없으면 null입니다.
-export function lastUpdateLine(section: DeviceSection | null, name: string): string | null {
-  const record = section?.updateLog?.records.find((r) => r.kind === "program" && r.name === name);
+// 봇이 자기 명령으로 한 일의 길 글입니다.
+export const BOT_ROUTE_LABEL = "봇이 직접";
+
+// 봇이 자기 명령으로 한 일의 표시마다 보일 글입니다. 표시는 점검이 읽은 버전과 견줘 붙인 것입니다.
+export const BOT_MARK_LABEL: Record<BotMark, string> = {
+  confirmed: "올림",
+  mismatch: "실패 · 깔리지 않음",
+  failed: "실패",
+  pending: "확인 전",
+  skipped: "하지 않음",
+  unknown: "알 수 없음",
+};
+
+// 표시의 글입니다. 이 화면이 모르는 낱말은 알 수 없음입니다.
+function botMarkLabel(mark: BotMark): string {
+  return Object.hasOwn(BOT_MARK_LABEL, mark) ? BOT_MARK_LABEL[mark] : BOT_MARK_LABEL.unknown;
+}
+
+// 봇이 한 일의 버전 글입니다. 앞의 버전을 모르면 —입니다.
+function botVersions(record: BotRecord): string {
+  return `${record.from ?? "—"} → ${record.to}`;
+}
+
+// 봇의 것이 장비의 기록보다 앞에 놓이는지(늦은지)입니다. 때가 같으면 봇의 것이 먼저입니다. 글자가 아니라 때로 견줍니다.
+function botComesFirst(bot: BotRecord, record: UpdateRecord): boolean {
+  return !(new Date(record.at).getTime() > new Date(bot.at).getTime());
+}
+
+// 업데이트 방식 칸의 넷째 줄입니다. 구역의 기록 목록(새 것부터)에서 종류가 프로그램이고 이름이 글자 그대로 같은
+// 처음 기록과, 봇이 한 일(새 것부터)에서 이름이 같은 처음 것 가운데 늦은 것으로 "<때>   <앞> → <찍은>   <결과>"를 짓습니다.
+// 이 화면이 모르는 종류의 기록과, 봇이 하지 않기로 한 것과 모르는 표시(올려 본 것이 아님)는 건너뜁니다.
+// now보다 뒤로 적힌 것(장비의 시계가 앞선 경우)은 세지 않습니다. Rust의 latest_try(src/rules/program.rs)와 같은 규칙입니다.
+// 구역이 없거나 어느 쪽에도 그 이름의 것이 없으면 null입니다.
+export function lastUpdateLine(
+  section: DeviceSection | null,
+  name: string,
+  now: Date,
+): string | null {
+  const counts = (at: string) => new Date(at).getTime() <= now.getTime();
+  const record = section?.updateLog?.records.find(
+    (r) => r.kind === "program" && r.name === name && counts(r.at),
+  );
+  const bot = section?.botLog?.find(
+    (b) => b.name === name && b.mark !== "skipped" && b.mark !== "unknown" && counts(b.at),
+  );
+  if (bot && (!record || botComesFirst(bot, record))) {
+    return `${updateTime(bot.at)}   ${botVersions(bot)}   ${botMarkLabel(bot.mark)}`;
+  }
   if (!record) return null;
   return `${updateTime(record.at)}   ${record.from} → ${record.to}   ${updateResultLabel(record.result)}`;
 }
@@ -380,7 +453,7 @@ export function vulnLine(finding: Finding | undefined): VulnLine | null {
 
 // 장비 표의 줄들입니다. 그 장비 이름의 구역은 그 장비의 구분에 맞는 보고서에 있습니다.
 // 보고서가 없으면 null, 있는데 프로그램이 없으면 빈 목록입니다.
-// items는 설정의 항목(없음 줄의 글을 고름)이고, now는 지난 값의 읽은 때를 셀 때 씁니다.
+// items는 설정의 항목(없음 줄의 글을 고름)이고, now는 지난 값의 읽은 때를 셀 때와 마지막 올리기에서 앞날의 기록을 뺄 때 씁니다.
 export function programRows(
   reports: ReportsResponse | null,
   device: DeviceView,
@@ -399,8 +472,11 @@ export function programRows(
     const item = items.find(
       (i) => i.kind === "program" && i.device === device.name && i.name === program.name,
     );
-    const suggestion = finding?.suggestion ?? null;
-    const lastUpdate = lastUpdateLine(section, program.name);
+    const command = finding?.suggestion ?? null;
+    // 손대지 않음인 항목은 system-ops의 명령이 거절하므로 그 명령은 안내하지 않습니다. 다른 안내(brew upgrade 같은 것)는 둡니다.
+    const refused = item?.update === "never" && command?.startsWith("system-ops ") === true;
+    const suggestion = refused ? null : command;
+    const lastUpdate = lastUpdateLine(section, program.name, now);
     return {
       name: program.name,
       version: program.version,
@@ -415,6 +491,7 @@ export function programRows(
       vuln: vulnLine(findingOf(source.findings, device, "vuln", program.name)),
       vulnMissed: program.vulnMissed === true,
       opinionLine: opinionLine(item, program),
+      orderLine: orderLine(item),
       lastUpdate,
       lastUpdateDimmed:
         lastUpdate !== null &&
@@ -552,25 +629,66 @@ export type UpdateLogLook = {
   dimmed: boolean;
 };
 
-// 업데이트 기록 묶음의 모양입니다. 구역이나 기록 칸이 없으면 null(묶음을 그리지 않습니다).
-export function updateLogLook(section: DeviceSection | null): UpdateLogLook | null {
-  const log = section?.updateLog;
-  if (!section || !log) return null;
-  const past = logIsPast(log);
-  const note = past ? UPDATES_UNREAD_MESSAGE : log.records.length === 0 ? NO_UPDATES_MESSAGE : null;
+// 장비의 기록 한 줄입니다.
+function logRow(record: UpdateRecord): Omit<UpdateLogRow, "key"> {
   return {
-    readText: log.readAt ? `${updateTime(log.readAt)}에 읽음` : null,
-    note,
-    rows: log.records.slice(0, UPDATE_ROWS_SHOWN).map((record, index) => ({
-      key: String(index),
-      at: updateTime(record.at),
-      name: record.name,
-      versions: `${record.from} → ${record.to}`,
-      result: updateResultText(record),
-      route: Object.hasOwn(UPDATE_ROUTE_LABEL, record.route)
-        ? UPDATE_ROUTE_LABEL[record.route]
-        : UPDATE_ROUTE_LABEL.unknown,
-    })),
+    at: updateTime(record.at),
+    name: record.name,
+    versions: `${record.from} → ${record.to}`,
+    result: updateResultText(record),
+    route: Object.hasOwn(UPDATE_ROUTE_LABEL, record.route)
+      ? UPDATE_ROUTE_LABEL[record.route]
+      : UPDATE_ROUTE_LABEL.unknown,
+  };
+}
+
+// 봇이 자기 명령으로 한 일 한 줄입니다.
+function botRow(record: BotRecord): Omit<UpdateLogRow, "key"> {
+  return {
+    at: updateTime(record.at),
+    name: record.name,
+    versions: botVersions(record),
+    result: botMarkLabel(record.mark),
+    route: BOT_ROUTE_LABEL,
+  };
+}
+
+// 장비의 기록과 봇이 한 일을 때로 섞은 표의 줄들입니다. 두 목록은 저마다 새 것부터이고, 머리끼리 견줘 늦은 것부터 꺼냅니다.
+// 한 목록 안의 차례는 바꾸지 않습니다. 장비의 기록은 파일의 차례라, 그 장비의 시계가 바뀌었으면 때의 차례와 다를 수 있습니다.
+function mixedRows(records: readonly UpdateRecord[], botLog: readonly BotRecord[]): UpdateLogRow[] {
+  const rows: UpdateLogRow[] = [];
+  let nextRecord = 0;
+  let nextBot = 0;
+  while (rows.length < UPDATE_ROWS_SHOWN) {
+    const record = records.at(nextRecord);
+    const bot = botLog.at(nextBot);
+    const key = String(rows.length);
+    if (bot && (!record || botComesFirst(bot, record))) {
+      rows.push({ key, ...botRow(bot) });
+      nextBot += 1;
+    } else if (record) {
+      rows.push({ key, ...logRow(record) });
+      nextRecord += 1;
+    } else {
+      break;
+    }
+  }
+  return rows;
+}
+
+// 업데이트 기록 묶음의 모양입니다. 구역이 없거나, 기록 칸도 봇이 한 일도 없으면 null(묶음을 그리지 않습니다).
+// 읽은 때와 읽지 못했다는 글, 흐림은 기록 칸의 것입니다. 봇이 한 일은 줄에만 섞입니다.
+export function updateLogLook(section: DeviceSection | null): UpdateLogLook | null {
+  if (!section) return null;
+  const log = section.updateLog;
+  const botLog = section.botLog ?? [];
+  if (!log && botLog.length === 0) return null;
+  const past = log !== undefined && logIsPast(log);
+  const rows = mixedRows(log?.records ?? [], botLog);
+  return {
+    readText: log?.readAt ? `${updateTime(log.readAt)}에 읽음` : null,
+    note: past ? UPDATES_UNREAD_MESSAGE : rows.length === 0 ? NO_UPDATES_MESSAGE : null,
+    rows,
     dimmed: past || section.state !== "read",
   };
 }

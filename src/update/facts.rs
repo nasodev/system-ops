@@ -55,8 +55,8 @@ impl<'n, 'a> Lookups<'n, 'a> {
         let any_read = keys
             .iter()
             .any(|key| matches!(self.answers.get(key), Some(Strict::Read(_))));
-        if grade && any_read && self.kev.is_none() {
-            self.kev = self.timed(kev_strict);
+        if grade && any_read {
+            self.ask_kev();
         }
         let kev = if grade {
             self.kev.as_ref().and_then(Option::as_ref)
@@ -70,6 +70,33 @@ impl<'n, 'a> Lookups<'n, 'a> {
                 None => Fact::Unread,
             })
             .collect()
+    }
+
+    /// 깔린 버전의 취약점 가운데 KEV(악용이 확인된 목록)에 오른 것이 있는가. 그 버전의 권고와 KEV를 둘 다 읽었을 때만 `Some`이다.
+    /// 읽힌 권고가 하나도 없으면 KEV를 묻지 않고 `None`이다: 점검은 취약점이 있다고 했는데 이 조회에는 없으므로 "아님"이라고 말할 수 없다.
+    pub fn exploited(&mut self, installed: &PackageKey) -> Option<bool> {
+        self.ask(std::slice::from_ref(installed));
+        let known = matches!(
+            self.answers.get(installed),
+            Some(Strict::Read(groups)) if !groups.is_empty()
+        );
+        if !known {
+            return None;
+        }
+        self.ask_kev();
+        let Some(Strict::Read(groups)) = self.answers.get(installed) else {
+            return None;
+        };
+        let kev = self.kev.as_ref()?.as_ref()?;
+        let mut cves = groups.iter().flat_map(|group| &group.cves);
+        Some(cves.any(|cve| kev.contains(cve)))
+    }
+
+    /// 읽지 못한 답만 잊는다. 다음에 그 열쇠를 물으면 다시 묻는다(남은 시간은 그대로다). 읽은 답은 남는다.
+    /// 여러 항목을 한 묶음으로 물은 뒤에 부른다: 한 항목의 답이 잘리면 묶음 전체가 읽지 못함이 되기 때문이다.
+    pub fn forget_unread(&mut self) {
+        self.answers
+            .retain(|_, answer| matches!(answer, Strict::Read(_)));
     }
 
     /// 조각 하나의 문서를 이번 실행에서 받아 그 버전이 올라온 때를 답한다. 읽지 못했거나 시간이 없으면 None이다.
@@ -102,6 +129,13 @@ impl<'n, 'a> Lookups<'n, 'a> {
         }
         if let Some(answers) = self.timed(|net| ask_strict(net, &new)) {
             self.answers.extend(new.into_iter().zip(answers));
+        }
+    }
+
+    /// KEV를 이 실행에서 아직 묻지 않았으면 묻고 답을 기억한다. 시간이 없어 묻지 못한 것은 기억하지 않는다.
+    fn ask_kev(&mut self) {
+        if self.kev.is_none() {
+            self.kev = self.timed(kev_strict);
         }
     }
 
@@ -586,6 +620,217 @@ mod tests {
         assert_eq!(lookups.facts(&[key("3.1.0")], true), [Fact::Unread]);
         batch.assert();
         kev.assert();
+    }
+
+    // 악용 여부는 깔린 버전의 권고와 KEV를 둘 다 읽었을 때만 답한다. 읽지 못한 것은 어떤 때도 "아님"이 되지 않는다.
+    #[test]
+    fn exploited_is_false_only_when_both_were_read() {
+        let listed = || json!({"aliases": ["CVE-2099-0001"]});
+        let other = || json!({"aliases": ["CVE-2099-0002"]});
+        // (이름, 깔린 버전에 닿는 권고와 그 상세(None이면 500), KEV를 읽음, 쓸 시간, KEV를 묻는 횟수, 답)
+        type Advisories = Vec<(&'static str, Option<serde_json::Value>)>;
+        type Case = (
+            &'static str,
+            Advisories,
+            bool,
+            Duration,
+            usize,
+            Option<bool>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "목록에 있음",
+                vec![
+                    ("GHSA-demo-0001", Some(other())),
+                    ("GHSA-demo-0002", Some(listed())),
+                ],
+                true,
+                CAP,
+                1,
+                Some(true),
+            ),
+            (
+                "목록에 없음",
+                vec![("GHSA-demo-0001", Some(other()))],
+                true,
+                CAP,
+                1,
+                Some(false),
+            ),
+            (
+                "KEV를 받지 못함",
+                vec![("GHSA-demo-0001", Some(other()))],
+                false,
+                CAP,
+                1,
+                None,
+            ),
+            (
+                "권고 하나를 읽지 못함",
+                vec![("GHSA-demo-0001", Some(listed())), ("GHSA-demo-0002", None)],
+                true,
+                CAP,
+                0,
+                None,
+            ),
+            ("묶음이 빔", vec![], true, CAP, 0, None),
+            (
+                "남은 시간이 없음",
+                vec![("GHSA-demo-0001", Some(listed()))],
+                true,
+                Duration::ZERO,
+                0,
+                None,
+            ),
+        ];
+        for (name, advisories, kev_read, cap, kev_times, expected) in cases {
+            let mut server = mockito::Server::new();
+            let ids: Vec<&str> = advisories.iter().map(|(id, _)| *id).collect();
+            let batch = mock_batch(&mut server, asks_exactly(&["3.1.0"]), &[&ids])
+                .expect(usize::from(!cap.is_zero()))
+                .create();
+            let mut details = Vec::new();
+            for (id, more) in advisories {
+                let mock = mock_detail(&mut server, id, more.clone().unwrap_or(json!({})));
+                let status = if more.is_some() { 200 } else { 500 };
+                details.push(mock.with_status(status).create());
+            }
+            let kev = mock_kev(&mut server)
+                .with_status(if kev_read { 200 } else { 500 })
+                .expect(kev_times)
+                .create();
+            let epss = mock_no_epss(&mut server);
+            let rig = Rig::new(&server);
+            let mut net = rig.net();
+            let mut lookups = Lookups::new(&mut net, cap, Instant::now);
+            assert_eq!(lookups.exploited(&key("3.1.0")), expected, "{name}");
+            for mock in [batch, kev, epss] {
+                assert!(mock.matched(), "{name}");
+            }
+        }
+    }
+
+    // 악용 여부는 악성 여부를 물을 때의 답과 KEV를 함께 쓴다. 같은 열쇠와 KEV를 다시 묻지 않는다.
+    #[test]
+    fn exploited_shares_the_answers_and_the_kev_with_the_facts() {
+        let mut server = mockito::Server::new();
+        let batch = mock_batch(
+            &mut server,
+            asks_exactly(&["3.1.0"]),
+            &[&["GHSA-demo-0001"]],
+        )
+        .expect(1)
+        .create();
+        let detail = mock_detail(
+            &mut server,
+            "GHSA-demo-0001",
+            json!({"aliases": ["CVE-2099-0001"]}),
+        )
+        .expect(1)
+        .create();
+        let kev = mock_kev(&mut server).expect(1).create();
+        let rig = Rig::new(&server);
+        let mut net = rig.net();
+        let mut lookups = Lookups::new(&mut net, CAP, Instant::now);
+        assert_eq!(
+            lookups.facts(&[key("3.1.0")], false),
+            [Fact::Ungraded { malicious: false }]
+        );
+        assert!(!kev.matched());
+        for _ in 0..2 {
+            assert_eq!(lookups.exploited(&key("3.1.0")), Some(true));
+        }
+        assert!(matches!(
+            lookups.facts(&[key("3.1.0")], true)[..],
+            [Fact::Graded { .. }]
+        ));
+        for mock in [batch, detail, kev] {
+            mock.assert();
+        }
+    }
+
+    // 권고를 읽느라 시간을 다 쓰면 KEV는 나가지 않고, 읽은 권고가 있어도 악용 여부는 모름이다(걸음이 한 시간인 까닭은 아래의 시험과 같다).
+    #[test]
+    fn exploited_is_unknown_when_the_advisories_used_up_the_time() {
+        let mut server = mockito::Server::new();
+        let batch = mock_batch(
+            &mut server,
+            asks_exactly(&["3.1.0"]),
+            &[&["GHSA-demo-0001"]],
+        )
+        .expect(1)
+        .create();
+        let detail = mock_detail(
+            &mut server,
+            "GHSA-demo-0001",
+            json!({"aliases": ["CVE-2099-0001"]}),
+        )
+        .expect(1)
+        .create();
+        let kev = mock_kev(&mut server).expect(0).create();
+        let rig = Rig::new(&server);
+        let mut net = rig.net();
+        let hour = Duration::from_secs(3600);
+        restart(hour);
+        let mut lookups = Lookups::new(&mut net, hour, ticking);
+        assert_eq!(lookups.exploited(&key("3.1.0")), None);
+        for mock in [batch, detail, kev] {
+            mock.assert();
+        }
+    }
+
+    // 다른 열쇠의 답이 잘려 묶음 전체를 읽지 못한 뒤에도, 잊고 나면 자기 열쇠만 묻는 물음은 처음 묻는 것과 같은 등급의 답을 받는다.
+    #[test]
+    fn a_forgotten_unread_is_asked_again_and_a_read_answer_is_not() {
+        let mut server = mockito::Server::new();
+        let read = mock_batch(&mut server, asks_exactly(&["3.2.2"]), &[&[]])
+            .expect(1)
+            .create();
+        let cut = server
+            .mock("POST", "/v1/querybatch")
+            .match_body(asks_exactly(&["3.1.0", "9.9.9"]))
+            .with_body(r#"{"results":[{},{"next_page_token":"demo-next"}]}"#)
+            .expect(1)
+            .create();
+        let alone = mock_batch(
+            &mut server,
+            asks_exactly(&["3.1.0"]),
+            &[&["GHSA-demo-0001"]],
+        )
+        .expect(1)
+        .create();
+        let detail = mock_detail(
+            &mut server,
+            "GHSA-demo-0001",
+            json!({"database_specific": {"severity": "HIGH"}}),
+        )
+        .expect(1)
+        .create();
+        let kev = mock_kev(&mut server).expect(1).create();
+        let rig = Rig::new(&server);
+        let mut net = rig.net();
+        let mut lookups = Lookups::new(&mut net, CAP, Instant::now);
+        lookups.facts(&[key("3.2.2")], false);
+        let together = [key("3.1.0"), key("9.9.9")];
+        for _ in 0..2 {
+            assert_eq!(
+                lookups.facts(&together, false),
+                [Fact::Unread, Fact::Unread]
+            );
+        }
+        lookups.forget_unread();
+        let open = Fact::Graded {
+            malicious: false,
+            fixes: vec![Some(v("3.2.2"))],
+            unknown: false,
+        };
+        assert_eq!(
+            lookups.facts(&[key("3.2.2"), key("3.1.0")], true),
+            [CLEAN, open]
+        );
+        for mock in [read, cut, alone, detail, kev] {
+            mock.assert();
+        }
     }
 
     // 60초의 위: 남은 시간이 없으면 망에 나가지 않는다.

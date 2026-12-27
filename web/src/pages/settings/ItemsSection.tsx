@@ -128,7 +128,7 @@ export function ItemsSection({
   const [adding, setAdding] = useState<"tool" | "program" | null>(null);
   // 수정 중인 항목입니다. 대화상자는 설정이 새로 오면 그 항목의 새 값으로 다시 그립니다.
   const [editingRef, setEditingRef] = useState<ItemRef | null>(null);
-  // 항목을 고친 답에서 의견이 알리기만으로 돌아간 수의 글입니다. 이 구역의 다음 저장이 시작되면 지웁니다.
+  // 항목을 고친 답에서 올려도 됨이 꺼진 의견의 수의 글입니다. 이 구역의 다음 저장이 시작되면 지웁니다.
   const [reverted, setReverted] = useState<string | null>(null);
   const clearReverted = () => setReverted(null);
   const editing = editingRef
@@ -321,7 +321,7 @@ function ItemDetails({ item }: { item: ItemView }) {
         {item.update && (
           <>
             <div className="mt-0.5 text-xs">
-              의견 <span>{opinionLabel(item.update)}</span>
+              의견 <span>{opinionLabel(item)}</span>
             </div>
             {item.opinionCommand && (
               <div className="mt-1">

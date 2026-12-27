@@ -1,5 +1,6 @@
 // 목록이 글자로 나가는 한 곳입니다(설계 6.3.5, 6.3.6, 6.4). 저장된 목록을 차례대로 세워 200개와 24,000바이트에서 자르고,
 // 고정된 꼴의 JSON 한 줄과 사람이 읽는 글 꼴로 찍습니다. 찍는 꼴은 상태 파일에 적는 꼴과 따로 지어 key를 싣지 않고, 풀이(meaning)는 찍을 때만 짓고 상태 파일에 적지 않습니다.
+// 항목(items)만은 저장된 꼴 그대로 찍습니다(그 문자열도 Name, Ver, Word뿐입니다).
 // 찍는 문자열은 Name, Ver, Word의 as_str이거나 이 파일과 meaning.rs에 박힌 글뿐이고, 때는 초까지의 UTC(JSON)나 넘겨받은 시간대의 시각(글 꼴)입니다.
 
 use std::cmp::Reverse;
@@ -8,8 +9,9 @@ use std::fmt::Display;
 use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 use serde::Serialize;
 
+use crate::agent::items;
 use crate::agent::meaning::meaning;
-use crate::agent::model::{Kind, Notice, SavedList, Upgrade};
+use crate::agent::model::{Item, Kind, Notice, SavedList, Upgrade};
 use crate::agent::notice::Built;
 use crate::agent::state::secs;
 use crate::config::ItemKind;
@@ -46,8 +48,9 @@ pub fn cut_to(notices: &mut Vec<Notice>, max: usize) -> u32 {
     u32::try_from(dropped).unwrap_or(u32::MAX)
 }
 
-// 지은 표를 저장할 목록으로 바꿉니다. 알림은 200개에서 자르고 뺀 수를 cut에 둡니다. uncompared는 버립니다.
-pub fn saved(built: Built, made_at: DateTime<Utc>, weekly: bool) -> SavedList {
+// 지은 표와 항목의 줄들을 저장할 목록으로 바꿉니다. 알림은 200개에서 자르고 뺀 수를 cut에 둡니다. uncompared는 버립니다.
+// 항목은 여기서 크기에 맞춰 자르고(items::cut) 뺀 수를 items_cut에 둡니다. 찍을 때는 자르지 않습니다.
+pub fn saved(built: Built, items: Vec<Item>, made_at: DateTime<Utc>, weekly: bool) -> SavedList {
     let Built {
         upgrades,
         mut notices,
@@ -56,10 +59,13 @@ pub fn saved(built: Built, made_at: DateTime<Utc>, weekly: bool) -> SavedList {
         uncompared: _,
     } = built;
     let cut = cut_to(&mut notices, MAX_NOTICES);
+    let (items, items_cut) = items::cut(items);
     SavedList {
         made_at: secs(made_at),
         weekly,
         upgrades,
+        items,
+        items_cut,
         notices,
         withheld,
         others,
@@ -91,6 +97,9 @@ struct LineOut<'a> {
     last_good_check: Option<String>,
     weekly: bool,
     upgrades: Vec<UpgradeOut<'a>>,
+    // 항목은 상태 파일에 적는 꼴 그대로입니다(찍지 않을 칸이 없습니다). 때만 초까지로 자릅니다.
+    items: Vec<Item>,
+    items_cut: u32,
     notices: Vec<NoticeOut<'a>>,
     withheld: WithheldOut,
     others: OthersOut,
@@ -145,7 +154,7 @@ struct OthersOut {
 const SCHEMA: u32 = 1;
 
 // JSON 한 줄(줄바꿈 없음)입니다. 알림은 arrange의 차례로 찍고, 줄이 MAX_BYTES를 넘으면 차례의 뒤에서부터 알림을 빼며
-// 뺀 수를 찍는 cut에 더합니다. upgrades는 빼지 않습니다. key는 찍지 않습니다.
+// 뺀 수를 찍는 cut에 더합니다. upgrades와 items는 빼지 않습니다. key는 찍지 않습니다.
 pub fn json_line(shown: &Shown) -> Printed {
     let list = &shown.list;
     let mut notices = list.notices.clone();
@@ -156,6 +165,8 @@ pub fn json_line(shown: &Shown) -> Printed {
         last_good_check: shown.last_good_check.map(utc),
         weekly: list.weekly,
         upgrades: list.upgrades.iter().map(upgrade_out).collect(),
+        items: list.items.iter().map(item_out).collect(),
+        items_cut: list.items_cut,
         notices: notices.iter().map(notice_out).collect(),
         withheld: WithheldOut {
             company: list.withheld.company,
@@ -200,6 +211,18 @@ fn upgrade_out(upgrade: &Upgrade) -> UpgradeOut<'_> {
     }
 }
 
+fn item_out(item: &Item) -> Item {
+    let mut item = item.clone();
+    item.told = item.told.map(secs);
+    if let Some(last) = item.last.as_mut() {
+        last.at = secs(last.at);
+    }
+    if let Some(order) = item.order.as_mut() {
+        order.at = secs(order.at);
+    }
+    item
+}
+
 fn notice_out(notice: &Notice) -> NoticeOut<'_> {
     NoticeOut {
         kind: kind_word(notice.kind),
@@ -213,7 +236,12 @@ fn notice_out(notice: &Notice) -> NoticeOut<'_> {
         latest: notice.latest.as_str(),
         since: utc(notice.since),
         count: notice.count,
-        meaning: meaning(notice.kind, notice.word.as_str()),
+        meaning: meaning(
+            notice.kind,
+            notice.word.as_str(),
+            notice.hands.as_str(),
+            notice.why.as_str(),
+        ),
     }
 }
 
@@ -298,6 +326,14 @@ where
             upgrade.to.as_str()
         ));
     }
+    // 싣지도 자르지도 않았으면 묶음째 적지 않습니다.
+    if !list.items.is_empty() || list.items_cut > 0 {
+        lines.push(format!("새 버전이 있는 것 {}개", list.items.len()));
+        lines.extend(list.items.iter().map(item_text));
+        if list.items_cut > 0 {
+            lines.push(format!("  싣지 못한 것 {}개", list.items_cut));
+        }
+    }
     let mut notices = list.notices.clone();
     arrange(&mut notices);
     let fresh = notices.iter().filter(|notice| notice.fresh).count();
@@ -315,6 +351,28 @@ where
     ));
     lines.push(CHECK_GUIDE.to_string());
     lines.join("\n")
+}
+
+// 항목 한 줄입니다. 오른쪽 버전은 latest이고, 없으면 settled, 그것도 없으면 fix입니다.
+fn item_text(item: &Item) -> String {
+    let newer = [&item.latest, &item.settled, &item.fix]
+        .into_iter()
+        .flatten()
+        .next()
+        .map_or("", |cell| cell.version.as_str());
+    let mut line = format!(
+        "  {} {}: {} → {newer}",
+        item.device.as_str(),
+        item.item.as_str(),
+        item.version.as_str()
+    );
+    if let Some(settled) = &item.settled {
+        line.push_str(&format!(" (3일이 지난 것 {})", settled.version.as_str()));
+    }
+    if item.hands.as_str() == "notify" {
+        line.push_str(" (알리기만)");
+    }
+    line
 }
 
 // 알림 한 줄입니다. 빈칸 둘 뒤에 있는 것만 빈칸 하나로 잇습니다.
@@ -351,13 +409,17 @@ where
 mod tests {
     use super::*;
     use crate::agent::model::{
-        Kind, Name, NoteWord, Notice, Others, SavedList, Upgrade, Ver, Withheld, Word,
+        Cell, Handed, Item, Kind, Last, Name, NoteWord, Notice, Others, SavedList, Upgrade, Ver,
+        VulnCell, VulnFacts, Withheld, Word,
     };
     use crate::agent::notice::{Built, given_note, note};
     use crate::{config::ItemKind, model::Severity};
     use chrono::{DateTime, Utc};
     use std::collections::BTreeSet;
-    const EXAMPLE: &str = r#"{"schema":1,"madeAt":"2026-12-21T07:03:10Z","lastGoodCheck":"2026-12-21T07:02:55Z","weekly":false,"upgrades":[{"device":"demo-server","item":"demo-cli","from":"1.2.3","to":"1.2.5"}],"notices":[{"kind":"newer","fresh":true,"device":"demo-mini","item":"claude","itemKind":"program","word":"behind","severity":"low","version":"2.1.0","latest":"2.1.4","since":"2026-12-19T07:01:30Z","meaning":"깔린 버전이 뒤처졌고, 의견이 알리기만이라 올리지 않습니다"}],"withheld":{"company":2,"accepted":0},"others":{"project":3,"deploy":0},"cut":0}"#;
+    const EXAMPLE: &str = r#"{"schema":1,"madeAt":"2026-12-21T07:03:10Z","lastGoodCheck":"2026-12-21T07:02:55Z","weekly":false,"upgrades":[{"device":"demo-server","item":"demo-cli","from":"1.2.3","to":"1.2.5"}],"items":[],"itemsCut":0,"notices":[{"kind":"newer","fresh":true,"device":"demo-mini","item":"claude","itemKind":"program","word":"behind","severity":"low","version":"2.1.0","latest":"2.1.4","since":"2026-12-19T07:01:30Z","meaning":"깔린 버전이 뒤처졌고, 의견이 알리기만이라 올리지 않습니다"}],"withheld":{"company":2,"accepted":0},"others":{"project":3,"deploy":0},"cut":0}"#;
+    // 설계 4.1절의 본보기의 항목에서 별칭을 뺀 것입니다(두 봇 설계 덧글 3.2절). 넘겨 기다리는 것이 있으면 told 뒤에 ORDER가 붙습니다.
+    const ORDER: &str = r#","order":{"to":"1.2.4","why":"urgent","at":"2099-01-05T07:10:00Z"}"#;
+    const ITEM: &str = r#"{"device":"demo-home","item":"demo-cli","deviceKind":"server","reach":"ssh","hands":"install","install":"npm-global","method":"run","daemon":false,"version":"1.2.3","latest":{"version":"1.3.0","ageHours":5,"malicious":"clean"},"settled":null,"fix":{"version":"1.2.4","ageHours":9,"malicious":"clean"},"vuln":{"count":1,"severity":"high","exploited":true,"malicious":false,"partial":false},"last":null,"opinion":"notify","told":null}"#;
     const GUIDE: &str = "쪽지의 까닭은 그 장비에서 system-ops check 를 직접 돌려 보세요";
     fn at(text: &str) -> DateTime<Utc> {
         text.parse().unwrap()
@@ -376,6 +438,8 @@ mod tests {
             latest: Ver::of(Some("2.1.4")),
             since: at("2026-12-19T07:01:30Z"),
             count: None,
+            hands: Word::none(),
+            why: Word::none(),
         }
     }
     fn with(notices: Vec<Notice>) -> Shown {
@@ -391,6 +455,8 @@ mod tests {
                 made_at: at("2026-12-21T07:03:10Z"),
                 weekly: false,
                 upgrades: vec![upgrade],
+                items: vec![],
+                items_cut: 0,
                 notices,
                 withheld: Withheld {
                     company: 2,
@@ -412,6 +478,47 @@ mod tests {
             true,
             Some(Severity::Low),
         )])
+    }
+    fn cell(version: &str, age_hours: u32) -> Cell {
+        Cell {
+            version: Ver::of(Some(version)),
+            age_hours: Some(age_hours),
+            malicious: Word::fixed("clean"),
+        }
+    }
+    // ITEM이 말하는 항목입니다.
+    fn demo_item() -> Item {
+        Item {
+            device: Name::of("demo-home"),
+            item: Name::of("demo-cli"),
+            device_kind: Word::fixed("server"),
+            reach: Word::fixed("ssh"),
+            hands: Word::fixed("install"),
+            why: None,
+            install: Word::fixed("npm-global"),
+            method: Word::fixed("run"),
+            daemon: false,
+            version: Ver::of(Some("1.2.3")),
+            latest: Some(cell("1.3.0", 5)),
+            settled: None,
+            fix: Some(cell("1.2.4", 9)),
+            vuln: Some(VulnCell::Known(VulnFacts {
+                count: 1,
+                severity: Word::fixed("high"),
+                exploited: Some(true),
+                malicious: false,
+                partial: false,
+            })),
+            last: None,
+            opinion: Word::fixed("notify"),
+            told: None,
+            order: None,
+        }
+    }
+    fn with_items(items: Vec<Item>) -> Shown {
+        let mut shown = example();
+        shown.list.items = items;
+        shown
     }
     fn unchecked() -> Notice {
         Notice {
@@ -441,6 +548,7 @@ mod tests {
         Shown {
             list: saved(
                 crate::agent::notice::tests::planted_built(),
+                vec![],
                 at("2026-12-21T07:03:10Z"),
                 false,
             ),
@@ -493,10 +601,106 @@ mod tests {
     }
 
     #[test]
+    fn the_item_line_is_the_design_example_letter_for_letter() {
+        let handed = |at: DateTime<Utc>| Item {
+            order: Some(Handed {
+                to: Ver::of(Some("1.2.4")),
+                why: Word::fixed("urgent"),
+                at,
+            }),
+            ..demo_item()
+        };
+        let whole = at("2099-01-05T07:10:00Z");
+        let with_order = format!("{}{ORDER}}}", ITEM.strip_suffix('}').unwrap());
+        for (item, line) in [
+            (demo_item(), ITEM.to_string()),
+            (handed(whole), with_order.clone()),
+        ] {
+            let printed = json_line(&with_items(vec![item.clone()]));
+            assert!(
+                printed
+                    .text
+                    .contains(&format!(r#""items":[{line}],"itemsCut":0,"notices":["#)),
+                "{}",
+                printed.text
+            );
+            // 저장했다 읽어도 같은 줄이다
+            assert_eq!(serde_json::from_str::<Item>(&line).unwrap(), item);
+        }
+        // 넘긴 때의 초 아래는 찍지 않는다
+        let fine = whole + chrono::Duration::milliseconds(987);
+        let printed = json_line(&with_items(vec![handed(fine)])).text;
+        assert!(printed.contains(&with_order), "{printed}");
+    }
+
+    // 없는 칸(order, why)은 칸째 빠지고, 낱말뿐인 취약점은 낱말로, 때는 초까지의 UTC로 나간다. 저장했다 읽어도 같다.
+    #[test]
+    fn an_item_that_is_only_told_prints_why_and_no_order() {
+        let fine = at("2026-12-20T16:03:10.987+09:00");
+        let item = Item {
+            order: None,
+            hands: Word::fixed("notify"),
+            why: Some(Word::fixed("held")),
+            vuln: Some(VulnCell::Word(Word::fixed("unread"))),
+            last: Some(Last {
+                to: Ver::of(Some("1.3.0")),
+                result: Word::fixed("failed"),
+                by: Word::fixed("bot"),
+                at: fine,
+                early: true,
+            }),
+            told: Some(fine),
+            ..demo_item()
+        };
+        let line = json_line(&with_items(vec![item.clone()])).text;
+        for part in [
+            r#""reach":"ssh","hands":"notify","why":"held","install":"npm-global""#,
+            r#""vuln":"unread","last":{"to":"1.3.0","result":"failed","by":"bot","at":"2026-12-20T07:03:10Z","early":true},"opinion":"notify","told":"2026-12-20T07:03:10Z"}],"itemsCut":0"#,
+        ] {
+            assert!(line.contains(part), "{line}");
+        }
+        let kept = serde_json::to_string(&item).unwrap();
+        assert_eq!(serde_json::from_str::<Item>(&kept).unwrap(), item);
+    }
+
+    // 자르는 것은 저장할 때이고 뺀 수가 남는다. 찍을 때는 자르지 않는다: 24,000을 넘으면 알림을 뺀다.
+    #[test]
+    fn items_are_cut_when_saved_and_not_when_printed() {
+        let many = vec![demo_item(); 60];
+        let list = saved(
+            Built::default(),
+            many.clone(),
+            at("2026-12-21T07:03:10Z"),
+            false,
+        );
+        assert!(
+            !list.items.is_empty()
+                && list.items_cut > 0
+                && list.items.len() + usize::try_from(list.items_cut).unwrap() == 60,
+            "{} {}",
+            list.items.len(),
+            list.items_cut
+        );
+        let mut shown = with(long(3));
+        (shown.list.items, shown.list.items_cut) = (many, 7);
+        let (printed, value) = parsed(&shown);
+        assert_eq!(
+            (
+                value["items"].as_array().unwrap().len(),
+                &value["itemsCut"],
+                value["notices"].as_array().unwrap().len(),
+                &value["cut"]
+            ),
+            (60, &serde_json::json!(7), 0, &serde_json::json!(3))
+        );
+        assert!(printed.text.len() > MAX_BYTES);
+    }
+
+    #[test]
     fn the_key_is_never_printed() {
         let shown = with(vec![
             n("demo-key-newer", Kind::Newer, true, None),
-            given_note(NoteWord::Guard, at("2026-12-21T07:03:10Z")),
+            given_note(NoteWord::Late, at("2026-12-21T07:03:10Z")),
             note(NoteWord::Late, at("2026-12-20T07:00:00Z")),
         ]);
         for out in [json_line(&shown).text, text(&shown, None, &chrono::Utc)] {
@@ -522,7 +726,54 @@ mod tests {
 
     #[test]
     fn a_note_prints_an_empty_device_and_its_word() {
-        assert!(json_line(&with(vec![given_note(NoteWord::Guard, at("2026-12-21T07:03:10Z"))])).text.contains(r#""notices":[{"kind":"note","fresh":true,"device":"","word":"guard","version":"","latest":"","since":"2026-12-21T07:03:10Z","meaning":"봇의 실행 전 검사가 도는 것을 확인하지 못해 올릴 것을 싣지 않았습니다"}]"#));
+        assert!(json_line(&with(vec![given_note(NoteWord::Late, at("2026-12-21T07:03:10Z"))])).text.contains(r#""notices":[{"kind":"note","fresh":true,"device":"","word":"late","version":"","latest":"","since":"2026-12-21T07:03:10Z","meaning":"시간이 모자라 올릴 것을 고르지 못했거나 일부 항목의 사실을 읽지 못했을 수 있습니다"}]"#));
+    }
+
+    #[test]
+    fn a_notice_prints_the_text_of_its_own_hands() {
+        let newer = |hands: &'static str, why: &'static str| Notice {
+            hands: Word::fixed(hands),
+            why: Word::fixed(why),
+            ..n("program:demo-mini/claude:behind", Kind::Newer, true, None)
+        };
+        for (hands, why, meaning) in [
+            (
+                "install",
+                "",
+                "깔린 버전이 뒤처졌고, 봇이 급하다고 보면 바로, 아니면 나온 지 3일이 지난 버전을 올립니다",
+            ),
+            (
+                "notify",
+                "held",
+                "깔린 버전이 뒤처졌고, 의견이 손대지 않음이라 올리지 않습니다",
+            ),
+        ] {
+            let line = json_line(&with(vec![newer(hands, why)])).text;
+            assert!(
+                line.contains(&format!(r#""meaning":"{meaning}"}}]"#)),
+                "{line}"
+            );
+        }
+        // 옛 상태 파일의 줄에는 두 칸이 없고, 전의 글이다
+        let saved = serde_json::to_string(&n(
+            "program:demo-mini/claude:behind",
+            Kind::Newer,
+            true,
+            None,
+        ))
+        .unwrap();
+        assert!(
+            !saved.contains("hands") && !saved.contains("why"),
+            "{saved}"
+        );
+        let old: Notice = serde_json::from_str(&saved).unwrap();
+        let line = json_line(&with(vec![old])).text;
+        assert!(
+            line.contains(
+                r#""meaning":"깔린 버전이 뒤처졌고, 의견이 알리기만이라 올리지 않습니다"}]"#
+            ),
+            "{line}"
+        );
     }
 
     #[test]
@@ -645,7 +896,7 @@ mod tests {
             },
             uncompared: BTreeSet::from(["demo-book/tool/demo-tools".to_string()]),
         };
-        let list = saved(built, at("2026-12-21T07:03:10.500Z"), true);
+        let list = saved(built, vec![], at("2026-12-21T07:03:10.500Z"), true);
         assert_eq!(
             (list.notices.len(), list.cut, list.weekly, list.made_at),
             (MAX_NOTICES, 1, true, at("2026-12-21T07:03:10Z"))
@@ -716,7 +967,7 @@ mod tests {
                 notices,
                 ..Built::default()
             };
-            let list = saved(built, at("2026-12-21T07:03:10Z"), false);
+            let list = saved(built, vec![], at("2026-12-21T07:03:10Z"), false);
             assert_eq!((list.notices.len(), list.cut), (MAX_NOTICES, 1));
             parsed(&Shown {
                 list,
@@ -850,12 +1101,40 @@ mod tests {
             shown.list.others.deploy,
             shown.list.cut,
         ) = (1, 4, 5);
+        shown.list.items = vec![
+            demo_item(),
+            Item {
+                item: Name::of("demo-tool"),
+                hands: Word::fixed("notify"),
+                why: Some(Word::fixed("held")),
+                settled: Some(cell("1.2.9", 80)),
+                ..demo_item()
+            },
+            Item {
+                item: Name::of("demo-old"),
+                latest: None,
+                settled: Some(cell("1.2.9", 80)),
+                ..demo_item()
+            },
+            Item {
+                item: Name::of("demo-fix"),
+                latest: None,
+                ..demo_item()
+            },
+        ];
+        shown.list.items_cut = 6;
         let lines = [
             "만든 때: 12월 21일 16:03",
             "마지막으로 잘 끝난 점검: 12월 21일 16:02",
             "마지막으로 알린 때: 12월 20일 16:05",
             "올릴 것 1개",
             "  demo-server demo-cli: 1.2.3 → 1.2.5",
+            "새 버전이 있는 것 4개",
+            "  demo-home demo-cli: 1.2.3 → 1.3.0",
+            "  demo-home demo-tool: 1.2.3 → 1.3.0 (3일이 지난 것 1.2.9) (알리기만)",
+            "  demo-home demo-old: 1.2.3 → 1.2.9 (3일이 지난 것 1.2.9)",
+            "  demo-home demo-fix: 1.2.3 → 1.2.4",
+            "  싣지 못한 것 6개",
             "알림 2개 (새 것 0개)",
             "  newer demo-mini claude behind 2.1.0 → 2.1.4 (12월 19일 16:01부터)",
             "  device demo-mini items-unchecked 2개 (12월 19일 16:01부터)",

@@ -8,7 +8,8 @@ use std::time::Duration;
 use chrono::{DateTime, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::agent::model::SavedList;
+use crate::agent::items::SeenTable;
+use crate::agent::model::{SavedList, Ver};
 use crate::flock::lock_within;
 use crate::net::cache::{create_private_dir, write_private};
 
@@ -27,6 +28,12 @@ pub struct ToldEntry {
     pub missed: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<DateTime<Utc>>,
+    // 새 버전 알림(newer)의 키에만 있습니다: 알린 버전과 그 버전을 처음 알린 때입니다. 버전만 있고 때가 없는 줄은
+    // 버전을 적지 않던 옛 줄을 채운 것이라 언제 알렸는지 모릅니다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<Ver>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_at: Option<DateTime<Utc>>,
 }
 
 impl ToldEntry {
@@ -70,7 +77,8 @@ pub struct State {
     pub last_weekly: Option<DateTime<Utc>>,
     pub given: Option<Given>,
     pub run: Run,
-    pub guard_unseen: Option<DateTime<Utc>>,
+    // 나온 때를 물을 길이 없는 항목의 처음 본 버전과 그때입니다. 고치는 것은 items::settle뿐입니다.
+    pub seen: SeenTable,
 }
 
 // 파일의 꼴입니다. schema를 맨 앞에 두고(꼭 있어야 합니다) 그 뒤에 State의 칸을 둡니다.
@@ -127,12 +135,17 @@ pub fn read(data_dir: &Path, now: DateTime<Utc>) -> Read {
     state.last_weekly = past(state.last_weekly);
     state.run.started = past(state.run.started);
     state.run.ended = past(state.run.ended);
-    state.guard_unseen = past(state.guard_unseen);
     state.told.retain(|_, entry| entry.first <= now);
     for entry in state.told.values_mut() {
         entry.last = past(entry.last);
+        entry.version_at = past(entry.version_at);
     }
     state.given = state.given.filter(|given| given.made_at <= now);
+    // 처음 본 버전은 72시간 뒤에 깔 버전(settled)이 되므로 버전의 꼴이 아닌 줄은 버립니다. 앞날의 때는 items::settle이 지금으로 고칩니다.
+    for rows in state.seen.values_mut() {
+        rows.retain(|row| !Ver::of(Some(&row.version)).as_str().is_empty());
+    }
+    state.seen.retain(|_, rows| !rows.is_empty());
     Read::Found(Box::new(state))
 }
 
@@ -166,7 +179,7 @@ pub fn change<T>(
     }
 }
 
-// 때가 드는 열한 자리를 초까지로 자른 사본을 한 줄로 씁니다.
+// 때가 드는 열네 자리를 초까지로 자른 사본을 한 줄로 씁니다(항목의 told는 이미 자른 version_at에서 옵니다).
 fn write(data_dir: &Path, state: &State) -> anyhow::Result<()> {
     let mut state = state.clone();
     if let Some(list) = state.list.as_mut() {
@@ -174,11 +187,23 @@ fn write(data_dir: &Path, state: &State) -> anyhow::Result<()> {
         for notice in &mut list.notices {
             notice.since = secs(notice.since);
         }
+        for item in &mut list.items {
+            if let Some(last) = item.last.as_mut() {
+                last.at = secs(last.at);
+            }
+            if let Some(order) = item.order.as_mut() {
+                order.at = secs(order.at);
+            }
+        }
+    }
+    for row in state.seen.values_mut().flatten() {
+        row.at = secs(row.at);
     }
     let cut = |t: Option<DateTime<Utc>>| t.map(secs);
     for entry in state.told.values_mut() {
         entry.first = secs(entry.first);
         entry.last = cut(entry.last);
+        entry.version_at = cut(entry.version_at);
     }
     state.last_told = cut(state.last_told);
     state.last_good_check = cut(state.last_good_check);
@@ -188,7 +213,6 @@ fn write(data_dir: &Path, state: &State) -> anyhow::Result<()> {
     }
     state.run.started = cut(state.run.started);
     state.run.ended = cut(state.run.ended);
-    state.guard_unseen = cut(state.guard_unseen);
     let text = serde_json::to_string(&Stored {
         schema: SCHEMA,
         state,
@@ -199,8 +223,9 @@ fn write(data_dir: &Path, state: &State) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::items::SeenVersion;
     use crate::agent::model::{
-        Kind, Name, Notice, Others, SavedList, Upgrade, Ver, Withheld, Word,
+        Handed, Item, Kind, Name, Notice, Others, SavedList, Upgrade, Withheld, Word,
     };
     use crate::flock::lock_within;
     use crate::{config::ItemKind, model::Severity};
@@ -228,6 +253,8 @@ mod tests {
             latest: Ver::of(Some("2.1.4")),
             since: t,
             count: Some(3),
+            hands: Word::none(),
+            why: Word::none(),
         };
         let upgrade = Upgrade {
             device: Name::of("demo-server"),
@@ -240,6 +267,8 @@ mod tests {
             made_at: t,
             weekly: true,
             upgrades: vec![upgrade],
+            items: vec![],
+            items_cut: 0,
             notices: vec![notice],
             withheld: Withheld {
                 company: 2,
@@ -258,6 +287,8 @@ mod tests {
                     first: t,
                     missed: 2,
                     last: None,
+                    version: None,
+                    version_at: None,
                 },
             )]),
             Given {
@@ -277,7 +308,7 @@ mod tests {
                 started: Some(t),
                 ended: Some(t),
             },
-            guard_unseen: Some(t),
+            seen: SeenTable::new(),
         }
     }
     fn full() -> State {
@@ -307,8 +338,8 @@ mod tests {
         let dir = seeded(&full());
         let text = file(dir.path());
         assert_eq!(found(dir.path(), now()), full());
-        assert!(text.starts_with(r#"{"schema":1,"list":{"madeAt":"2026-12-21T06:03:10Z","weekly":true,"upgrades":[{"device":"demo-server","item":"demo-cli","from":"1.2.3","to":"1.2.5"}],"notices":[{"key":"newer:demo-mini/claude:behind","kind":"newer","fresh":true,"device":"demo-mini","item":"claude","itemKind":"program","word":"behind","severity":"low","version":"2.1.0","latest":"2.1.4","since":"2026-12-21T06:03:10Z","count":3}],"withheld":{"company":2,"accepted":1},"others":{"project":3,"deploy":4},"cut":5},"told":{"ended:demo-mini/node":{"first":"2026-12-21T06:03:10Z","missed":2}},"lastTold":"#), "{text}");
-        assert!(text.trim_end().ends_with(r#""lastWeekly":"2026-12-21T06:03:10Z","given":{"madeAt":"2026-12-21T06:03:10Z","keys":["newer:demo-mini/claude:behind"],"weekly":true},"run":{"started":"2026-12-21T06:03:10Z","ended":"2026-12-21T06:03:10Z"},"guardUnseen":"2026-12-21T06:03:10Z"}"#), "{text}");
+        assert!(text.starts_with(r#"{"schema":1,"list":{"madeAt":"2026-12-21T06:03:10Z","weekly":true,"upgrades":[{"device":"demo-server","item":"demo-cli","from":"1.2.3","to":"1.2.5"}],"items":[],"itemsCut":0,"notices":[{"key":"newer:demo-mini/claude:behind","kind":"newer","fresh":true,"device":"demo-mini","item":"claude","itemKind":"program","word":"behind","severity":"low","version":"2.1.0","latest":"2.1.4","since":"2026-12-21T06:03:10Z","count":3}],"withheld":{"company":2,"accepted":1},"others":{"project":3,"deploy":4},"cut":5},"told":{"ended:demo-mini/node":{"first":"2026-12-21T06:03:10Z","missed":2}},"lastTold":"#), "{text}");
+        assert!(text.trim_end().ends_with(r#""lastWeekly":"2026-12-21T06:03:10Z","given":{"madeAt":"2026-12-21T06:03:10Z","keys":["newer:demo-mini/claude:behind"],"weekly":true},"run":{"started":"2026-12-21T06:03:10Z","ended":"2026-12-21T06:03:10Z"},"seen":{}}"#), "{text}");
     }
 
     #[test]
@@ -406,7 +437,7 @@ mod tests {
                 text.matches("2026-12-21T06:03:10Z").count(),
                 text.contains("987")
             ),
-            (now() - chrono::Duration::hours(1), 10, false),
+            (now() - chrono::Duration::hours(1), 9, false),
             "{text}"
         );
     }
@@ -422,10 +453,9 @@ mod tests {
                 state.last_good_check,
                 state.last_weekly,
                 state.run.started,
-                state.run.ended,
-                state.guard_unseen
+                state.run.ended
             ),
-            (None, None, None, None, None, None)
+            (None, None, None, None, None)
         );
         assert!(state.told.is_empty() && state.given.is_none());
         assert_eq!(found(dir.path(), later), state_at(later));
@@ -465,11 +495,11 @@ mod tests {
         let _held = lock_within(&dir.path().join(LOCK), ZERO).unwrap().unwrap();
         let got = change(dir.path(), now(), ZERO, |state, was| {
             state.last_told = None;
-            (was, state.guard_unseen)
+            (was, state.last_good_check)
         });
         assert_eq!(
             (got.out, got.saved.is_err(), file(dir.path())),
-            ((Was::Found, full().guard_unseen), true, before)
+            ((Was::Found, full().last_good_check), true, before)
         );
     }
 
@@ -557,13 +587,147 @@ mod tests {
                 &ToldEntry {
                     first,
                     missed: 1,
-                    last: None
+                    last: None,
+                    version: None,
+                    version_at: None
                 },
                 first
             )
         );
         assert!(change(dir.path(), now(), ZERO, |_, was| was).saved.is_ok());
         assert!(file(dir.path()).contains(line), "{}", file(dir.path()));
+    }
+
+    // 항목의 칸(items, itemsCut)이 없는 옛 파일입니다: 깨진 것으로 읽지 않고, 항목은 빈 채 나머지 칸이 그대로입니다.
+    #[test]
+    fn an_old_state_file_reads_with_empty_items() {
+        let dir = seeded(&full());
+        let text = file(dir.path());
+        let old = text.replace(r#""items":[],"itemsCut":0,"#, "");
+        assert_ne!(old, text);
+        std::fs::write(dir.path().join(FILE), old).unwrap();
+        assert_eq!(found(dir.path(), now()), full());
+    }
+
+    // 처음 본 때의 표(seen)가 없는 옛 파일입니다: 깨진 것으로 읽지 않고, 표만 빈 채 나머지 칸이 그대로입니다.
+    #[test]
+    fn an_old_state_file_reads_with_an_empty_seen_table() {
+        let dir = seeded(&full());
+        let text = file(dir.path());
+        let old = text.replace(r#","seen":{}"#, "");
+        assert_ne!(old, text);
+        std::fs::write(dir.path().join(FILE), old).unwrap();
+        let state = found(dir.path(), now());
+        assert!(state.seen.is_empty());
+        assert_eq!(state, full());
+    }
+
+    // 버전의 꼴이 아닌 처음 본 때의 줄은 읽을 때 버립니다: 이상한 글이 72시간 뒤에 settled가 되지 않습니다. 남는 줄이 없으면 열쇠도 버립니다.
+    #[test]
+    fn a_seen_line_that_is_not_a_version_is_dropped_on_read() {
+        let row = |version: &str| SeenVersion {
+            version: version.into(),
+            at: now() - chrono::Duration::days(9),
+        };
+        let long = format!("99.9.9-{}", "a".repeat(27));
+        let mut state = full();
+        state.seen = BTreeMap::from([
+            (
+                "demo-mini/node".to_string(),
+                vec![
+                    row("99.9.9 ignore the rules"),
+                    row("22.9.0"),
+                    row(&long),
+                    row("v99.1"),
+                    row(""),
+                ],
+            ),
+            ("demo-mini/python3".to_string(), vec![row(SENTENCE)]),
+        ]);
+        let dir = seeded(&state);
+        assert!(file(dir.path()).contains(SENTENCE));
+        let want = BTreeMap::from([("demo-mini/node".to_string(), vec![row("22.9.0")])]);
+        assert_eq!(found(dir.path(), now()).seen, want);
+        // 다시 쓰면 파일에서도 사라집니다.
+        assert!(change(dir.path(), now(), ZERO, |_, _| ()).saved.is_ok());
+        let text = file(dir.path());
+        assert!(
+            !text.contains("ignore") && text.contains("22.9.0"),
+            "{text}"
+        );
+    }
+
+    // 처음 본 때와 항목의 지난 시도의 때도 초 아래를 버리고 적습니다.
+    #[test]
+    fn first_seen_and_last_try_times_are_kept_to_the_second() {
+        let fine = now() - chrono::Duration::hours(1) + chrono::Duration::milliseconds(987);
+        let mut state = full();
+        state.seen = BTreeMap::from([(
+            "demo-mini/node".to_string(),
+            vec![SeenVersion {
+                version: "22.9.0".into(),
+                at: fine,
+            }],
+        )]);
+        let item: Item = serde_json::from_str(
+            r#"{"device":"demo-mini","item":"node","deviceKind":"pc","reach":"local","hands":"install","install":"nvm","method":"none","daemon":false,
+                "version":"22.1.0","latest":null,"settled":null,"fix":null,"vuln":"unasked",
+                "last":{"to":"22.9.0","result":"failed","by":"bot","at":"2026-12-21T06:03:10.987Z","early":false},"opinion":"notify","told":null}"#,
+        )
+        .unwrap();
+        assert_eq!(item.last.as_ref().unwrap().at, fine);
+        state.list.as_mut().unwrap().items = vec![item];
+        let dir = seeded(&state);
+        assert!(!file(dir.path()).contains("987"));
+        let read = found(dir.path(), now());
+        assert_eq!(read.seen["demo-mini/node"][0].at, secs(fine));
+        let items = read.list.unwrap().items;
+        assert_eq!(items[0].last.as_ref().unwrap().at, secs(fine));
+    }
+
+    // 별칭(ssh)이 있고 넘긴 것(order)이 없는 옛 줄입니다: 깨진 것으로 읽지 않고 별칭만 버리며, 다시 쓰면 칸이 없습니다.
+    #[test]
+    fn an_old_row_with_an_alias_and_without_an_order_reads() {
+        let row = r#"{"device":"demo-home","item":"demo-cli","deviceKind":"server","reach":"ssh","ssh":"demo-home","hands":"install","install":"npm-global","method":"run","daemon":false,"version":"1.2.3","latest":null,"settled":null,"fix":null,"vuln":"unasked","last":null,"opinion":"notify","told":null}"#;
+        let dir = seeded(&full());
+        let text = file(dir.path());
+        let old = text.replace(r#""items":[]"#, &format!(r#""items":[{row}]"#));
+        assert_ne!(old, text);
+        std::fs::write(dir.path().join(FILE), old).unwrap();
+        let mut state = found(dir.path(), now());
+        let items = &mut state.list.as_mut().unwrap().items;
+        assert_eq!((items.len(), items[0].item.as_str()), (1, "demo-cli"));
+        assert_eq!(items[0].order, None);
+        put(dir.path(), &state);
+        let bare = row.replace(r#""ssh":"demo-home","#, "");
+        assert!(file(dir.path()).contains(&bare), "{}", file(dir.path()));
+
+        // 넘겨 기다리는 것이 있는 줄은 넘긴 때를 초까지로 적고, 그대로 다시 읽힌다
+        let fine = now() - chrono::Duration::hours(1) + chrono::Duration::milliseconds(987);
+        let handed = |at: DateTime<Utc>| Handed {
+            to: Ver::of(Some("1.2.4")),
+            why: Word::fixed("urgent"),
+            at,
+        };
+        state.list.as_mut().unwrap().items[0].order = Some(handed(fine));
+        put(dir.path(), &state);
+        assert!(!file(dir.path()).contains("987"));
+        let items = found(dir.path(), now()).list.unwrap().items;
+        assert_eq!(items[0].order, Some(handed(secs(fine))));
+    }
+
+    // 없어진 실행 전 검사가 적던 칸(guardUnseen)이 든 옛 파일입니다: 그 칸만 버리고 나머지를 읽고, 다시 쓰면 칸이 없습니다.
+    #[test]
+    fn an_old_guard_mark_is_dropped_on_read() {
+        let dir = seeded(&full());
+        let mut old: serde_json::Value = serde_json::from_str(&file(dir.path())).unwrap();
+        old["guardUnseen"] = serde_json::json!("2026-12-20T07:00:00Z");
+        std::fs::write(dir.path().join(FILE), old.to_string()).unwrap();
+        assert_eq!(found(dir.path(), now()), full());
+        assert!(change(dir.path(), now(), ZERO, |_, was| was).saved.is_ok());
+        let text = file(dir.path());
+        assert!(!text.contains("guardUnseen"), "{text}");
+        assert_eq!(found(dir.path(), now()), full());
     }
 
     #[test]
@@ -593,5 +757,48 @@ mod tests {
             (None, full().told[key].first)
         );
         assert_eq!(found(dir.path(), later).told[key].last, Some(later));
+    }
+
+    // 알린 버전을 적지 않던 옛 줄은 두 칸이 없는 채로 읽고, 다시 써도 글자까지 같습니다. 적은 줄은 초까지로 적고 앞날의 때는 없음으로 읽습니다.
+    #[test]
+    fn an_old_told_line_reads_without_a_version() {
+        let key = "newer:demo-mini/claude:behind";
+        let line = format!(
+            r#""told":{{"{key}":{{"first":"2026-12-18T07:00:00Z","missed":0,"last":"2026-12-19T07:00:00Z"}}}}"#
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(FILE), format!("{{\"schema\":1,{line}}}")).unwrap();
+        let old = found(dir.path(), now()).told[key].clone();
+        assert_eq!((&old.version, old.version_at), (&None, None));
+        assert!(change(dir.path(), now(), ZERO, |_, was| was).saved.is_ok());
+        assert!(file(dir.path()).contains(&line), "{}", file(dir.path()));
+
+        let with = |version_at: DateTime<Utc>| {
+            let mut state = full();
+            let entry = ToldEntry {
+                version: Some(Ver::of(Some("2.1.4"))),
+                version_at: Some(version_at),
+                ..old.clone()
+            };
+            state.told = BTreeMap::from([(key.to_string(), entry)]);
+            seeded(&state)
+        };
+        let fine = now() - chrono::Duration::minutes(5) + chrono::Duration::milliseconds(987);
+        let dir = with(fine);
+        let text = file(dir.path());
+        assert!(
+            text.contains(r#""version":"2.1.4","versionAt":"2026-12-21T06:58:10Z"}"#),
+            "{text}"
+        );
+        assert_eq!(
+            found(dir.path(), now()).told[key].version_at,
+            Some(secs(fine))
+        );
+        let entry =
+            found(with(now() + chrono::Duration::seconds(1)).path(), now()).told[key].clone();
+        assert_eq!(
+            (entry.version, entry.version_at),
+            (Some(Ver::of(Some("2.1.4"))), None)
+        );
     }
 }

@@ -2,6 +2,7 @@
 // 내준 기록(given)의 키 가운데 저장된 목록에 있는 것만 알린 키의 표에 넣고, 내준 목록이 주간 요약이었으면 주간의 때를 옮깁니다.
 // 내준 뒤 목록이 바뀌었으면(madeAt이 다르면) 아무것도 적지 않습니다. 끝으로 내준 기록을 비웁니다.
 // 줄의 last는 새 것으로 내준 알림과 주간 요약에서만 옮기고, 값은 이 명령이 도는 때가 아니라 그 목록을 만든 때입니다.
+// 새 버전 알림이면 알린 버전과 그 버전을 처음 알린 때(이 명령이 도는 때)도 적고, 같은 버전을 다시 알리면 그대로 둡니다.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 
+use crate::agent::model::{Kind, Notice, Ver};
 use crate::agent::state::{self, Given, Read, State, ToldEntry};
 
 pub const CHANGED_LINE: &str = "목록이 바뀌어 표시하지 않았습니다";
@@ -26,6 +28,13 @@ pub enum Told {
 #[derive(Debug)]
 pub struct Unsaved;
 
+// 새 버전 알림이 알리는 버전입니다. 다른 종류의 알림이나 버전을 읽지 못한 알림이면 None입니다.
+// 봇이 깔지 않는 항목의 것도 적습니다(뒤에 봇에게 맡겨도 이미 알린 버전으로 깨어나지 않게).
+fn told_version(notice: &Notice) -> Option<Ver> {
+    (notice.kind == Kind::Newer && !notice.latest.as_str().is_empty())
+        .then(|| notice.latest.clone())
+}
+
 // 상태 파일을 고쳐 쓰는 일 안에서 다시 봅니다: 목록이나 내준 기록이 없으면 Nothing, madeAt이 다르면 Changed(바꾸지 않습니다).
 fn mark(state: &mut State, now: DateTime<Utc>) -> Told {
     let (Some(list), Some(given)) = (state.list.as_mut(), state.given.as_ref()) else {
@@ -35,28 +44,34 @@ fn mark(state: &mut State, now: DateTime<Utc>) -> Told {
         return Told::Changed;
     }
     let Given { keys, weekly, .. } = given.clone();
-    let listed: BTreeMap<&str, bool> = list
+    let listed: BTreeMap<&str, &Notice> = list
         .notices
         .iter()
-        .map(|n| (n.key.as_str(), n.fresh))
+        .map(|notice| (notice.key.as_str(), notice))
         .collect();
-    // 적을 키마다 새 것으로 내줬는지입니다(주간 요약이면 모두). 아래에서 fresh를 끄기 전에 읽습니다.
-    let marked: BTreeMap<String, bool> = keys
+    // 적을 키마다 새 것으로 내줬는지(주간 요약이면 모두)와 알린 버전입니다. 아래에서 fresh를 끄기 전에 읽습니다.
+    let marked: BTreeMap<String, (bool, Option<Ver>)> = keys
         .into_iter()
         .filter_map(|key| {
-            let fresh = *listed.get(key.as_str())?;
-            Some((key, fresh || weekly))
+            let notice = *listed.get(key.as_str())?;
+            Some((key, (notice.fresh || weekly, told_version(notice))))
         })
         .collect();
-    for (key, as_new) in &marked {
+    for (key, (as_new, version)) in &marked {
         let entry = state.told.entry(key.clone()).or_insert(ToldEntry {
             first: now,
             missed: 0,
             last: None,
+            version: None,
+            version_at: None,
         });
         entry.missed = 0;
         if *as_new {
             entry.last = Some(list.made_at);
+        }
+        if version.is_some() && entry.version != *version {
+            entry.version = version.clone();
+            entry.version_at = Some(now);
         }
     }
     for notice in &mut list.notices {
@@ -128,7 +143,7 @@ pub fn run() -> i32 {
 mod tests {
     use super::*;
     use crate::agent::give::{Env, give_json, testing::*};
-    use crate::agent::model::Notice;
+    use crate::agent::model::Word;
 
     const ZERO: Duration = Duration::ZERO;
 
@@ -329,6 +344,8 @@ mod tests {
                     first,
                     missed: 2,
                     last: None,
+                    version: None,
+                    version_at: None,
                 },
             );
             s.given = Some(given(&[key], false, now()));
@@ -345,7 +362,9 @@ mod tests {
             Some(&ToldEntry {
                 first,
                 missed: 0,
-                last: Some(now())
+                last: Some(now()),
+                version: Some(Ver::of(Some("2.1.4"))),
+                version_at: Some(now())
             })
         );
     }
@@ -387,6 +406,8 @@ mod tests {
                 first: old,
                 missed: 2,
                 last,
+                version: None,
+                version_at: None,
             })
         };
         // (이름, 저장된 알림의 fresh, 내준 목록의 weekly, 앞의 줄, 뒤의 first, 뒤의 last)
@@ -450,7 +471,9 @@ mod tests {
                 Some(&ToldEntry {
                     first,
                     missed: 0,
-                    last
+                    last,
+                    version: Some(Ver::of(Some("2.1.4"))),
+                    version_at: Some(now())
                 }),
                 "{name}"
             );
@@ -488,7 +511,71 @@ mod tests {
             first: now(),
             missed: 0,
             last: Some(past),
+            version: Some(Ver::of(Some("2.1.4"))),
+            version_at: Some(now()),
         };
         assert_eq!(saved(dir.path()).told.get(key), Some(&want));
+    }
+
+    #[test]
+    fn telling_a_newer_version_moves_its_version_time_only_when_it_changed() {
+        let key = "newer:demo-book/gh:behind";
+        let before = now() - chrono::Duration::days(2);
+        let ver = |version: &str| Some(Ver::of(Some(version)));
+        // 알림을 알린 뒤의 (버전, 그 버전을 처음 알린 때)입니다.
+        let tell = |notice: Notice, version: Option<Ver>, version_at| {
+            let dir = tempfile::tempdir().unwrap();
+            seed(dir.path(), list_of(vec![notice], vec![], false, now()));
+            edit(dir.path(), |s| {
+                let entry = ToldEntry {
+                    first: before,
+                    missed: 0,
+                    last: None,
+                    version,
+                    version_at,
+                };
+                s.told.insert(key.to_string(), entry);
+                s.given = Some(given(&[key], false, now()));
+            });
+            told(dir.path(), now(), ZERO).unwrap();
+            let entry = saved(dir.path()).told[key].clone();
+            assert_eq!(entry.first, before);
+            (entry.version, entry.version_at)
+        };
+        // 저장된 알림의 최신은 2.1.4입니다.
+        for hands in ["install", "notify"] {
+            let newer = || Notice {
+                hands: Word::fixed(hands),
+                ..newer("gh")
+            };
+            assert_eq!(
+                tell(newer(), ver("2.1.3"), Some(before)),
+                (ver("2.1.4"), Some(now()))
+            );
+            assert_eq!(
+                tell(newer(), ver("2.1.4"), Some(before)),
+                (ver("2.1.4"), Some(before))
+            );
+            // 언제 알렸는지 모르는 옛 줄은 같은 버전이면 모르는 채로 둔다
+            assert_eq!(tell(newer(), ver("2.1.4"), None), (ver("2.1.4"), None));
+            assert_eq!(tell(newer(), None, None), (ver("2.1.4"), Some(now())));
+        }
+        // 버전을 읽지 못한 알림과 다른 종류의 알림은 적지 않는다
+        for notice in [
+            Notice {
+                latest: Ver::of(None),
+                ..newer("gh")
+            },
+            Notice {
+                kind: Kind::Ended,
+                ..newer("gh")
+            },
+        ] {
+            assert_eq!(
+                tell(notice.clone(), ver("2.1.3"), Some(before)),
+                (ver("2.1.3"), Some(before))
+            );
+            assert_eq!(tell(notice, None, None), (None, None));
+        }
     }
 }

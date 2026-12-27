@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn no_build_setting_turns_a_panic_into_an_abort() {
-        // 검사의 "실패는 모두 2"와 agent wake의 패닉 기록은 catch_unwind에 기대므로, 패닉을 abort로 바꾸는 설정이 없어야 한다
+        // 조회 봇의 훅(agent guard)의 종료 코드 2와 agent wake의 패닉 기록은 catch_unwind에 기대므로, 패닉을 abort로 바꾸는 설정이 없어야 한다
         assert_eq!(
             [
                 sets_panic("[profile.release]\nopt-level = 3\npanic = \"abort\"\n"),

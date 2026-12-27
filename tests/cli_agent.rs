@@ -1,14 +1,13 @@
 // system-ops agent 의 명령을 진짜 실행 파일로 돌려 보는 시험입니다. 환경은 common::hermetic_env가 줍니다(오프라인, 임시 홈과 설정·데이터 폴더).
 mod common;
 use common::TestEnv;
-use std::path::Path;
 use std::process::{Command, Output};
 
 const ALLOW_JSON: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","permissionDecisionReason":"system-ops 허용 목록의 명령입니다"}}"#;
 const DENY_JSON: &str = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"이 명령은 허용 목록에 없습니다. 다른 방법으로 돌아가지 말고 거절됐다고 알리세요."}}"#;
 const UNEXPECTED: &str = "system-ops가 뜻밖에 끝났습니다\n";
 
-// 시험이 띄우는 실행 파일의 풀어 쓴 경로(허용 글의 <exe>)
+// 시험이 띄우는 실행 파일의 풀어 쓴 경로(지침 글의 <exe>)
 fn exe() -> String {
     let path = std::fs::canonicalize(assert_cmd::cargo::cargo_bin("system-ops"))
         .unwrap()
@@ -20,7 +19,7 @@ fn exe() -> String {
             && path
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c)),
-        "작업 폴더의 경로에 허용 글에 쓸 수 없는 글자가 있습니다: {path}"
+        "작업 폴더의 경로에 지침 글에 쓸 수 없는 글자가 있습니다: {path}"
     );
     path
 }
@@ -140,8 +139,9 @@ fn agent_init_prints_the_two_lines_and_then_says_same() {
         e.path("bot"),
         "다음 걸음은 README의 \"늘 켜 둔 맥에 설치하고 오르카에 연결하기\"입니다\n",
     );
+    let init = ["agent", "init", "--role", "watch", bot.to_str().unwrap()];
     assert_eq!(
-        triple(agent(&e, &["agent", "init", bot.to_str().unwrap()])),
+        triple(agent(&e, &init)),
         (
             Some(0),
             format!("훅 설정을 썼습니다: {}\n{next}", settings.display()),
@@ -149,7 +149,7 @@ fn agent_init_prints_the_two_lines_and_then_says_same() {
         )
     );
     assert_eq!(
-        triple(agent(&e, &["agent", "init", bot.to_str().unwrap()])),
+        triple(agent(&e, &init)),
         (
             Some(0),
             format!("이미 같은 설정이 있습니다: {}\n{next}", settings.display()),
@@ -163,10 +163,7 @@ fn agent_init_prints_the_two_lines_and_then_says_same() {
         written["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
         format!("{exe} agent guard")
     );
-    assert_eq!(
-        std::fs::read_to_string(e.data().join("agent-bot.json")).unwrap(),
-        serde_json::json!({ "dir": settings.parent().unwrap().parent().unwrap() }).to_string()
-    );
+    assert!(!e.data().join("agent-bot.json").exists());
 }
 
 #[test]
@@ -177,8 +174,14 @@ fn agent_init_exits_1_on_different_settings_and_on_a_missing_folder() {
         .join("settings.json");
     std::fs::write(&settings, "{}").unwrap();
     let (bot, none) = (e.path("bot"), e.path("none"));
+    let init = |folder: &std::path::Path| {
+        triple(agent(
+            &e,
+            &["agent", "init", "--role", "watch", folder.to_str().unwrap()],
+        ))
+    };
     assert_eq!(
-        triple(agent(&e, &["agent", "init", bot.to_str().unwrap()])),
+        init(&bot),
         (
             Some(1),
             String::new(),
@@ -189,7 +192,7 @@ fn agent_init_exits_1_on_different_settings_and_on_a_missing_folder() {
         )
     );
     assert_eq!(
-        triple(agent(&e, &["agent", "init", none.to_str().unwrap()])),
+        init(&none),
         (
             Some(1),
             String::new(),
@@ -202,61 +205,56 @@ fn agent_init_exits_1_on_different_settings_and_on_a_missing_folder() {
             && std::fs::read_to_string(&settings).unwrap() == "{}"
     );
     // 봇 폴더를 주지 않으면 clap의 2다
-    assert_eq!(agent(&e, &["agent", "init"]).status.code(), Some(2));
+    assert_eq!(
+        agent(&e, &["agent", "init", "--role", "watch"])
+            .status
+            .code(),
+        Some(2)
+    );
 }
 
+// 역할을 짐작하지 않는다: 적지 않으면 무엇을 적을지 알리고 아무것도 쓰지 않는다.
 #[test]
-fn agent_prompt_and_agent_guard_agree() {
+fn agent_init_without_a_role_exits_2_and_writes_nothing() {
     let e = TestEnv::new();
-    let (code, text, err) = triple(agent(&e, &["agent", "prompt"]));
-    // 지침 글에서 백틱으로 싼 세 명령
-    let commands: Vec<&str> = text.split('`').skip(1).step_by(2).collect();
+    let bot = e.make_dir("bot");
     assert_eq!(
-        (code, err.as_str(), text.lines().count(), commands.len()),
-        (Some(0), "", 24, 3)
+        triple(agent(&e, &["agent", "init", bot.to_str().unwrap()])),
+        (
+            Some(2),
+            String::new(),
+            "오류: 역할을 적으세요: --role watch(조회 봇)나 --role work(처리 봇)\n".to_string()
+        )
     );
-    for command in commands {
-        assert_eq!(
-            guarded(&e, command),
-            (Some(0), format!("{ALLOW_JSON}\n"), String::new()),
-            "{command}"
-        );
-    }
-    assert_eq!(
-        std::fs::read_to_string(e.data().join("agent-guard.log"))
-            .unwrap()
-            .lines()
-            .count(),
-        3
-    );
+    assert_eq!(std::fs::read_dir(&bot).unwrap().count(), 0);
 }
 
 #[test]
-fn a_binary_started_through_a_link_uses_the_resolved_path() {
+fn a_panic_in_agent_init_exits_1_and_writes_nothing() {
+    let e = TestEnv::new();
+    let bot = e.make_dir("bot");
+    let o = agent_cmd(&e)
+        .args(["agent", "init", "--role", "watch", bot.to_str().unwrap()])
+        .env("SYSTEM_OPS_TEST_PANIC", "1")
+        .output()
+        .unwrap();
+    assert_eq!(triple(o), (Some(1), String::new(), UNEXPECTED.to_string()));
+    assert_eq!(std::fs::read_dir(&bot).unwrap().count(), 0);
+}
+
+// 링크로 띄운 훅도 풀어 쓴 경로의 명령만 받고, 링크의 경로로 쓴 같은 명령은 막는다.
+#[test]
+fn a_hook_started_through_a_link_takes_only_the_resolved_path() {
     let (e, exe) = (TestEnv::new(), exe());
     let link = e.path("demo-link");
     std::os::unix::fs::symlink(assert_cmd::cargo::cargo_bin("system-ops"), &link).unwrap();
-    let through_link = |args: &[&str]| {
+    let guard_through_link = |exe_text: &str| {
         let mut cmd = Command::new(&link);
         e.hermetic_env(&mut cmd);
-        cmd.args(args);
-        cmd
-    };
-    // 링크로 띄워도 지침 글의 세 명령은 풀어 쓴 경로로 시작한다
-    let (code, text, err) = triple(through_link(&["agent", "prompt"]).output().unwrap());
-    let commands: Vec<&str> = text.split('`').skip(1).step_by(2).collect();
-    assert_eq!((code, err.as_str(), commands.len()), (Some(0), "", 3));
-    assert!(
-        commands
-            .iter()
-            .all(|command| command.starts_with(&format!("{exe} "))),
-        "{commands:?}"
-    );
-    // 검사도 풀어 쓴 경로의 명령만 받고, 링크의 경로로 쓴 같은 명령은 막는다
-    let guard_through_link = |exe_text: &str| {
+        cmd.args(["agent", "guard"]);
         let input = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": format!("{exe_text} agent list --json") } }).to_string();
         triple(
-            assert_cmd::Command::from_std(through_link(&["agent", "guard"]))
+            assert_cmd::Command::from_std(cmd)
                 .write_stdin(input)
                 .output()
                 .unwrap(),
@@ -273,25 +271,83 @@ fn a_binary_started_through_a_link_uses_the_resolved_path() {
 }
 
 #[test]
-fn a_panic_in_agent_init_and_prompt_exits_1_with_the_one_line() {
+fn a_binary_started_through_a_link_uses_the_resolved_path() {
+    let (e, exe) = (TestEnv::new(), exe());
+    let link = e.path("demo-link");
+    std::os::unix::fs::symlink(assert_cmd::cargo::cargo_bin("system-ops"), &link).unwrap();
+    // 링크로 띄워도 지침 글의 system-ops 명령은 풀어 쓴 경로로 시작한다(처리 봇의 글에는 ssh의 꼴이 하나 더 있다)
+    for (role, all) in [("watch", 3), ("work", 4)] {
+        let mut through_link = Command::new(&link);
+        e.hermetic_env(&mut through_link);
+        through_link.args(["agent", "prompt", "--role", role]);
+        let (code, text, err) = triple(through_link.output().unwrap());
+        let ticked: Vec<&str> = text.split('`').skip(1).step_by(2).collect();
+        assert_eq!((code, err.as_str(), ticked.len()), (Some(0), "", all));
+        assert_eq!(
+            ticked
+                .iter()
+                .filter(|command| command.starts_with(&format!("{exe} ")))
+                .count(),
+            3,
+            "{ticked:?}"
+        );
+    }
+}
+
+// 조회 봇의 글에 적힌 명령은 그 실행 파일의 훅을 지난다(글과 훅이 같은 경로를 쓴다).
+#[test]
+fn agent_prompt_and_agent_guard_agree() {
     let e = TestEnv::new();
-    let bot = e.make_dir("bot");
-    for args in [
-        vec!["agent", "init", bot.to_str().unwrap()],
-        vec!["agent", "prompt"],
-    ] {
-        let o = agent_cmd(&e)
-            .args(&args)
+    let (code, text, err) = triple(agent(&e, &["agent", "prompt", "--role", "watch"]));
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    let commands: Vec<String> = text
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(|command| {
+            command
+                .replace("<item>", "demo-cli")
+                .replace("<device>", "demo-mac")
+                .replace("<정한 버전>", "1.2.4")
+        })
+        .collect();
+    assert_eq!(commands.len(), 3);
+    for command in &commands {
+        assert_eq!(
+            guarded(&e, command),
+            (Some(0), format!("{ALLOW_JSON}\n"), String::new()),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn a_panic_in_agent_prompt_exits_1_with_the_one_line() {
+    for role in ["watch", "work"] {
+        let o = agent_cmd(&TestEnv::new())
+            .args(["agent", "prompt", "--role", role])
             .env("SYSTEM_OPS_TEST_PANIC", "1")
             .output()
             .unwrap();
         assert_eq!(
             triple(o),
             (Some(1), String::new(), UNEXPECTED.to_string()),
-            "{args:?}"
+            "{role}"
         );
     }
-    assert!(!bot.join(".claude").exists() && !e.data().join("agent-bot.json").exists());
+}
+
+// 역할을 짐작하지 않는다.
+#[test]
+fn agent_prompt_without_a_role_exits_2_and_prints_nothing() {
+    assert_eq!(
+        triple(agent(&TestEnv::new(), &["agent", "prompt"])),
+        (
+            Some(2),
+            String::new(),
+            "오류: 역할을 적으세요: --role watch(조회 봇)나 --role work(처리 봇)\n".to_string()
+        )
+    );
 }
 
 #[test]
@@ -406,23 +462,33 @@ fn a_panic_in_agent_wake_logs_its_text_and_exits_1() {
 fn agent_wake_and_guard_without_home_end_with_their_codes() {
     // 환경을 비우고 PATH만 줍니다(HOME, SYSTEM_OPS_DATA_DIR, SYSTEM_OPS_CONFIG_DIR이 없다). 지금 있는 폴더는 빈 임시 폴더다
     let (e, cwd) = (TestEnv::new(), tempfile::tempdir().unwrap());
-    let bare = |args: &[&str]| {
+    let bare = |args: &[&str], input: &str| {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("system-ops"));
+        cmd.args(args)
+            .env_clear()
+            .env("PATH", e.child_path(&[]))
+            .current_dir(cwd.path());
         triple(
-            Command::new(assert_cmd::cargo::cargo_bin("system-ops"))
-                .args(args)
-                .env_clear()
-                .env("PATH", e.child_path(&[]))
-                .current_dir(cwd.path())
+            assert_cmd::Command::from_std(cmd)
+                .write_stdin(input)
                 .output()
                 .unwrap(),
         )
     };
     // 기록을 쓰려다 다시 패닉해도 1이고, 표준 오류는 그 한 줄뿐이다
     assert_eq!(
-        bare(&["agent", "wake"]),
+        bare(&["agent", "wake"], ""),
         (Some(1), String::new(), UNEXPECTED.to_string())
     );
-    assert_eq!(bare(&["agent", "guard"]).0, Some(2));
+    // 훅은 허용할 명령이 와도 막는다
+    let allowed = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": format!("{} agent told", exe()) } });
+    for input in ["", &allowed.to_string()] {
+        assert_eq!(
+            bare(&["agent", "guard"], input),
+            (Some(2), String::new(), UNEXPECTED.to_string()),
+            "{input}"
+        );
+    }
     assert_eq!(std::fs::read_dir(cwd.path()).unwrap().count(), 0);
 }
 
@@ -458,6 +524,46 @@ fn agent_list_json_prints_one_line_and_exits_0() {
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&out).unwrap()["schema"],
         1
+    );
+}
+
+// 옛 판이 남긴 agent-bot.json과 guardUnseen이 있으면, 봇 폴더의 Claude Code에서 불러도 올릴 것이 비지 않고 쪽지 guard가 없다.
+#[test]
+fn agent_list_json_ignores_what_the_old_guard_left_behind() {
+    let (rig, _server) = common::online();
+    let wake = rig.cmd().args(["agent", "wake"]).output().unwrap();
+    assert_eq!(wake.status.code(), Some(0));
+    let bot = rig.env.make_dir("demo-bot").canonicalize().unwrap();
+    std::fs::write(
+        rig.env.data().join("agent-bot.json"),
+        serde_json::json!({ "dir": bot }).to_string(),
+    )
+    .unwrap();
+    let mut state = state_json(&rig.env);
+    state["guardUnseen"] = serde_json::json!("2026-12-20T07:00:00Z");
+    std::fs::write(rig.env.data().join("agent.json"), state.to_string()).unwrap();
+
+    let o = rig
+        .cmd()
+        .args(["agent", "list", "--json"])
+        .env("CLAUDECODE", "1")
+        .current_dir(&bot)
+        .output()
+        .unwrap();
+
+    let list: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        (o.status.code(), list["upgrades"].as_array().unwrap().len()),
+        (Some(0), 1),
+        "{list}"
+    );
+    assert!(
+        list["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|notice| notice["word"] != "guard"),
+        "{list}"
     );
 }
 
@@ -552,47 +658,6 @@ fn agent_list_json_never_prints_planted_device_text() {
 }
 
 #[test]
-fn agent_list_json_checks_the_guard_in_the_bot_folder() {
-    let e = bound_env();
-    let bot = e.make_dir("bot");
-    assert_eq!(
-        agent(&e, &["agent", "init", bot.to_str().unwrap()])
-            .status
-            .code(),
-        Some(0)
-    );
-    agent(&e, &["agent", "wake"]);
-    let list = |claudecode: bool, cwd: &Path| {
-        let mut cmd = agent_cmd(&e);
-        cmd.args(["agent", "list", "--json"]).current_dir(cwd);
-        if claudecode {
-            cmd.env("CLAUDECODE", "1");
-        }
-        String::from_utf8(cmd.output().unwrap().stdout).unwrap()
-    };
-    let guarded =
-        |out: &str| out.contains(r#""kind":"note","fresh":true,"device":"","word":"guard""#);
-    assert!(!guarded(&list(false, &bot)) && !guarded(&list(true, &e.path("home"))));
-    let first = list(true, &bot);
-    assert!(guarded(&first) && first.contains(r#""upgrades":[]"#));
-    let exe = std::fs::canonicalize(assert_cmd::cargo::cargo_bin("system-ops")).unwrap();
-    let input = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": format!("{} agent list --json", exe.display()) } });
-    let mut guard = agent_cmd(&e)
-        .args(["agent", "guard"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    std::io::Write::write_all(
-        &mut guard.stdin.take().unwrap(),
-        input.to_string().as_bytes(),
-    )
-    .unwrap();
-    assert_eq!(guard.wait_with_output().unwrap().status.code(), Some(0));
-    assert!(!guarded(&list(true, &bot)));
-}
-
-#[test]
 fn a_panic_in_agent_list_exits_1_with_the_one_line() {
     let e = bound_env();
     let o = agent_cmd(&e)
@@ -677,6 +742,136 @@ fn a_panic_in_agent_told_exits_1_with_the_one_line() {
         ),
         (Some(1), 0, "system-ops가 뜻밖에 끝났습니다\n".to_string())
     );
+}
+
+// 봇이 자기 명령으로 깐 것을 적으면 한 줄을 찍고 데이터 폴더의 파일에 남는다. 거절이면 한 줄과 2이고 파일이 그대로다.
+#[test]
+fn agent_did_writes_one_line_and_prints_it() {
+    let e = bound_env();
+    let config = e.path("config/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}\n[[items]]\nkind = \"program\"\nname = \"demo-cli\"\ndevice = \"demo-mac\"\n"
+        ),
+    )
+    .unwrap();
+    let did = |name: &str| {
+        triple(agent(
+            &e,
+            &[
+                "agent", "did", "program", name, "--device", "demo-mac", "--from", "1.2.3", "--to",
+                "1.2.4", "--result", "ok",
+            ],
+        ))
+    };
+    assert_eq!(
+        did("demo-cli"),
+        (Some(0), "적었습니다\n".to_string(), String::new())
+    );
+    let file = e.data().join("agent-did.json");
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(
+        (saved.matches('\n').count(), saved.ends_with('\n')),
+        (1, true),
+        "{saved}"
+    );
+    let value: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    let mut row = value["did"][0].clone();
+    assert!(row["at"].take().is_string());
+    assert_eq!(
+        (&value["schema"], value["did"].as_array().unwrap().len()),
+        (&serde_json::json!(1), 1)
+    );
+    assert_eq!(
+        row,
+        serde_json::json!({"device": "demo-mac", "name": "demo-cli", "from": "1.2.3", "to": "1.2.4", "result": "ok", "at": null, "early": false})
+    );
+    assert_eq!(
+        did("demo-none"),
+        (
+            Some(2),
+            String::new(),
+            "오류: 등록한 프로그램이 아닙니다\n".to_string()
+        )
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+}
+
+// 목록이 없으면 넘기지 못하고, 넘긴 것이 없으면 처리 봇을 깨우지 않는 10이고, 깨진 파일은 없음이 아니라 1이다.
+#[test]
+fn agent_order_and_agent_orders_print_the_fixed_lines() {
+    let e = bound_env();
+    let config = e.path("config/config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "{text}\n[[items]]\nkind = \"program\"\nname = \"demo-cli\"\ndevice = \"demo-mac\"\n"
+        ),
+    )
+    .unwrap();
+    let order = [
+        "agent", "order", "program", "demo-cli", "--device", "demo-mac", "--to", "1.2.4", "--why",
+        "urgent",
+    ];
+    assert_eq!(
+        triple(agent(&e, &order)),
+        (
+            Some(2),
+            String::new(),
+            "오류: 저장된 목록을 읽지 못했습니다\n".to_string()
+        )
+    );
+    let text_form = ["agent", "orders"];
+    let json_form = ["agent", "orders", "--json"];
+    assert_eq!(
+        triple(agent(&e, &text_form)),
+        (Some(10), "넘긴 것이 없습니다\n".to_string(), String::new())
+    );
+    assert_eq!(
+        triple(agent(&e, &json_form)),
+        (
+            Some(10),
+            "{\"schema\":1,\"orders\":[],\"cut\":0}\n".to_string(),
+            String::new()
+        )
+    );
+    // 거절도 받기도 데이터 폴더에 아무것도 남기지 않는다
+    assert_eq!(std::fs::read_dir(e.data()).unwrap().count(), 0);
+    std::fs::write(e.data().join("agent-orders.json"), "{").unwrap();
+    for form in [&text_form[..], &json_form] {
+        assert_eq!(
+            triple(agent(&e, form)),
+            (
+                Some(1),
+                String::new(),
+                "오류: 넘긴 것을 읽지 못했습니다\n".to_string()
+            )
+        );
+    }
+}
+
+#[test]
+fn a_panic_in_agent_order_and_agent_orders_exits_1_with_the_one_line() {
+    let e = bound_env();
+    let order = [
+        "agent", "order", "program", "demo-cli", "--device", "demo-mac", "--to", "1.2.4", "--why",
+        "urgent",
+    ];
+    for args in [&order[..], &["agent", "orders", "--json"]] {
+        let o = agent_cmd(&e)
+            .args(args)
+            .env("SYSTEM_OPS_TEST_PANIC", "1")
+            .output()
+            .unwrap();
+        assert_eq!(
+            triple(o),
+            (Some(1), String::new(), UNEXPECTED.to_string()),
+            "{args:?}"
+        );
+    }
 }
 
 // fix를 실은 취약점 결과 하나입니다(손으로 쓰는 보고서에 넣습니다).
@@ -1053,31 +1248,6 @@ fn agent_wake_prints_the_unmatched_count_on_stderr_only() {
     ); // 봇이 읽는 목록(상태 파일)에도 없다
 }
 
-// 두 목록의 명령은 봇의 허용 목록에 없습니다(뒤 단계의 봇이 읽을 것이고, 이 단계의 봇은 읽지 않습니다).
-#[test]
-fn the_guard_denies_the_two_list_commands() {
-    let (e, exe) = (TestEnv::new(), exe());
-    assert_eq!(guarded(&e, &format!("{exe} agent list --json")).0, Some(0)); // 거울: 허용 목록의 명령은 지난다
-    let denied = (
-        Some(2),
-        format!("{DENY_JSON}\n"),
-        "이 명령은 허용 목록에 없습니다. 다른 방법으로 돌아가지 말고 거절됐다고 알리세요.\n"
-            .to_string(),
-    );
-    for command in [
-        "agent fixes",
-        "agent fixes --json",
-        "agent handoffs",
-        "agent handoffs --json",
-    ] {
-        assert_eq!(
-            guarded(&e, &format!("{exe} {command}")),
-            denied,
-            "{command}"
-        );
-    }
-}
-
 const COPY_URL: &str = "git@example.com:demo/demo-copy.git";
 
 // copy_folder: 복사본의 폴더 이름(프로젝트 이름의 SHA-256을 소문자 16진으로 적은 글의 앞 32자). copy_dir: demo-copy의 폴더.
@@ -1349,7 +1519,7 @@ fn agent_wake_writes_first_sync_and_the_check_says_copy_missing() {
         .map(|f| f["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, ["project.copy-missing:demo-copy"]);
-    // 거울: 오프라인이면 3번을 건너뛴다(결정 24). 그리고 봇의 검사는 맞추기 명령을 거절한다
+    // 거울: 오프라인이면 3번을 건너뛴다(결정 24)
     let off = copy_env("");
     let (code, out, err) = triple(agent(&off, &["agent", "wake"]));
     assert_eq!(
@@ -1363,7 +1533,6 @@ fn agent_wake_writes_first_sync_and_the_check_says_copy_missing() {
         "{out}"
     ); // 3번을 건너뛰어도 깨움은 끝까지 돌았다
     assert!(!off.data().join("copy-status.json").exists());
-    assert_eq!(guarded(&off, &format!("{} project sync", exe())).0, Some(2));
 }
 
 // 상태 파일이 다른 설정의 것이면 agent wake는 맞추지 않은 까닭 한 줄을 깨움 기록에만 적고, 종료 코드와 한 줄은 그 파일이 없을 때와 같습니다.

@@ -35,12 +35,27 @@ pub enum Skip {
     Kind,
     Changed,
     NotifyOnly,
+    /// 의견이 손대지 않음이다. 직접 시킨 꼴도 화면의 단추도 거절한다.
+    Never,
     /// 지난번에 사람 없이 올리지 못해 72시간 동안 쉰다. `hint`가 참이면(터미널) 지금 하려면 돌릴 명령을 붙인다.
     Resting {
         hint: bool,
     },
-    /// 올릴 버전(평소 버전)이 악성으로 알려졌다. 그 실행에서는 그 항목에 아무것도 올리지 않는다.
+    /// 올릴 버전(평소 버전이나 적은 버전)이 악성으로 알려졌다. 그 실행에서는 그 항목에 아무것도 올리지 않는다.
     Malicious,
+    // 아래 여섯은 버전을 적어 시킨 꼴(`--to`)에서만 나온다.
+    /// 적은 버전이 판 목록에 없거나 `숫자.숫자.숫자` 꼴이 아니다.
+    NotListed,
+    /// 적은 버전의 나온 때가 앞날이다.
+    NotYetOut,
+    /// 적은 버전이 깔린 것보다 높지 않다.
+    NotHigher,
+    /// 적은 버전의 자기 선택 꾸러미(별칭, 조각)가 하나라도 악성으로 알려졌다.
+    PieceMalicious,
+    /// 적은 버전의 선택 꾸러미가 자기 것이 아니거나 확인할 수 없다.
+    NotOwnPieces,
+    /// 장비의 npm이 `choose::NPM_FLOOR`보다 낮거나 읽히지 않는다.
+    OldNpm,
 }
 
 /// 하지 못한 까닭.
@@ -65,6 +80,11 @@ pub enum Blocked {
     AttemptsUnwritable,
     /// 이 설치의 시도 기록을 읽을 수 없다(고르지 않았다).
     AttemptsUnread,
+    // 아래 둘은 버전을 적어 시킨 꼴(`--to`)에서만 나온다.
+    /// 적은 버전이나 그 자기 선택 꾸러미의 악성 여부를 물었는데 읽지 못했다.
+    Unverified,
+    /// 적은 버전의 자기 선택 꾸러미가 아직 다 올라오지 않았거나 읽지 못했다.
+    PiecesNotReady,
 }
 
 /// 실패의 까닭.
@@ -115,6 +135,8 @@ pub struct Note {
     pub closed: Option<Closed>,
     /// 올릴 버전의 악성 여부를 물었는데 읽지 못했다.
     pub unverified: bool,
+    /// 버전을 적어 시켜, 나온 지 72시간이 안 된 것을 올렸거나 올릴 것이다.
+    pub named: bool,
 }
 
 /// 터미널의 한 줄. `name`이 `None`이면 장비 줄이다.
@@ -136,6 +158,9 @@ pub const EXCEPTION_TAIL: &str = "보안 패치라 3일을 기다리지 않음";
 
 /// 악성 여부를 확인하지 못한 채 올리는 줄의 꼬리.
 pub const UNVERIFIED_TAIL: &str = "취약점 조회를 읽지 못해 악성 여부는 확인하지 못함";
+
+/// 버전을 적어 시켜 72시간이 안 된 것을 올린 줄과 올릴 줄의 꼬리.
+pub const NAMED_TAIL: &str = "버전을 적어 시켜 3일 대기를 적용하지 않음";
 
 pub fn notify_count(n: usize) -> Option<String> {
     (n > 0).then(|| format!("의견이 알리기만인 프로그램 {n}개는 올리지 않았습니다"))
@@ -194,8 +219,15 @@ pub fn device_skip_text(skip: &Skip) -> Option<&'static str> {
         | Skip::Kind
         | Skip::Changed
         | Skip::NotifyOnly
+        | Skip::Never
         | Skip::Resting { .. }
-        | Skip::Malicious => None,
+        | Skip::Malicious
+        | Skip::NotListed
+        | Skip::NotYetOut
+        | Skip::NotHigher
+        | Skip::PieceMalicious
+        | Skip::NotOwnPieces
+        | Skip::OldNpm => None,
     }
 }
 
@@ -233,8 +265,15 @@ where
         Skip::Kind => "아직 올리지 못하는 종류".to_string(),
         Skip::Changed => "설정이 바뀜".to_string(),
         Skip::NotifyOnly => "의견이 알리기만".to_string(),
+        Skip::Never => "의견이 손대지 않음".to_string(),
         Skip::Resting { .. } => REST_TEXT.to_string(),
         Skip::Malicious => "올릴 버전이 악성으로 알려짐".to_string(),
+        Skip::NotListed => "적은 버전이 판 목록에 없음".to_string(),
+        Skip::NotYetOut => "적은 버전의 나온 때가 앞날임".to_string(),
+        Skip::NotHigher => "적은 버전이 깔린 것보다 높지 않음".to_string(),
+        Skip::PieceMalicious => "그 버전의 조각이 악성으로 알려짐".to_string(),
+        Skip::NotOwnPieces => "선택 꾸러미가 자기 것이 아니거나 확인할 수 없음".to_string(),
+        Skip::OldNpm => "장비의 npm이 11.17.0보다 낮거나 읽히지 않음".to_string(),
     }
 }
 
@@ -256,6 +295,8 @@ fn blocked_text(blocked: &Blocked) -> &'static str {
         Blocked::Late => "장비 하나의 윗값(20분)에 걸려 시작하지 않음",
         Blocked::AttemptsUnwritable => "이 설치의 기록을 쓸 수 없음",
         Blocked::AttemptsUnread => "이 설치의 기록을 읽을 수 없음",
+        Blocked::Unverified => "악성 여부를 확인하지 못함",
+        Blocked::PiecesNotReady => "자기 조각이 아직 다 올라오지 않았거나 읽지 못함",
     }
 }
 
@@ -288,6 +329,9 @@ impl Note {
     // `올림`과 `올릴 것` 뒤에 새로 여는 괄호. 꼬리가 없으면 빈 글이다.
     // 조회를 읽지 못했다는 말이 두 번 나올 때는 미확인 글만 남긴다. 이 규칙은 미확인 글을 찍는 이 두 줄에서만 듣는다.
     fn after_upgrade(self) -> String {
+        if self.named {
+            return format!(" ({NAMED_TAIL})");
+        }
         if self.exception {
             return format!(" ({EXCEPTION_TAIL})");
         }
@@ -449,6 +493,7 @@ mod tests {
             Skip::OutsideHome,
             Skip::Kind,
             Skip::NotifyOnly,
+            Skip::Never,
             Skip::Method("Homebrew 포뮬러"),
         ] {
             assert_eq!(device_skip_text(&skip), None, "{skip:?}");
@@ -478,6 +523,39 @@ mod tests {
             (sk(Skip::Kind), "올리지 않음 (아직 올리지 못하는 종류)"),
             (sk(Skip::Changed), "올리지 않음 (설정이 바뀜)"),
             (sk(Skip::NotifyOnly), "올리지 않음 (의견이 알리기만)"),
+            (sk(Skip::Never), "올리지 않음 (의견이 손대지 않음)"),
+            (
+                sk(Skip::NotListed),
+                "올리지 않음 (적은 버전이 판 목록에 없음)",
+            ),
+            (
+                sk(Skip::NotYetOut),
+                "올리지 않음 (적은 버전의 나온 때가 앞날임)",
+            ),
+            (
+                sk(Skip::NotHigher),
+                "올리지 않음 (적은 버전이 깔린 것보다 높지 않음)",
+            ),
+            (
+                sk(Skip::PieceMalicious),
+                "올리지 않음 (그 버전의 조각이 악성으로 알려짐)",
+            ),
+            (
+                sk(Skip::NotOwnPieces),
+                "올리지 않음 (선택 꾸러미가 자기 것이 아니거나 확인할 수 없음)",
+            ),
+            (
+                sk(Skip::OldNpm),
+                "올리지 않음 (장비의 npm이 11.17.0보다 낮거나 읽히지 않음)",
+            ),
+            (
+                bl(Blocked::Unverified),
+                "하지 못함 (악성 여부를 확인하지 못함)",
+            ),
+            (
+                bl(Blocked::PiecesNotReady),
+                "하지 못함 (자기 조각이 아직 다 올라오지 않았거나 읽지 못함)",
+            ),
             (
                 bl(Blocked::Dates { limited: false }),
                 "하지 못함 (나온 날을 읽지 못함)",
@@ -1015,6 +1093,7 @@ mod tests {
             exception: true,
             closed: Some(Closed::NoFix),
             unverified: true,
+            named: false,
         };
         assert_eq!(
             noted("demo-tool", done(), all).text(),
@@ -1039,6 +1118,7 @@ mod tests {
             exception: true,
             closed: Some(Closed::NoFix),
             unverified: true,
+            named: false,
         };
         assert_eq!(
             noted("claude", rest(false), loud).text(),
@@ -1063,6 +1143,7 @@ mod tests {
             exception: true,
             closed: None,
             unverified: true,
+            named: false,
         };
         for hint in [false, true] {
             let plain = on("demo-mini", "claude", rest(hint));
@@ -1080,6 +1161,7 @@ mod tests {
             exception: true,
             closed: Some(Closed::Unread),
             unverified: true,
+            named: false,
         };
         for what in [
             fail(Failure::Code(7)),
@@ -1095,6 +1177,42 @@ mod tests {
         ] {
             let plain = on("demo-mini", "demo-tool", what.clone());
             assert_eq!(noted("demo-tool", what, loud).printed(), plain.printed());
+        }
+    }
+
+    // 버전을 적어 시킨 줄의 꼬리는 하나뿐이고, 올림과 올릴 것에만 붙는다. 그 밖의 줄은 꼬리 없는 글자 그대로다.
+    #[test]
+    fn the_named_tail_is_alone_and_only_after_an_upgrade() {
+        let named = Note {
+            named: true,
+            ..Note::default()
+        };
+        let loud = Note {
+            exception: true,
+            closed: Some(Closed::NoFix),
+            unverified: true,
+            named: true,
+        };
+        for note in [named, loud] {
+            assert_eq!(
+                noted("demo-tool", done(), note).printed(),
+                "demo-mini demo-tool: 3.1.0 → 3.2.0 올림 (버전을 적어 시켜 3일 대기를 적용하지 않음)"
+            );
+            assert_eq!(
+                noted("demo-tool", planned(), note).text(),
+                "3.1.0 → 3.2.0 올릴 것 (버전을 적어 시켜 3일 대기를 적용하지 않음)"
+            );
+        }
+        for what in [
+            sk(none()),
+            sk(Skip::Resting { hint: true }),
+            sk(Skip::OldNpm),
+            bl(Blocked::Unverified),
+            fail(Failure::Code(7)),
+            What::Unknown,
+        ] {
+            let plain = on("demo-mini", "demo-tool", what.clone());
+            assert_eq!(noted("demo-tool", what, named).printed(), plain.printed());
         }
     }
 

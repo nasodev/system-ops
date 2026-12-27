@@ -1,7 +1,7 @@
 use crate::update::version::{Candidate, Exact3};
 use chrono::{DateTime, Utc};
 
-/// 나온 지 이만큼 지나야 올린다. 넘기는 길이 없다.
+/// 나온 지 이만큼 지나야 올린다. 버전을 적어 시킨 꼴(`--to`)과 보안 예외만 이것을 넘긴다.
 pub const WAIT: chrono::Duration = chrono::Duration::hours(72);
 
 #[derive(Debug, PartialEq, Eq)]

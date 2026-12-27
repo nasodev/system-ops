@@ -2,6 +2,7 @@
 // 나누는 기준은 프로젝트마다 등록한 구분입니다.
 // personal.json에는 회사 프로젝트, 메일, gh 계정, 토큰이 들어가지 않습니다. 경로는 개인 장비의 프로그램 파일 것만 들어가고 홈 폴더는 ~로 적습니다.
 
+mod bot_log;
 mod deploy;
 mod merge;
 mod section;
@@ -35,6 +36,8 @@ pub use section::*;
 pub use deploy::*;
 // 올리기의 기록 칸도 같은 까닭으로 `crate::report::UpdateLog`처럼 이 모듈의 이름으로 부릅니다.
 pub use update_log::*;
+// 봇이 한 일의 칸도 같은 까닭으로 `crate::report::BotRecord`처럼 이 모듈의 이름으로 부릅니다.
+pub use bot_log::*;
 // 지우는 규칙(keep_devices)은 점검이 이전 보고서를 그대로 둘 때도 대어 밖으로 냅니다. 장비마다 합치기는 merge_reports만 씁니다.
 pub use merge::keep_devices;
 use merge::merge_devices;

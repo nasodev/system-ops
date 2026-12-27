@@ -153,6 +153,7 @@ impl SuggestConfig {
 // 설정 파일의 모양 번호입니다. 저장할 때 파일의 첫 줄(config_version)로 적습니다.
 // 파일의 모양이 바뀌어, 그 전의 system-ops가 읽고 저장하면 모르는 칸이 사라지게 될 때 올립니다.
 // 다만 장비 항목의 의견 키(update)는 사라져도 알리기만으로 돌아가 안전하므로 번호를 올리지 않습니다.
+// 그 키의 값 "never"(손대지 않음)는 이 값을 모르는 실행 파일이 설정 검사에서 거절하므로 조용히 사라지지 않습니다.
 // 프로젝트의 auto_fix와 handoff, [defaults], [[handoffs]]도 사라지면 auto_fix는 pr로, handoff는 넘기지 않음으로 돌아가 안전하므로 번호를 올리지 않습니다. pr 말고 다른 값을 처음 더하는 단계에서 올립니다.
 // 프로젝트의 key도 사라지면 다음 받아 오기가 no-key로 끝나 받아 오지 않는 쪽이라 안전하므로 번호를 올리지 않습니다.
 pub const CONFIG_VERSION: u32 = 1;
@@ -548,7 +549,7 @@ pub enum ConfigError {
     RelativeItemPath(String),
     #[error("프로그램 \"{name}\"의 source: {problem}")]
     BadItemSource { name: String, problem: &'static str },
-    #[error("프로그램 \"{name}\"의 update: allow나 notify만 쓸 수 있습니다")]
+    #[error("프로그램 \"{name}\"의 update: allow, notify, never만 쓸 수 있습니다")]
     BadItemUpdate { name: String },
     #[error("수용 목록의 id 가 비어 있습니다")]
     EmptyAcceptedId,
@@ -905,6 +906,8 @@ impl Config {
 
     // save_held와 save가 함께 쓰는 안쪽 저장입니다.
     fn write_file(&self, path: &Path) -> anyhow::Result<()> {
+        #[cfg(test)]
+        testing::WRITES.set(testing::WRITES.get() + 1);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("폴더를 만들 수 없습니다: {}", parent.display()))?;
@@ -1124,7 +1127,7 @@ impl Config {
     // 적힌 장비(device)는 등록한 장비여야 합니다. 같은 장비(`item_device`)의 같은 종류 안에서 같은 이름은 겹치면 안 됩니다.
     // 장비가 정해지지 않은 항목끼리 겹치면 장비 이름 없이 알립니다(DuplicateItem). 도구에는 절대 경로나 `~/…`인 path가 있어야 하고,
     // 프로그램의 source는 정해진 모양이어야 합니다. (이름의 글자 규칙은 새로 등록할 때만 봅니다)
-    // 프로그램의 update(의견)는 "allow"만 적을 수 있습니다. (읽을 때 "notify"는 이미 없는 것으로 바꿨습니다)
+    // 프로그램의 update(의견)는 "allow"와 "never"만 적을 수 있습니다. (읽을 때 "notify"는 이미 없는 것으로 바꿨습니다)
     // 등록한 다른 장비에 있는 프로그램이 아닌 항목도 거절하지 않습니다. 이 장비 표시를 옮기면 그런 항목이 생기기 때문입니다.
     // 프로그램의 명령(command)은 보지 않습니다. 명령 규칙에 어긋난 명령 하나로 설정 전체를 거절하지 않게 하기 위해서입니다.
     fn validate_items(&self) -> Result<(), ConfigError> {
@@ -1176,7 +1179,7 @@ impl Config {
                     if item
                         .update
                         .as_deref()
-                        .is_some_and(|update| update != "allow")
+                        .is_some_and(|update| !matches!(update, "allow" | "never"))
                     {
                         return Err(ConfigError::BadItemUpdate {
                             name: item.name.clone(),
@@ -1300,6 +1303,15 @@ impl Config {
                     .and_then(|path| paths::FolderKey::stored(path, home))
                     .is_some_and(|key| key.same(folder))
         })
+    }
+}
+
+// 시험만 쓰는 값입니다.
+#[cfg(test)]
+pub mod testing {
+    thread_local! {
+        // 이 스레드에서 설정 파일을 쓴(write_file) 수입니다. 재는 시험이 먼저 0으로 되돌립니다.
+        pub static WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 }
 
@@ -3249,7 +3261,34 @@ source = "npm:demo-cli"
         let err = cfg.validate().unwrap_err();
         assert_eq!(
             err.to_string(),
-            "프로그램 \"demo-cli\"의 update: allow나 notify만 쓸 수 있습니다"
+            "프로그램 \"demo-cli\"의 update: allow, notify, never만 쓸 수 있습니다"
+        );
+    }
+
+    #[test]
+    fn never_is_kept_and_read_as_never() {
+        let text = format!(
+            "{}\n[[items]]\nkind = \"skill\"\nname = \"demo-skill\"\nupdate = \"never\"\n",
+            ALLOW_PROGRAM.replace("allow", "never")
+        );
+        let cfg = load_str(&text);
+        cfg.validate().unwrap();
+        assert_eq!(
+            (cfg.items[0].update.as_deref(), cfg.items[0].opinion()),
+            (Some("never"), Opinion::Never)
+        );
+        // 프로그램이 아닌 종류에는 의견이 없다.
+        assert_eq!(
+            (cfg.items[1].update.as_deref(), cfg.items[1].opinion()),
+            (None, Opinion::Notify)
+        );
+        // 저장하고 다시 읽어도 그대로다.
+        let saved = save_to_string(&cfg);
+        assert_eq!(saved.matches("update = \"never\"").count(), 1, "{saved}");
+        let again = load_str(&saved);
+        assert_eq!(
+            (again.items[0].update.as_deref(), again.items[0].opinion()),
+            (Some("never"), Opinion::Never)
         );
     }
 

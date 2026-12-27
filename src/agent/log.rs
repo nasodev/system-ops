@@ -12,8 +12,12 @@ use crate::net::cache::write_private;
 // agent wake의 기록 파일 이름입니다.
 pub const WAKE_LOG: &str = "agent-wake.log";
 
-// 기록 파일에 남기는 줄 수의 윗값입니다. agent wake가 끝낼 때 두 기록을 이만큼으로 줄입니다.
+// 기록 파일에 남기는 줄 수의 윗값입니다. agent wake가 끝낼 때 자기 기록을 이만큼으로 줄입니다.
 pub const MAX_LINES: usize = 500;
+
+// 조회 봇의 실행 전 검사의 기록(agent-guard.log)에 남기는 줄 수의 윗값입니다. 도구를 부를 때마다 한 줄이 붙고,
+// 봇이 밖으로 보낸 것을 볼 수 있는 유일한 곳이라 더 길게 남깁니다.
+pub const GUARD_LINES: usize = 5_000;
 
 // 한 줄에 남기는 글의 길이(글자 수)입니다.
 const MAX_CHARS: usize = 2_000;
@@ -41,9 +45,9 @@ pub fn append(data_dir: &Path, file: &str, now: DateTime<Utc>, text: &str) {
     let _ = out.write_all(line.as_bytes());
 }
 
-// 그 기록 파일의 줄이 MAX_LINES를 넘으면 끝 MAX_LINES줄만 600으로 바꿔 넣습니다. 넘지 않으면 건드리지 않습니다.
+// 그 기록 파일의 줄이 max를 넘으면 끝 max줄만 600으로 바꿔 넣습니다. 넘지 않으면 건드리지 않습니다.
 // 통째로 읽어 바꿔 넣으므로 그 사이에 덧붙은 줄은 잃을 수 있습니다. 읽기와 쓰기의 실패는 넘어갑니다.
-pub fn trim(data_dir: &Path, file: &str) {
+pub fn trim(data_dir: &Path, file: &str, max: usize) {
     let path = data_dir.join(file);
     // UTF-8이 아닌 바이트가 든 줄이 있어도 줄일 수 있도록 바이트로 읽어 풉니다.
     let Ok(bytes) = std::fs::read(&path) else {
@@ -51,10 +55,10 @@ pub fn trim(data_dir: &Path, file: &str) {
     };
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= MAX_LINES {
+    if lines.len() <= max {
         return;
     }
-    let mut kept = lines[lines.len() - MAX_LINES..].join("\n");
+    let mut kept = lines[lines.len() - max..].join("\n");
     kept.push('\n');
     let _ = write_private(&path, &kept, "기록 파일");
 }
@@ -93,7 +97,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lines = |n: usize| (0..n).map(|i| format!("line {i}\n")).collect::<String>();
         std::fs::write(dir.path().join("a.log"), lines(501)).unwrap();
-        trim(dir.path(), "a.log");
+        trim(dir.path(), "a.log", MAX_LINES);
         let text = std::fs::read_to_string(dir.path().join("a.log")).unwrap();
         assert_eq!(
             (text.lines().count(), text.lines().next()),
@@ -101,7 +105,7 @@ mod tests {
         );
         std::fs::write(dir.path().join("b.log"), lines(500)).unwrap();
         let inode = std::fs::metadata(dir.path().join("b.log")).unwrap().ino();
-        trim(dir.path(), "b.log");
+        trim(dir.path(), "b.log", MAX_LINES);
         assert_eq!(
             std::fs::metadata(dir.path().join("b.log")).unwrap().ino(),
             inode
@@ -120,7 +124,7 @@ mod tests {
             bytes.push(b'\n');
         }
         std::fs::write(dir.path().join("c.log"), &bytes).unwrap();
-        trim(dir.path(), "c.log");
+        trim(dir.path(), "c.log", MAX_LINES);
         let kept = std::fs::read(dir.path().join("c.log")).unwrap();
         let text = String::from_utf8_lossy(&kept);
         assert_eq!(

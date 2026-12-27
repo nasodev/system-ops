@@ -66,6 +66,7 @@ describe("ProgramTable 업데이트 방식", () => {
       vuln: null,
       vulnMissed: false,
       opinionLine: null,
+      orderLine: null,
       lastUpdate: null,
       lastUpdateDimmed: false,
       guidePlace: null,
@@ -149,6 +150,26 @@ describe("ProgramTable 업데이트 방식", () => {
     expect(dimmed).toHaveClass(DIMMED);
     expect(dimmed).toHaveClass("whitespace-pre");
     expect(within(wayCell("gh")).getByText(/^12월 16일 21:40/)).not.toHaveClass(DIMMED);
+  });
+
+  it("draws the order line under the opinion and above the last result", () => {
+    const order = "처리 봇에게 넘김: 1.2.4 · 급함 · 1월 5일 07:10";
+    const last = "12월 16일 21:40   2.1.97 → 2.1.98   올림";
+    render(
+      <ProgramTable
+        rows={[
+          row({ opinionLine: "봇에게 맡김", orderLine: order, lastUpdate: last }),
+          row({ name: "gh", orderLine: order }),
+        ]}
+      />,
+    );
+    const text = wayCell().textContent ?? "";
+    expect(text.indexOf("봇에게 맡김")).toBe(0);
+    expect(text.indexOf(order)).toBeGreaterThan(text.indexOf("봇에게 맡김"));
+    expect(text.indexOf(last)).toBeGreaterThan(text.indexOf(order));
+    // 이 줄만 있어도 "—"가 아니고 단추는 없습니다.
+    expect(wayCell("gh").textContent).toBe(order);
+    expect(within(wayCell("gh")).queryByRole("button")).not.toBeInTheDocument();
   });
 
   it("draws 알리기만 alone and a dash when there is nothing", () => {

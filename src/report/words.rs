@@ -565,6 +565,58 @@ read_with_catch_all!(UpdateKind, Unknown, {
     "unknown" => Unknown,
 });
 
+// 아래 둘은 봇이 자기 명령으로 한 일(장비 구역의 botLog)의 낱말입니다. 맨 끝 변형이 이 실행 파일이 모르는 글을 받아 줍니다.
+
+// 봇이 적은 끝입니다. 봇의 말일 뿐이고, 정말 깔렸는지는 BotMark가 말합니다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum BotResult {
+    // 깔았다고 적었습니다.
+    Ok,
+    // 깔지 못했다고 적었습니다.
+    Failed,
+    // 깔지 않기로 했습니다.
+    Skipped,
+    // 이 실행 파일이 모르는 낱말입니다.
+    Unknown,
+}
+
+read_with_catch_all!(BotResult, Unknown, {
+    "ok" => Ok,
+    "failed" => Failed,
+    "skipped" => Skipped,
+    "unknown" => Unknown,
+});
+
+// 봇의 말을 점검이 읽은 버전과 견준 표시입니다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export)]
+pub enum BotMark {
+    // 읽은 버전이 봇이 정한 버전 이상입니다.
+    Confirmed,
+    // 봇은 깔았다고 적었지만 읽은 버전이 그보다 낮습니다.
+    Mismatch,
+    // 봇이 깔지 못했다고 적었고 읽은 버전도 낮습니다.
+    Failed,
+    // 버전을 읽지 못해 아직 모릅니다. 다음 점검이 다시 봅니다.
+    Pending,
+    // 봇이 깔지 않기로 해 견주지 않습니다.
+    Skipped,
+    // 이 실행 파일이 모르는 낱말입니다. 어느 규칙에서도 깔린 것으로 세지 않습니다.
+    Unknown,
+}
+
+read_with_catch_all!(BotMark, Unknown, {
+    "confirmed" => Confirmed,
+    "mismatch" => Mismatch,
+    "failed" => Failed,
+    "pending" => Pending,
+    "skipped" => Skipped,
+    "unknown" => Unknown,
+});
+
 // 이 장비에서 system-ops가 그 프로그램을 올리지 못하는 까닭입니다(프로그램 줄의 updatable). update가 늘 거절하는 일곱 가지입니다.
 // 떠 있는 것의 낱말처럼 맨 끝 변형이 이 실행 파일이 모르는 글을 받아 줍니다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
@@ -822,7 +874,7 @@ mod tests {
         serde_json::from_value(serde_json::json!(text)).unwrap()
     }
 
-    // 낱말 타입 열셋마다, 이 실행 파일이 모르는 글을 읽으면 그 타입의 받아 주는 낱말이 됩니다.
+    // 낱말 타입 열다섯마다, 이 실행 파일이 모르는 글을 읽으면 그 타입의 받아 주는 낱말이 됩니다.
     #[test]
     fn a_word_this_build_does_not_know_reads_as_the_catch_all() {
         assert_eq!(word::<DeployState>("new-word"), DeployState::Unknown);
@@ -838,6 +890,8 @@ mod tests {
         assert_eq!(word::<UpdateRoute>("new-word"), UpdateRoute::Unknown);
         assert_eq!(word::<UpdateKind>("new-word"), UpdateKind::Unknown);
         assert_eq!(word::<NoUpdateReason>("new-word"), NoUpdateReason::Unknown);
+        assert_eq!(word::<BotResult>("new-word"), BotResult::Unknown);
+        assert_eq!(word::<BotMark>("new-word"), BotMark::Unknown);
         // 아는 글은 그 낱말로 읽습니다. (받아 주는 갈래가 모든 글을 삼키지 않습니다)
         assert_eq!(word::<DeployState>("no-docker"), DeployState::NoDocker);
         // 모르던 글은 다시 쓰면 받아 주는 낱말의 글이 됩니다.
@@ -1002,7 +1056,7 @@ mod tests {
     // 떠 있는 것의 낱말은 다른 꼴로 적은 글도 받아 주는 낱말로 읽지만, 글이 아닌 값은 낱말로 읽지 않습니다.
     #[test]
     fn a_word_spelled_another_way_is_caught_but_a_number_is_not_a_word() {
-        // 6단계의 낱말은 다른 꼴의 글을 읽지 않지만 이 열셋은 받아 줍니다.
+        // 6단계의 낱말은 다른 꼴의 글을 읽지 않지만 이 열다섯은 받아 줍니다.
         for text in ["no_docker", "NoDocker", ""] {
             assert_eq!(word::<DeployState>(text), DeployState::Unknown, "{text}");
         }
@@ -1062,7 +1116,7 @@ mod tests {
         }
     }
 
-    // 낱말 열셋 모두에서 읽는 쪽과 쓰는 쪽이 모든 변형을 같은 글로 적습니다.
+    // 낱말 열다섯 모두에서 읽는 쪽과 쓰는 쪽이 모든 변형을 같은 글로 적습니다.
     #[test]
     fn the_reader_and_the_writer_spell_every_word_alike() {
         alike(DeployState::ALL, DeployState::written, 10);
@@ -1078,6 +1132,8 @@ mod tests {
         alike(UpdateRoute::ALL, UpdateRoute::written, 4);
         alike(UpdateKind::ALL, UpdateKind::written, 2);
         alike(NoUpdateReason::ALL, NoUpdateReason::written, 8);
+        alike(BotResult::ALL, BotResult::written, 4);
+        alike(BotMark::ALL, BotMark::written, 6);
     }
 
     // 올리기의 기록에 쓰는 낱말 넷의 글자다(결정 11).

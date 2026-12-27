@@ -1,17 +1,35 @@
-// system-ops agent init <봇 폴더>: 봇 폴더에 Claude Code의 훅 설정(설계 6.11)을 쓰고, 데이터 폴더에 봇 폴더를 적어 둡니다.
+// system-ops agent init --role watch|work <봇 폴더>: 봇 폴더에 그 봇의 Claude Code 설정을 씁니다.
+// 조회 봇(watch)은 실행 전 검사의 훅, 처리 봇(work)은 웹 도구 둘을 막는 설정입니다. 데이터 폴더에는 아무것도 쓰지 않습니다.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::agent::allow::{exe_ok, guard_command};
+use crate::agent::prompt::{BAD_EXE, exe_ok};
 use crate::net::cache::write_private;
 
-// 데이터 폴더에 봇 폴더를 적어 두는 파일입니다. agent list가 읽습니다.
-pub const BOT_FILE: &str = "agent-bot.json";
+// 역할을 적지 않았을 때의 글입니다. 표준 오류의 `오류: ` 뒤에 찍힙니다.
+pub const NO_ROLE: &str = "역할을 적으세요: --role watch(조회 봇)나 --role work(처리 봇)";
 // 표준 출력의 둘째 줄입니다. 오르카의 명령 글자는 찍지 않고 README로 보냅니다.
 pub const NEXT_LINE: &str =
     "다음 걸음은 README의 \"늘 켜 둔 맥에 설치하고 오르카에 연결하기\"입니다";
+
+// 봇의 역할입니다. 웹을 읽는 조회 봇은 묶고, 까는 처리 봇은 웹을 읽지 않습니다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Watch,
+    Work,
+}
+
+impl Role {
+    // 그 역할의 설정을 부르는 말입니다. 처리 봇의 것은 훅이 아닙니다.
+    fn what(self) -> &'static str {
+        match self {
+            Role::Watch => "훅 설정",
+            Role::Work => "설정",
+        }
+    }
+}
 
 // init이 견주고 쓰는 자리입니다. exe는 돌고 있는 실행 파일의 풀어 쓴 경로이고, 읽지 못했으면 None입니다.
 pub struct Places<'a> {
@@ -21,7 +39,7 @@ pub struct Places<'a> {
     pub exe: Option<&'a str>,
 }
 
-// 잘 끝난 꼴입니다. 경로는 훅 설정 파일의 것입니다.
+// 잘 끝난 꼴입니다. 경로는 설정 파일의 것입니다.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Done {
     Written(PathBuf),
@@ -37,7 +55,7 @@ pub enum Refused {
     Home,
     #[error("이 폴더는 봇 폴더로 쓸 수 없습니다: {0}를 품고 있습니다")]
     Holds(&'static str),
-    #[error("실행 파일의 경로에 쓸 수 없는 글자가 있습니다(영문, 숫자, ., _, -, / 만 됩니다)")]
+    #[error("{}", BAD_EXE)]
     BadExe,
     #[error("이미 다른 설정이 있습니다: {}. 지우거나 손으로 합친 뒤 다시 하세요", .0.display())]
     Different(PathBuf),
@@ -45,16 +63,18 @@ pub enum Refused {
     Io(anyhow::Error),
 }
 
-// 데이터 폴더에 적어 둔 봇 폴더를 읽은 꼴입니다.
-#[derive(Debug, PartialEq, Eq)]
-pub enum BotRead {
-    Missing,
-    Broken,
-    Dir(PathBuf),
+// 훅이 부르는 명령입니다.
+pub fn guard_command(exe: &str) -> String {
+    format!("{exe} agent guard")
 }
 
-// 봇 폴더의 .claude/settings.json에 쓰는 값입니다(설계 6.11). <exe>만 채우고 permissions.deny는 두지 않습니다.
-pub fn settings_value(exe: &str) -> Value {
+// 봇 폴더의 .claude/settings.json에 쓰는 값입니다.
+// 조회 봇의 값은 옛 봇 폴더의 것과 글자까지 같아야 합니다: 그대로 두어도 "이미 같은 설정"이 되어 조회 봇이 됩니다.
+// 처리 봇의 값은 실수로 웹을 읽는 것을 막을 뿐이고, 셸로 읽는 것은 막지 못합니다.
+pub fn settings_value(role: Role, exe: &str) -> Value {
+    if role == Role::Work {
+        return json!({ "permissions": { "deny": ["WebFetch", "WebSearch"] } });
+    }
     json!({
         "hooks": {
             "PreToolUse": [{
@@ -74,16 +94,16 @@ pub fn settings_value(exe: &str) -> Value {
 }
 
 // 새로 쓸 때의 글입니다: 들여 쓴 JSON에 줄바꿈 하나.
-pub fn settings_text(exe: &str) -> String {
-    let text =
-        serde_json::to_string_pretty(&settings_value(exe)).expect("JSON 값은 언제나 글로 바뀝니다");
+pub fn settings_text(role: Role, exe: &str) -> String {
+    let text = serde_json::to_string_pretty(&settings_value(role, exe))
+        .expect("JSON 값은 언제나 글로 바뀝니다");
     format!("{text}\n")
 }
 
-// 봇 폴더에 훅 설정을 씁니다. 차례: 실행 파일의 경로 → 봇 폴더가 있는가 → 홈이나 지킬 폴더를 품는가 →
-// .claude가 링크인가 → 있는 설정과 견주기 → 쓰기 → 데이터 폴더에 봇 폴더를 적기.
-// 다른 설정이 있으면 아무것도 쓰지 않습니다. 봇 폴더는 만들지 않습니다(봇은 오르카가 만듭니다).
-pub fn init(bot: &Path, places: &Places) -> Result<Done, Refused> {
+// 봇 폴더에 그 역할의 설정을 씁니다. 차례: 실행 파일의 경로 → 봇 폴더가 있는가 → 홈이나 지킬 폴더를 품는가 →
+// .claude가 링크인가 → 있는 설정과 견주기 → 쓰기.
+// 다른 설정(다른 역할의 것도)이 있으면 아무것도 쓰지 않습니다. 봇 폴더는 만들지 않습니다(봇은 오르카가 만듭니다).
+pub fn init(role: Role, bot: &Path, places: &Places) -> Result<Done, Refused> {
     let exe = match places.exe {
         Some(exe) if exe_ok(exe) => exe,
         _ => return Err(Refused::BadExe),
@@ -126,39 +146,22 @@ pub fn init(bot: &Path, places: &Places) -> Result<Done, Refused> {
     if std::fs::symlink_metadata(&dot).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(Refused::Different(dot));
     }
-    let done = match std::fs::read_to_string(&settings) {
+    match std::fs::read_to_string(&settings) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(value) if value == settings_value(exe) => Done::Same(settings),
-            _ => return Err(Refused::Different(settings)),
+            Ok(value) if value == settings_value(role, exe) => Ok(Done::Same(settings)),
+            _ => Err(Refused::Different(settings)),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if !dot.exists() {
                 std::fs::create_dir(&dot)
                     .map_err(|e| io(e, format!("폴더를 만들 수 없습니다: {}", dot.display())))?;
             }
-            write_private(&settings, &settings_text(exe), "훅 설정").map_err(Refused::Io)?;
-            Done::Written(settings)
+            write_private(&settings, &settings_text(role, exe), role.what())
+                .map_err(Refused::Io)?;
+            Ok(Done::Written(settings))
         }
-        Err(_) => return Err(Refused::Different(settings)),
-    };
-    let (data_dir, bot_file) = (places.data_dir, places.data_dir.join(BOT_FILE));
-    crate::net::cache::create_private_dir(data_dir).map_err(|e| {
-        io(
-            e,
-            format!("폴더를 만들 수 없습니다: {}", data_dir.display()),
-        )
-    })?;
-    // 경로가 UTF-8이 아니어서 JSON의 글로 바꾸지 못하면 쓰지 못한 것으로 봅니다.
-    let body = serde_json::to_value(&bot)
-        .map(|dir| json!({ "dir": dir }).to_string())
-        .map_err(|e| {
-            io(
-                e,
-                format!("봇 폴더 기록을 쓸 수 없습니다: {}", bot_file.display()),
-            )
-        })?;
-    write_private(&bot_file, &body, "봇 폴더 기록").map_err(Refused::Io)?;
-    Ok(done)
+        Err(_) => Err(Refused::Different(settings)),
+    }
 }
 
 // 읽기·쓰기의 실패에 무엇을 하던 중이었는지를 붙인 Io입니다.
@@ -195,37 +198,18 @@ pub fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 // 표준 출력의 두 줄입니다: 무엇을 했는지와 다음 걸음.
-pub fn done_lines(done: &Done) -> [String; 2] {
+pub fn done_lines(role: Role, done: &Done) -> [String; 2] {
     let first = match done {
-        Done::Written(path) => format!("훅 설정을 썼습니다: {}", path.display()),
+        Done::Written(path) => format!("{}을 썼습니다: {}", role.what(), path.display()),
         Done::Same(path) => format!("이미 같은 설정이 있습니다: {}", path.display()),
     };
     [first, NEXT_LINE.to_string()]
 }
 
-// 데이터 폴더에 적어 둔 봇 폴더를 읽습니다. 파일이 없으면 Missing, 읽지 못하거나 풀리지 않거나
-// dir이 절대 경로의 글이 아니면 Broken입니다.
-pub fn read_bot(data_dir: &Path) -> BotRead {
-    let text = match std::fs::read_to_string(data_dir.join(BOT_FILE)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BotRead::Missing,
-        Err(_) => return BotRead::Broken,
-    };
-    let value: Value = match serde_json::from_str(&text) {
-        Ok(value) => value,
-        Err(_) => return BotRead::Broken,
-    };
-    match value.get("dir").and_then(Value::as_str).map(Path::new) {
-        Some(dir) if dir.is_absolute() => BotRead::Dir(dir.to_path_buf()),
-        _ => BotRead::Broken,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::allow::{allowed, exe_ok, guard_command};
-    use crate::agent::prompt;
+    use crate::agent::guard;
     use serde_json::json;
     use std::path::{Path, PathBuf};
 
@@ -237,7 +221,10 @@ mod tests {
             "permissions": { "disableBypassPermissionsMode": "disable" }, "disableAutoMode": "disable", "env": { "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1" } });
         // 칸 하나하나가 설계의 값이다
         assert_eq!(
-            (settings_value(EXE), settings_text(EXE)),
+            (
+                settings_value(Role::Watch, EXE),
+                settings_text(Role::Watch, EXE)
+            ),
             (
                 want.clone(),
                 format!("{}\n", serde_json::to_string_pretty(&want).unwrap())
@@ -254,28 +241,26 @@ mod tests {
     #[test]
     fn the_hook_command_and_the_allowed_strings_share_the_exe() {
         let other = "/opt/demo-home/other/bin/system-ops";
-        let command = settings_value(other)["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let (exe, a) = (
-            command.strip_suffix(" agent guard").unwrap(),
-            allowed(other),
-        );
+        let command =
+            settings_value(Role::Watch, other)["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        let exe = command.strip_suffix(" agent guard").unwrap();
         assert_eq!(
+            (command.as_str(), exe),
+            (guard_command(other).as_str(), other)
+        );
+        // 훅에 적힌 경로로 도는 검사는 그 경로의 명령만 받는다
+        let judged = |path: &str| {
+            let input = json!({ "tool_name": "Bash", "tool_input": { "command": format!("{path} agent told") } });
+            guard::judge(input.to_string().as_bytes(), Some(exe)).0
+        };
+        assert_eq!(
+            (judged(other), judged(EXE)),
             (
-                command.as_str(),
-                exe,
-                a.list.split(' ').next(),
-                a.update.split(' ').next(),
-                a.told.split(' ').next()
-            ),
-            (
-                guard_command(other).as_str(),
-                other,
-                Some(other),
-                Some(other),
-                Some(other)
+                guard::Verdict::Allow(guard::Which::Told),
+                guard::Verdict::Deny(guard::Why::Command)
             )
         );
     }
@@ -300,8 +285,9 @@ mod tests {
             self.root.join(name)
         }
 
-        fn run_as(&self, bot: &str, exe: Option<&str>) -> Result<Done, Refused> {
+        fn run_as(&self, role: Role, bot: &str, exe: Option<&str>) -> Result<Done, Refused> {
             init(
+                role,
                 &self.at(bot),
                 &Places {
                     home: &self.at("home"),
@@ -313,16 +299,21 @@ mod tests {
         }
 
         fn run(&self, bot: &str) -> Result<Done, Refused> {
-            self.run_as(bot, Some(EXE))
+            self.run_as(Role::Watch, bot, Some(EXE))
         }
 
         fn settings(&self) -> PathBuf {
             self.at("bot/.claude/settings.json")
         }
 
-        fn bot_file(&self) -> PathBuf {
-            self.at("data/agent-bot.json")
+        fn data_is_empty(&self) -> bool {
+            empty(&self.at("data"))
         }
+    }
+
+    // 폴더가 있고 비어 있는가
+    fn empty(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().next().is_none()
     }
 
     fn mode(path: &Path) -> u32 {
@@ -336,33 +327,31 @@ mod tests {
     }
 
     #[test]
-    fn init_writes_the_settings_and_the_bot_file() {
+    fn init_writes_the_settings_and_nothing_else() {
         let r = Rig::new();
         std::os::unix::fs::symlink(r.at("bot"), r.at("link")).unwrap();
-        // 데이터 폴더가 아직 없으면 만든다
-        std::fs::remove_dir(r.at("data")).unwrap();
         // 링크로 줘도 풀어 쓴 경로다. .claude를 만들고 쓴다
         assert_eq!(r.run("link").unwrap(), Done::Written(r.settings()));
         assert_eq!(
             (
                 std::fs::read_to_string(r.settings()).unwrap(),
-                std::fs::read_to_string(r.bot_file()).unwrap()
+                mode(&r.settings())
             ),
-            (
-                settings_text(EXE),
-                json!({ "dir": r.at("bot") }).to_string()
-            )
+            (settings_text(Role::Watch, EXE), 0o600)
         );
+        assert!(r.data_is_empty());
+        // 데이터 폴더가 없어도 만들지 않는다. 두 역할이 같다
+        std::fs::remove_dir(r.at("data")).unwrap();
+        for role in [Role::Watch, Role::Work] {
+            std::fs::remove_dir_all(r.at("bot/.claude")).unwrap();
+            assert_eq!(
+                r.run_as(role, "bot", Some(EXE)).unwrap(),
+                Done::Written(r.settings())
+            );
+            assert!(!r.at("data").exists(), "{role:?}");
+        }
         assert_eq!(
-            (
-                mode(&r.settings()),
-                mode(&r.bot_file()),
-                read_bot(&r.at("data"))
-            ),
-            (0o600, 0o600, BotRead::Dir(r.at("bot")))
-        );
-        assert_eq!(
-            done_lines(&Done::Written(r.settings())),
+            done_lines(Role::Watch, &Done::Written(r.settings())),
             [
                 format!("훅 설정을 썼습니다: {}", r.settings().display()),
                 "다음 걸음은 README의 \"늘 켜 둔 맥에 설치하고 오르카에 연결하기\"입니다"
@@ -372,13 +361,12 @@ mod tests {
     }
 
     #[test]
-    fn init_on_the_same_settings_says_so_and_rewrites_the_bot_file() {
+    fn an_old_bot_folder_is_already_the_watch_bot() {
         let r = Rig::new();
         std::fs::create_dir(r.at("bot/.claude")).unwrap();
         // 칸의 차례와 공백이 달라도 값이 같으면 같은 설정이다
         let same = r#"{"env":{"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS":"1"},  "disableAutoMode":"disable", "permissions":{"disableBypassPermissionsMode":"disable"}, "hooks":{"PreToolUse":[{"hooks":[{"onFailure":"block","timeout":10,"command":"EXE agent guard","type":"command"}],"matcher":"*"}]}}"#.replace("EXE", EXE);
         std::fs::write(r.settings(), &same).unwrap();
-        std::fs::write(r.bot_file(), r#"{"dir":"/opt/demo-home/old-bot"}"#).unwrap();
         // 설정 파일은 건드리지 않는다
         assert_eq!(
             (
@@ -387,17 +375,63 @@ mod tests {
             ),
             (Done::Same(r.settings()), same)
         );
-        // 다른 폴더가 적혀 있던 agent-bot.json이 바뀐다
+        assert!(r.data_is_empty());
+        for role in [Role::Watch, Role::Work] {
+            assert_eq!(
+                done_lines(role, &Done::Same(r.settings())),
+                [
+                    format!("이미 같은 설정이 있습니다: {}", r.settings().display()),
+                    NEXT_LINE.to_string()
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn the_work_settings_only_turn_off_the_web() {
+        let r = Rig::new();
+        let want = json!({ "permissions": { "deny": ["WebFetch", "WebSearch"] } });
+        assert_eq!(settings_value(Role::Work, EXE), want);
+        let done = r.run_as(Role::Work, "bot", Some(EXE)).unwrap();
+        assert_eq!(done, Done::Written(r.settings()));
         assert_eq!(
             (
-                read_bot(&r.at("data")),
-                done_lines(&Done::Same(r.settings()))[0].clone()
+                std::fs::read_to_string(r.settings()).unwrap(),
+                mode(&r.settings())
             ),
             (
-                BotRead::Dir(r.at("bot")),
-                format!("이미 같은 설정이 있습니다: {}", r.settings().display())
+                format!("{}\n", serde_json::to_string_pretty(&want).unwrap()),
+                0o600
             )
         );
+        assert_eq!(
+            done_lines(Role::Work, &done),
+            [
+                format!("설정을 썼습니다: {}", r.settings().display()),
+                NEXT_LINE.to_string()
+            ]
+        );
+        assert_eq!(
+            r.run_as(Role::Work, "bot", Some(EXE)).unwrap(),
+            Done::Same(r.settings())
+        );
+        assert!(r.data_is_empty());
+    }
+
+    #[test]
+    fn one_folder_cannot_be_both_bots() {
+        for (first, second) in [(Role::Watch, Role::Work), (Role::Work, Role::Watch)] {
+            let r = Rig::new();
+            r.run_as(first, "bot", Some(EXE)).unwrap();
+            assert!(
+                matches!(r.run_as(second, "bot", Some(EXE)), Err(Refused::Different(path)) if path == r.settings()),
+                "{first:?} {second:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(r.settings()).unwrap(),
+                settings_text(first, EXE)
+            );
+        }
     }
 
     #[test]
@@ -408,10 +442,10 @@ mod tests {
             "이미 다른 설정이 있습니다: {}. 지우거나 손으로 합친 뒤 다시 하세요",
             r.settings().display()
         );
-        // 훅의 경로가 다른 것, 칸이 하나 더 있는 것, 빈 객체. 없던 agent-bot.json은 없는 채다
+        // 훅의 경로가 다른 것, 칸이 하나 더 있는 것, 빈 객체. 데이터 폴더는 빈 채다
         for other in [
-            settings_text("/opt/demo-home/other/system-ops"),
-            settings_text(EXE).replacen('{', "{\"model\":\"demo\",", 1),
+            settings_text(Role::Watch, "/opt/demo-home/other/system-ops"),
+            settings_text(Role::Watch, EXE).replacen('{', "{\"model\":\"demo\",", 1),
             "{}".to_string(),
         ] {
             std::fs::write(r.settings(), &other).unwrap();
@@ -419,17 +453,17 @@ mod tests {
                 (
                     refused(r.run("bot")),
                     std::fs::read_to_string(r.settings()).unwrap(),
-                    r.bot_file().exists()
+                    r.data_is_empty()
                 ),
-                (want.clone(), other, false)
+                (want.clone(), other, true)
             );
         }
-        // 있던 것은 그대로다
-        std::fs::write(r.bot_file(), "demo").unwrap();
+        // 옛 판이 데이터 폴더에 남긴 것은 그대로다
+        std::fs::write(r.at("data/demo.json"), "demo").unwrap();
         assert_eq!(
             (
                 refused(r.run("bot")),
-                std::fs::read_to_string(r.bot_file()).unwrap()
+                std::fs::read_to_string(r.at("data/demo.json")).unwrap()
             ),
             (want, "demo".to_string())
         );
@@ -454,7 +488,7 @@ mod tests {
         assert!(
             matches!(r.run("bot"), Err(Refused::Different(_)))
                 && r.settings().is_dir()
-                && !r.bot_file().exists()
+                && r.data_is_empty()
         );
     }
 
@@ -472,7 +506,7 @@ mod tests {
         assert!(
             !r.at("none").exists()
                 && std::fs::read_to_string(r.at("file")).unwrap() == "demo"
-                && !r.bot_file().exists()
+                && r.data_is_empty()
         );
     }
 
@@ -483,12 +517,12 @@ mod tests {
             (
                 refused(r.run("home")),
                 r.at("home/.claude").exists(),
-                r.bot_file().exists()
+                r.data_is_empty()
             ),
             (
                 "홈 폴더는 봇 폴더로 쓸 수 없습니다".to_string(),
                 false,
-                false
+                true
             )
         );
     }
@@ -523,17 +557,18 @@ mod tests {
             ("d", "실행 파일의 폴더"),
         ] {
             assert_eq!(
-                refused(init(&r.at(bot), &places)),
+                refused(init(Role::Watch, &r.at(bot), &places)),
                 format!("이 폴더는 봇 폴더로 쓸 수 없습니다: {word}를 품고 있습니다"),
                 "{bot}"
             );
-            assert!(!r.at(bot).join(".claude").exists() && !data.join(BOT_FILE).exists());
+            assert!(!r.at(bot).join(".claude").exists() && empty(&data));
         }
         // .ssh가 아직 없고 홈을 링크로 줘도 홈 위의 폴더는 거절이다
         std::fs::remove_dir(r.at("c/demo-home/.ssh")).unwrap();
         std::os::unix::fs::symlink(&home, r.at("h")).unwrap();
         assert_eq!(
             refused(init(
+                Role::Watch,
                 &r.at("c"),
                 &Places {
                     home: &r.at("h"),
@@ -557,9 +592,7 @@ mod tests {
                 "이 폴더는 봇 폴더로 쓸 수 없습니다: 설정 폴더를 품고 있습니다".to_string()
             )
         );
-        assert!(
-            !r.at("home/.claude").exists() && !r.at(".claude").exists() && !r.bot_file().exists()
-        );
+        assert!(!r.at("home/.claude").exists() && !r.at(".claude").exists() && r.data_is_empty());
         // 봇 폴더 안의 .claude가 홈의 .claude로 가는 링크여도 거절하고 그 안에 쓰지 않는다
         std::fs::create_dir(r.at("home/.claude")).unwrap();
         std::os::unix::fs::symlink(r.at("home/.claude"), r.at("bot/.claude")).unwrap();
@@ -567,7 +600,7 @@ mod tests {
         assert!(
             matches!(r.run("bot"), Err(Refused::Different(path)) if path == r.at("bot/.claude"))
         );
-        assert!(!r.at("home/.claude/settings.json").exists() && !r.bot_file().exists());
+        assert!(!r.at("home/.claude/settings.json").exists() && r.data_is_empty());
     }
 
     #[test]
@@ -611,145 +644,38 @@ mod tests {
         };
         // 홈 자신과 홈을 품은 폴더를 다른 이름으로 줘도 거절이다
         assert_eq!(
-            (refused(init(&home, &places)), refused(init(&root, &places))),
+            (
+                refused(init(Role::Watch, &home, &places)),
+                refused(init(Role::Watch, &root, &places))
+            ),
             (
                 "홈 폴더는 봇 폴더로 쓸 수 없습니다".to_string(),
                 "이 폴더는 봇 폴더로 쓸 수 없습니다: .ssh를 품고 있습니다".to_string()
             )
         );
-        assert!(
-            !r.at("home/.claude").exists()
-                && !r.at(".claude").exists()
-                && !data.join(BOT_FILE).exists()
-        );
+        assert!(!r.at("home/.claude").exists() && !r.at(".claude").exists() && empty(&data));
     }
 
     #[test]
-    fn an_exe_outside_the_rule_refuses_init_and_prompt() {
+    fn an_exe_outside_the_rule_refuses_init() {
         let (r, text) = (
             Rig::new(),
             "실행 파일의 경로에 쓸 수 없는 글자가 있습니다(영문, 숫자, ., _, -, / 만 됩니다)",
         );
         for exe in [None, Some("/opt/demo home/system-ops"), Some("system-ops")] {
             // 없는 폴더보다 먼저다
-            assert_eq!(
-                (
-                    refused(r.run_as("bot", exe)),
-                    refused(r.run_as("none", exe))
-                ),
-                (text.to_string(), text.to_string()),
-                "{exe:?}"
-            );
-            let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
-            assert_eq!(
-                (
-                    prompt::run(exe, &mut out, &mut err),
-                    out,
-                    String::from_utf8(err).unwrap()
-                ),
-                (1, Vec::new(), format!("오류: {text}\n"))
-            );
+            for role in [Role::Watch, Role::Work] {
+                assert_eq!(
+                    (
+                        refused(r.run_as(role, "bot", exe)),
+                        refused(r.run_as(role, "none", exe))
+                    ),
+                    (text.to_string(), text.to_string()),
+                    "{role:?} {exe:?}"
+                );
+            }
         }
         // 아무것도 쓰지 않는다
-        assert!(!r.at("bot/.claude").exists() && !r.bot_file().exists());
-        // 견줌: 규칙 안의 경로면 지침 글을 찍고 0이다
-        let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
-        assert_eq!(
-            (prompt::run(Some(EXE), &mut out, &mut err), out, err),
-            (0, prompt::prompt_text(EXE).into_bytes(), Vec::new())
-        );
-    }
-
-    #[test]
-    fn a_failed_bot_file_write_is_an_error() {
-        let r = Rig::new();
-        std::fs::remove_dir(r.at("data")).unwrap();
-        // 데이터 폴더의 자리에 파일
-        std::fs::write(r.at("data"), "demo").unwrap();
-        let got = r.run("bot");
-        assert!(matches!(got, Err(Refused::Io(_))), "{got:?}");
-        assert!(
-            refused(got).contains(&r.at("data").display().to_string())
-                && std::fs::read_to_string(r.at("data")).unwrap() == "demo"
-        );
-    }
-
-    #[test]
-    fn the_bot_file_is_apart_from_the_state_file() {
-        let r = Rig::new();
-        std::fs::write(r.at("data/agent.json"), "{}").unwrap();
-        r.run("bot").unwrap();
-        let mut names: Vec<String> = std::fs::read_dir(r.at("data"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        // init이 데이터 폴더에 쓴 것은 agent-bot.json 하나이고 상태 파일은 그대로다
-        names.sort();
-        assert_eq!(
-            (
-                names,
-                std::fs::read_to_string(r.at("data/agent.json"))
-                    .unwrap()
-                    .as_str(),
-                BOT_FILE
-            ),
-            (
-                vec!["agent-bot.json".to_string(), "agent.json".to_string()],
-                "{}",
-                "agent-bot.json"
-            )
-        );
-        std::fs::remove_file(r.at("data/agent.json")).unwrap();
-        assert_eq!(read_bot(&r.at("data")), BotRead::Dir(r.at("bot")));
-    }
-
-    #[test]
-    fn read_bot_tells_missing_broken_and_a_folder() {
-        let d = tempfile::tempdir().unwrap();
-        assert_eq!(
-            (read_bot(d.path()), read_bot(&d.path().join("none"))),
-            (BotRead::Missing, BotRead::Missing)
-        );
-        for broken in [
-            "",
-            "{",
-            "[]",
-            r#"{"dir":7}"#,
-            r#"{"dir":"bot"}"#,
-            r#"{"dir":"./bot"}"#,
-            r#"{"dir":""}"#,
-            r#"{"folder":"/opt/demo-home/bot"}"#,
-        ] {
-            std::fs::write(d.path().join(BOT_FILE), broken).unwrap();
-            assert_eq!(read_bot(d.path()), BotRead::Broken, "{broken:?}");
-        }
-        std::fs::write(d.path().join(BOT_FILE), r#"{"dir":"/opt/demo-home/bot"}"#).unwrap();
-        assert_eq!(
-            read_bot(d.path()),
-            BotRead::Dir(PathBuf::from("/opt/demo-home/bot"))
-        );
-        // 읽지 못하는 것(그 자리의 폴더)은 깨진 것이다
-        std::fs::remove_file(d.path().join(BOT_FILE)).unwrap();
-        std::fs::create_dir(d.path().join(BOT_FILE)).unwrap();
-        assert_eq!(read_bot(d.path()), BotRead::Broken);
-    }
-
-    #[test]
-    fn init_makes_a_missing_data_folder_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let r = Rig::new();
-        std::fs::remove_dir(r.at("data")).unwrap();
-        assert!(r.run("bot").is_ok());
-        assert_eq!(
-            (
-                r.bot_file().is_file(),
-                std::fs::metadata(r.at("data"))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777
-            ),
-            (true, 0o700)
-        );
+        assert!(!r.at("bot/.claude").exists() && r.data_is_empty());
     }
 }

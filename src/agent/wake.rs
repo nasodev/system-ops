@@ -1,5 +1,5 @@
 // agent wake: 오르카가 봇을 깨우기 전에 돌리는 먼저 확인입니다(설계 6.2). 실행 잠금 → 설정 → 표시 → 깨끗한 복사본 맞추기
-// → 점검(원격을 견주지 않음) → 시도 기록 치우기 → 마른 고르기 → 알림의 표 → 새 것 → 상태 파일 저장의 차례로 돌고, 종료 코드 0·10·11로 깨울지를 알립니다.
+// → 점검(원격을 견주지 않음) → 시도 기록 치우기 → 항목마다의 사실 모으기와 마른 고르기 → 알림의 표 → 새 것 → 상태 파일 저장의 차례로 돌고, 종료 코드 0·10·11로 깨울지를 알립니다.
 // 아무것도 올리지 않습니다. 고르기는 지금의 update 함수의 마른 실행 그대로이고 여기서 다시 짓지 않습니다.
 // 표준 출력과 표준 오류에는 고정된 글만 실립니다(이 파일의 글, quiet::UNEXPECTED, 수용 목록의 수를 세는 한 줄 accept::count_line). 점검의 경고, 설정의 안내, 오류 글, 맞지 않는 수용 항목의 id, 복사본을 맞춘 줄은 agent-wake.log에만 남깁니다.
 
@@ -10,10 +10,13 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 
 use crate::accept;
+use crate::agent::did::{self, Did};
 use crate::agent::fresh::{self, RunFacts};
+use crate::agent::items::{self, Draft, Tries};
 use crate::agent::log::{self, WAKE_LOG};
-use crate::agent::model::{Kind, NoteWord, SavedList};
+use crate::agent::model::{Handed, Kind, NoteWord, SavedList, Word};
 use crate::agent::notice::{self, Inputs, Note};
+use crate::agent::orders::{self, Look};
 use crate::agent::state::{self, Run, Was};
 use crate::agent::{guard, list, quiet};
 use crate::check::{self, CheckError, CheckFailure, CheckOptions, CheckOutcome, run_check_with};
@@ -22,8 +25,10 @@ use crate::devices::MarkState;
 use crate::flock::lock_within;
 use crate::net::cache::create_private_dir;
 use crate::net::token;
-use crate::report::Report;
-use crate::update::{self, attempts, line::Line};
+use crate::report::{DeviceSection, Report};
+use crate::update::attempts::{self, Attempt};
+use crate::update::gather::{Answer, Ask};
+use crate::update::{self, line::Line};
 
 // 데이터 폴더 안의 실행 잠금 파일입니다. agent wake만 쥡니다.
 pub const LOCK: &str = "agent.lock";
@@ -32,10 +37,12 @@ pub const LOCK_WAIT: Duration = Duration::from_secs(3);
 // 다른 점검이 돌고 있을 때 기다리는 윗값과, 다시 해 보는 간격입니다(다시 해 보기는 18번까지).
 pub const BUSY_WAIT: Duration = Duration::from_secs(90);
 pub const BUSY_RETRY: Duration = Duration::from_secs(5);
-// 시작한 지 이만큼 지났으면 고르지 않고 쪽지 late를 싣습니다.
+// 시작한 지 이만큼 지났으면 더 묻지도 고르지도 않고 쪽지 late를 싣습니다.
 pub const LATE_AFTER: Duration = Duration::from_secs(420);
 // 저장하는 때에 시작한 지 이만큼 지났으면 "끝남"을 적지 않습니다(다음 실행이 wake-cut을 싣습니다).
 pub const LONG_AFTER: Duration = Duration::from_secs(590);
+// 처리 봇에게 넘긴 것이 이만큼이 되도록 기다리면 쪽지 orders-waiting을 싣습니다.
+const ORDER_WAIT: chrono::Duration = chrono::Duration::hours(24);
 // 실행 잠금을 쥐지 못했을 때 표준 오류에 쓰는 글입니다.
 pub const BUSY_TEXT: &str = "다른 agent wake가 돌고 있습니다";
 // 할 일이 없을 때의 한 줄입니다.
@@ -57,11 +64,13 @@ pub enum Checked {
     },
 }
 
-// 마른 고르기의 결과입니다. error는 줄과 함께 온 안쪽 오류의 글입니다.
+// 사실 모으기와 마른 고르기의 결과입니다. lines가 None이면 시간이 지나 고르지 않은 것이고, error는 줄과 함께 온 안쪽 오류의 글입니다.
+// answers는 물은 차례의 답입니다.
 #[derive(Clone, Debug)]
 pub struct Planned {
-    pub lines: Vec<Line>,
+    pub lines: Option<Vec<Line>>,
     pub error: Option<String>,
+    pub answers: Vec<Answer>,
 }
 
 // wake가 쓰는 부품입니다. run이 진짜 것을 짓고, 시험은 지어낸 것을 넘깁니다.
@@ -80,11 +89,13 @@ pub struct Parts<'a> {
     pub offline: bool,
     pub load: &'a dyn Fn() -> anyhow::Result<Loaded>,
     pub check: &'a dyn Fn() -> Checked,
-    // Err는 시작하지 못한 까닭(StartError)의 글입니다.
-    pub plan: &'a dyn Fn() -> Result<Planned, String>,
+    // 물음마다의 사실을 모으고, 올려도 됨인 항목을 마른 실행으로 고릅니다. Err는 시작하지 못한 까닭(StartError)의 글입니다.
+    pub plan: &'a dyn Fn(&[Ask]) -> Result<Planned, String>,
+    // 바깥에 묻지 않을 이름의 무늬입니다. 점검이 쓰는 것과 같아야 합니다(설정의 무늬만이면 사설 꾸러미의 이름이 조회로 나갑니다).
+    pub private: &'a dyn Fn(&Config) -> Vec<String>,
     // 이 장비의 지역 시각 `M월 D일 HH:MM`입니다.
     pub stamp: &'a dyn Fn(DateTime<Utc>) -> String,
-    // 이 장비의 지역 날짜입니다(주간 요약의 날을 세고, 수용 목록의 until을 이 날짜로 보고, 프로그램의 취약점 알림과 OSV 조회 실패의 알림이 다시 새 것이 되는 날을 셉니다).
+    // 이 장비의 지역 날짜입니다(주간 요약의 날을 세고, 수용 목록의 until을 이 날짜로 보고, 프로그램의 취약점 알림과 취약점·최신 조회 실패의 알림이 다시 새 것이 되는 날을 셉니다).
     pub day: &'a dyn Fn(DateTime<Utc>) -> chrono::NaiveDate,
     // agent-wake.log로 가는 글입니다.
     pub log: &'a dyn Fn(&str),
@@ -100,9 +111,9 @@ pub struct Woke {
     pub err: Option<String>,
 }
 
-// 코드 0의 줄입니다.
-pub fn wake_line(upgrades: usize, fresh: usize, weekly: bool) -> String {
-    let line = format!("깨움: 올릴 것 {upgrades}, 새 알림 {fresh}");
+// 코드 0의 줄입니다. settled는 봇이 깔 때가 된 항목의 수입니다.
+pub fn wake_line(settled: usize, fresh: usize, weekly: bool) -> String {
+    let line = format!("깨움: 올릴 것 {settled}, 새 알림 {fresh}");
     if weekly {
         format!("{line}, 주간 요약")
     } else {
@@ -111,15 +122,15 @@ pub fn wake_line(upgrades: usize, fresh: usize, weekly: bool) -> String {
 }
 
 // 코드 11의 줄입니다. word는 쪽지의 낱말, since는 그 쪽지가 이어지기 시작한 때의 지역 시각입니다.
+// 쪽지 orders-waiting의 since는 넘긴 것들이 하루를 넘긴 때 가운데 가장 늦은 것입니다.
 pub fn skip_line(word: &str, since: &str) -> String {
     format!("건너뜀: 알린 실패가 이어지는 중 ({word}, {since}부터)")
 }
 
 // 실행 하나를 돌립니다(설계 6.2의 0~10). 아무것도 올리지 않습니다.
 pub fn wake(parts: &Parts) -> Woke {
-    let now = || {
-        state::secs(parts.now + chrono::Duration::from_std((parts.elapsed)()).unwrap_or_default())
-    };
+    let exact = || parts.now + chrono::Duration::from_std((parts.elapsed)()).unwrap_or_default();
+    let now = || state::secs(exact());
     let log = |text: &str| (parts.log)(text);
 
     // 0. 실행 잠금. 첫 실행에는 데이터 폴더가 아직 없을 수 있어 먼저 만듭니다(실패는 바로 아래의 잠금에서 드러납니다).
@@ -142,17 +153,17 @@ pub fn wake(parts: &Parts) -> Woke {
             };
         }
     };
-    // 지난 목록, 지난번이 끊겼는지, 서 있는 "검사가 보이지 않은 때"를 꺼내고 "시작함"을 적습니다.
+    // 지난 목록과 지난번이 끊겼는지를 꺼내고 "시작함"을 적습니다.
     let started = now();
     let opened = state::change(parts.data_dir, started, parts.lock_wait, |s, was| {
-        let last = (s.list.clone(), s.run.cut(), s.guard_unseen, was);
+        let last = (s.list.clone(), s.run.cut(), was);
         s.run = Run {
             started: Some(started),
             ended: None,
         };
         last
     });
-    let (prev, cut, guard_unseen, was) = opened.out;
+    let (prev, cut, was) = opened.out;
     if was == Was::Broken {
         log(BROKEN_TEXT);
     }
@@ -164,12 +175,6 @@ pub fn wake(parts: &Parts) -> Woke {
         notes.push(Note {
             word: NoteWord::WakeCut,
             since: None,
-        });
-    }
-    if let Some(since) = guard_unseen {
-        notes.push(Note {
-            word: NoteWord::Guard,
-            since: Some(since),
         });
     }
 
@@ -216,6 +221,10 @@ pub fn wake(parts: &Parts) -> Woke {
     };
     let mut good_at = None;
     let mut unmatched = 0;
+    // 항목의 초안과 그 답입니다. 좋은 점검이 아니거나 오프라인이면 None이고, 그때는 항목이 비고 처음 본 때의 표도 그대로입니다.
+    let mut gathered: Option<(Vec<Draft>, Vec<Answer>)> = None;
+    // 표를 지은 보고서 둘(personal, local)입니다. 저장할 때 새로 읽은 최신을 알림에 맞추는 데 다시 봅니다.
+    let mut reports: (Option<Report>, Option<Report>) = (None, None);
     let built = match &loaded {
         // 1·2번에서 멈춘 목록은 쪽지뿐입니다.
         None => notice::notes_only(&notes, prev.as_ref(), now()),
@@ -259,36 +268,54 @@ pub fn wake(parts: &Parts) -> Woke {
             if facts.good_check {
                 // 5. 방금 읽은 버전으로 시도 기록을 치웁니다.
                 sweep(parts, cfg, personal.as_ref(), local.as_ref());
-                // 6. 마른 고르기.
-                if guard_unseen.is_some() || parts.offline {
-                    // 고르지 않은 실행입니다(쪽지는 guard가 이미 실렸고, 오프라인은 쪽지가 없습니다).
-                } else if !has_allowed_program(cfg) {
-                    facts.planned = true;
-                } else if (parts.elapsed)() >= LATE_AFTER {
-                    // 시작한 지 420초가 지났으면 고르지 않습니다(고르지 않은 실행입니다).
-                    log("시작한 지 420초가 지나 이번에는 고르지 않았습니다");
-                    notes.push(note(NoteWord::Late));
-                } else {
-                    match (parts.plan)() {
-                        Ok(Planned { lines, error }) if lines.is_empty() && error.is_some() => {
-                            log(&format!(
-                                "고르기가 줄 없이 끝났습니다: {}",
-                                error.unwrap_or_default()
-                            ));
-                            notes.push(note(NoteWord::PlanError));
-                        }
-                        Ok(Planned { lines, error }) => {
-                            if let Some(error) = error {
-                                log(&format!("고르기의 안쪽 오류: {error}"));
+                // 6. 항목마다의 사실 모으기와 마른 고르기. 조회 하나를 함께 씁니다. 오프라인은 묻지도 고르지도 않고 쪽지도 없습니다.
+                if !parts.offline {
+                    let private = (parts.private)(cfg);
+                    let drafts = items::drafts(cfg, personal.as_ref(), local.as_ref(), &private);
+                    let asks: Vec<Ask> = drafts.iter().map(|draft| draft.ask.clone()).collect();
+                    // 모자라는 답은 아무것도 읽지 못한 것이 됩니다(items::settle).
+                    let mut answers = Vec::new();
+                    let is_late = || (parts.elapsed)() >= LATE_AFTER;
+                    let allowed = has_allowed_program(cfg);
+                    // 고를 항목이 없으면 고르기를 한 실행과 같습니다.
+                    facts.planned = !allowed;
+                    if asks.is_empty() && !allowed {
+                        // 물을 것도 고를 것도 없습니다.
+                    } else if is_late() {
+                        log("시작한 지 420초가 지나 이번에는 묻지도 고르지도 않았습니다");
+                        notes.push(note(NoteWord::Late));
+                    } else {
+                        match (parts.plan)(&asks) {
+                            Ok(planned) => {
+                                answers = planned.answers;
+                                // 고르지 않았거나, 물은 것이 있는데 끝났을 때 늦었으면 묻지 못한 칸이 있을 수 있습니다.
+                                if planned.lines.is_none() || (!asks.is_empty() && is_late()) {
+                                    log(
+                                        "시작한 지 420초가 지나 남은 물음이나 고르기를 하지 않았을 수 있습니다",
+                                    );
+                                    notes.push(note(NoteWord::Late));
+                                }
+                                match (planned.lines, planned.error) {
+                                    (Some(lines), Some(error)) if lines.is_empty() => {
+                                        log(&format!("고르기가 줄 없이 끝났습니다: {error}"));
+                                        notes.push(note(NoteWord::PlanError));
+                                    }
+                                    (lines, error) => {
+                                        if let Some(error) = error {
+                                            log(&format!("고르기의 안쪽 오류: {error}"));
+                                        }
+                                        facts.planned |= lines.is_some();
+                                        plan_lines = lines;
+                                    }
+                                }
                             }
-                            plan_lines = Some(lines);
-                            facts.planned = true;
-                        }
-                        Err(error) => {
-                            log(&format!("고르기를 시작하지 못했습니다: {error}"));
-                            notes.push(note(NoteWord::PlanError));
+                            Err(error) => {
+                                log(&format!("고르기를 시작하지 못했습니다: {error}"));
+                                notes.push(note(NoteWord::PlanError));
+                            }
                         }
                     }
+                    gathered = Some((drafts, answers));
                 }
             }
             // 수용 목록의 맞지 않는 항목입니다. id는 기록에만 남기고, 수는 끝에서 표준 오류의 한 줄이 됩니다.
@@ -305,7 +332,30 @@ pub fn wake(parts: &Parts) -> Woke {
                 log("시도 기록을 읽지 못해 빈 것으로 봅니다");
                 Vec::new()
             });
-            notice::build(&Inputs {
+            // 처리 봇에게 넘긴 것은 한 번만 봅니다. 점검을 하지 못한 실행도 쪽지는 정합니다. 넘긴 때는 초 아래까지 적혀 있어
+            // 자르지 않은 지금으로 봅니다(자르면 방금 넘긴 것이 앞날의 것이 되어 버린 것으로 보입니다).
+            let looked = exact();
+            let mut orders = orders::look(cfg, parts.data_dir, parts.config_file, looked)
+                .unwrap_or_else(|orders::Unreadable| {
+                    log("넘긴 것(agent-orders.json)이나 봇의 기록을 읽지 못했습니다");
+                    notes.push(note(NoteWord::State));
+                    Vec::new()
+                });
+            // 지운 항목이나 봇이 깔지 않게 된 항목은 보지 않습니다. 그것 때문에 쪽지가 끝없이 남지 않게 합니다.
+            orders.retain(|look| look.yours);
+            notes.extend(order_notes(&orders, looked));
+            if let Some((drafts, answers)) = &mut gathered {
+                let did = did::read(parts.data_dir).unwrap_or_else(|_| {
+                    log("봇의 기록(agent-did.json)을 읽지 못해 빈 것으로 봅니다");
+                    // 넘긴 것이 없으면 위의 look이 이 파일을 읽지 않아 여기서도 싣습니다. 둘 다 실어도 키가 같아 목록에는 하나입니다.
+                    notes.push(note(NoteWord::State));
+                    Vec::new()
+                });
+                let (personal, local) = (personal.as_ref(), local.as_ref());
+                fill_last(cfg, personal, local, (&did, &tried), drafts, answers, now());
+                fill_order(drafts, &orders);
+            }
+            let built = notice::build(&Inputs {
                 cfg,
                 personal: personal.as_ref(),
                 local: local.as_ref(),
@@ -315,7 +365,9 @@ pub fn wake(parts: &Parts) -> Woke {
                 prev: prev.as_ref(),
                 accepted: &|id: &str| accept::accepts(&cfg.accepted, id, today),
                 now: now(),
-            })
+            });
+            reports = (personal, local);
+            built
         }
     };
 
@@ -328,6 +380,28 @@ pub fn wake(parts: &Parts) -> Woke {
     }
     let saved = state::change(parts.data_dir, made, parts.lock_wait, |s, _| {
         let mut built = built;
+        // 항목을 먼저 마칩니다: 새 것은 새로 읽은 최신으로 정합니다.
+        let mut items = match (gathered, &loaded) {
+            (Some((drafts, answers)), Some(loaded)) => {
+                let cfg = &loaded.cfg;
+                let items = items::settle(drafts, &answers, &mut s.seen, cfg, made);
+                let today = (parts.day)(made);
+                let inputs = Inputs {
+                    cfg,
+                    personal: reports.0.as_ref(),
+                    local: reports.1.as_ref(),
+                    plan: None,
+                    attempts: &[],
+                    notes: &[],
+                    prev: prev.as_ref(),
+                    accepted: &|id: &str| accept::accepts(&cfg.accepted, id, today),
+                    now: made,
+                };
+                notice::follow_items(&mut built, &items, &inputs);
+                items
+            }
+            _ => Vec::new(),
+        };
         fresh::settle_fresh(
             &mut s.told,
             &mut built.notices,
@@ -337,7 +411,8 @@ pub fn wake(parts: &Parts) -> Woke {
             parts.day,
         );
         let weekly = fresh::weekly_due(s.last_weekly, made, parts.day);
-        let list = list::saved(built, made, weekly);
+        items::fill_told(&mut items, &s.told);
+        let list = list::saved(built, items, made, weekly);
         s.list = Some(list.clone());
         if let Some(at) = good_at {
             s.last_good_check = Some(at);
@@ -352,9 +427,9 @@ pub fn wake(parts: &Parts) -> Woke {
     }
     // 10. 저장한 목록으로 정합니다(저장의 성패와 상관없습니다).
     let woke = decide(&saved.out, parts.stamp);
-    // 실행 잠금을 놓기 전에 두 기록을 끝 500줄로 줄입니다. 줄이는 사이에 덧붙은 줄은 잃을 수 있습니다.
-    log::trim(parts.data_dir, log::WAKE_LOG);
-    log::trim(parts.data_dir, guard::LOG);
+    // 실행 잠금을 놓기 전에 두 기록을 끝 500줄과 5,000줄로 줄입니다. 줄이는 사이에 덧붙은 줄은 잃을 수 있습니다.
+    log::trim(parts.data_dir, log::WAKE_LOG, log::MAX_LINES);
+    log::trim(parts.data_dir, guard::LOG, log::GUARD_LINES);
     if unmatched > 0 {
         return Woke {
             err: Some(accept::count_line(unmatched)),
@@ -403,11 +478,7 @@ fn installed_version(
     device: &str,
     name: &str,
 ) -> Option<String> {
-    let entry = cfg.devices.iter().find(|d| d.name == device)?;
-    notice::report_of(personal, local, entry)?
-        .devices
-        .iter()
-        .find(|section| section.name == device)?
+    section_of(cfg, personal, local, device)?
         .programs
         .iter()
         .find(|row| row.name == name)?
@@ -415,13 +486,103 @@ fn installed_version(
         .clone()
 }
 
-// 10번: 올릴 것이 있거나 새 알림(쪽지 포함)이 있거나 주간 차례이면 0, 아니고 쪽지가 있으면 11(가장 이른 쪽지), 그 밖은 10입니다.
+// 그 장비의 구분인 보고서(notice::report_of)에서 그 장비의 구역입니다.
+fn section_of<'a>(
+    cfg: &Config,
+    personal: Option<&'a Report>,
+    local: Option<&'a Report>,
+    device: &str,
+) -> Option<&'a DeviceSection> {
+    let entry = cfg.devices.iter().find(|d| d.name == device)?;
+    notice::report_of(personal, local, entry)?
+        .devices
+        .iter()
+        .find(|section| section.name == device)
+}
+
+// 초안마다 지난 시도(last)를 채웁니다. 장비의 올리기 기록은 이번 보고서의 구역에서 읽고, 장비에 다시 들어가지 않습니다.
+fn fill_last(
+    cfg: &Config,
+    personal: Option<&Report>,
+    local: Option<&Report>,
+    (did, attempts): (&[Did], &[Attempt]),
+    drafts: &mut [Draft],
+    answers: &[Answer],
+    now: DateTime<Utc>,
+) {
+    for (at, draft) in drafts.iter_mut().enumerate() {
+        let device = draft.device.as_str();
+        let did: Vec<Did> = did.iter().filter(|d| d.device == device).cloned().collect();
+        let attempts: Vec<Attempt> = attempts
+            .iter()
+            .filter(|attempt| attempt.device == device)
+            .cloned()
+            .collect();
+        let tries = Tries {
+            did: &did,
+            log: section_of(cfg, personal, local, device).and_then(|s| s.update_log.as_ref()),
+            attempts: &attempts,
+        };
+        let dates = answers.get(at).and_then(|answer| answer.dates.as_deref());
+        draft.item.last = items::last_of(&draft.name, &draft.ask.installed, &tries, dates, now);
+    }
+}
+
+// 초안마다 처리 봇에게 넘겨 기다리는 것(order)을 채웁니다. orders는 봇이 깔 수 있는 항목의 것만입니다.
+fn fill_order(drafts: &mut [Draft], orders: &[Look]) {
+    for draft in drafts {
+        // 한 항목에 기다리는 것은 하나입니다.
+        let waiting = orders.iter().find(|look| {
+            look.state == orders::State::Waiting
+                && look.order.device == draft.device
+                && look.order.name == draft.name
+        });
+        draft.item.order = waiting.map(|look| Handed {
+            to: look.order.to.clone(),
+            why: Word::fixed(look.order.why.word()),
+            at: state::secs(look.order.at),
+        });
+    }
+}
+
+// 넘긴 것의 쪽지입니다: 하루가 지나도록 기다리는 것이 있음, 7일이 지나 버린 것이 있음.
+// 올리기가 도중에 끊긴 것(cut)은 다시 내주지 않지만, 시작에서 하루가 지나면 기다리는 것과 함께 셉니다.
+// 기다리는 것의 쪽지의 때는 하루를 넘긴 때 가운데 가장 늦은 것입니다. 새로 하루를 넘긴 것마다 키가 바뀌어 한 번씩 깨웁니다.
+fn order_notes(orders: &[Look], now: DateTime<Utc>) -> Vec<Note> {
+    let waiting = orders
+        .iter()
+        .filter_map(|look| match look.state {
+            orders::State::Waiting => Some(look.order.at),
+            _ if look.cut => look.order.started,
+            _ => None,
+        })
+        .filter(|from| now - *from >= ORDER_WAIT)
+        .max();
+    let dropped = orders
+        .iter()
+        .any(|look| look.state == orders::State::Dropped);
+    [
+        waiting.map(|from| Note {
+            word: NoteWord::OrdersWaiting,
+            since: Some(from + ORDER_WAIT),
+        }),
+        dropped.then(|| note(NoteWord::OrdersDropped)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+// 10번: 봇이 깔 때가 된 항목(items::settled_ready)이 있거나 새 알림(쪽지 포함)이 있거나 주간 차례이면 0, 아니고 쪽지가 있으면
+// 11(가장 이른 쪽지), 그 밖은 10입니다. 고르기가 고른 것(upgrades)만으로는 깨우지 않고, 잘려서 싣지 못한 항목은 세지 않습니다.
 fn decide(list: &SavedList, stamp: &dyn Fn(DateTime<Utc>) -> String) -> Woke {
     let fresh = list.notices.iter().filter(|n| n.fresh).count();
-    if !list.upgrades.is_empty() || fresh > 0 || list.weekly {
+    let settled = list.items.iter().filter(|i| items::settled_ready(i));
+    let settled = settled.count();
+    if settled > 0 || fresh > 0 || list.weekly {
         return Woke {
             code: 0,
-            out: Some(wake_line(list.upgrades.len(), fresh, list.weekly)),
+            out: Some(wake_line(settled, fresh, list.weekly)),
             err: None,
         };
     }
@@ -519,10 +680,10 @@ pub fn run() -> i32 {
             Utc::now(),
         ))
     };
-    // 고르기는 마른 실행 하나입니다. 장비에 올리는 글은 보내지 않습니다.
+    // 사실 모으기와 고르기는 마른 실행 하나입니다. 장비에 올리는 글은 보내지 않습니다.
     let edge = check::edge_from_env(&home, std::env::var_os);
     let token_file = token::beside(&cfg_path);
-    let plan = || {
+    let plan = |asks: &[Ask]| {
         let env = update::Env {
             load: &load,
             edge: &edge,
@@ -533,14 +694,20 @@ pub fn run() -> i32 {
         match update::start(update::Request::allowed(None, false, true), env) {
             Err(e) => Err(e.to_string()),
             Ok(started) => {
-                let finished = started.finish();
+                let got = started.gather_and_finish(asks, &|| clock.elapsed() >= LATE_AFTER);
+                let (lines, error) = match got.finished {
+                    Some(finished) => (Some(finished.lines), finished.error),
+                    None => (None, None),
+                };
                 Ok(Planned {
-                    lines: finished.lines,
-                    error: finished.error.map(|e| format!("{e:#}")),
+                    lines,
+                    error: error.map(|e| format!("{e:#}")),
+                    answers: got.answers,
                 })
             }
         }
     };
+    let private = |cfg: &Config| check::private_patterns(cfg, &home);
     let stamp = |t: DateTime<Utc>| list::stamp(t, &chrono::Local);
     let day = |t: DateTime<Utc>| t.with_timezone(&chrono::Local).date_naive();
     let write_log = |text: &str| log::append(&data_dir, WAKE_LOG, Utc::now(), text);
@@ -557,6 +724,7 @@ pub fn run() -> i32 {
         load: &load,
         check: &run_check,
         plan: &plan,
+        private: &private,
         stamp: &stamp,
         day: &day,
         log: &write_log,
@@ -574,8 +742,11 @@ pub fn run() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::did::DidResult;
+    use crate::agent::items::{SeenTable, SeenVersion};
     use crate::agent::list;
-    use crate::agent::model::{Kind, SavedList};
+    use crate::agent::model::{Kind, Notice, SavedList, Ver};
+    use crate::agent::orders::{Order, Why};
     use crate::agent::state::{self, Read, Run, State, ToldEntry};
     use crate::collect::device::{ProgramStatus, ProgramVersion};
     use crate::config::{Config, Loaded};
@@ -583,11 +754,18 @@ mod tests {
     use crate::flock::{Flock, lock_within};
     use crate::machine;
     use crate::model::{Category, Finding, Menu, SCHEMA_VERSION, Scope, Severity};
-    use crate::report::{DeviceSection, Report, ReportFile, write_report};
+    use crate::report::{
+        DeviceSection, Install, InstallKind, Report, ReportFile, UpdateKind, UpdateLog,
+        UpdateLogState, UpdateRecord, UpdateResult, UpdateRoute, write_report,
+    };
+    use crate::rules::program::ProgramSource;
     use crate::update::attempts::{self, Attempt};
+    use crate::update::gather::Malice;
     use crate::update::line::{Line, What};
+    use crate::update::version::{Candidate, Exact3};
     use chrono::{DateTime, FixedOffset, Utc};
     use std::cell::{Cell, RefCell};
+    use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -618,11 +796,32 @@ mod tests {
         }
     }
 
+    // 고르기까지 끝난 답입니다. 사실의 답은 Fake의 answers가 채웁니다.
+    fn chosen(lines: Vec<Line>, error: Option<&str>) -> Result<Planned, String> {
+        Ok(Planned {
+            lines: Some(lines),
+            error: error.map(String::from),
+            answers: vec![],
+        })
+    }
+
+    // 시간이 지나 고르지 않은 답입니다.
+    fn not_chosen() -> Result<Planned, String> {
+        Ok(Planned {
+            lines: None,
+            error: None,
+            answers: vec![],
+        })
+    }
+
     // 지어낸 부품입니다. 시작한 때는 늘 now()이고(set_start로 옮길 수 있습니다) 기다림은 모두 0입니다.
     struct Fake {
         root: tempfile::TempDir,
         checks: RefCell<Vec<Checked>>,
         plan: RefCell<Result<Planned, String>>,
+        answers: RefCell<Vec<Answer>>,
+        asked: RefCell<Vec<Vec<Ask>>>,
+        plan_ends: Cell<Option<Duration>>,
         hold: Cell<bool>,
         held: RefCell<Option<Flock>>,
         start: Cell<DateTime<Utc>>,
@@ -640,13 +839,14 @@ mod tests {
             let root = tempfile::tempdir().unwrap();
             std::fs::create_dir(root.path().join("config")).unwrap();
             std::fs::create_dir(root.path().join("data")).unwrap();
+            std::fs::create_dir(root.path().join("home")).unwrap();
             let fake = Fake {
                 root,
                 checks: RefCell::new(vec![Checked::Good { warnings: vec![] }]),
-                plan: RefCell::new(Ok(Planned {
-                    lines: vec![],
-                    error: None,
-                })),
+                plan: RefCell::new(chosen(vec![], None)),
+                answers: RefCell::new(vec![]),
+                asked: RefCell::new(vec![]),
+                plan_ends: Cell::new(None),
                 hold: Cell::new(false),
                 held: RefCell::new(None),
                 start: Cell::new(now()),
@@ -678,6 +878,26 @@ mod tests {
 
         fn plan_with(&self, answer: Result<Planned, String>) {
             *self.plan.borrow_mut() = answer;
+        }
+
+        // plan이 돌려줄 사실의 답입니다(물은 차례).
+        fn answer_with(&self, answers: Vec<Answer>) {
+            *self.answers.borrow_mut() = answers;
+        }
+
+        // plan이 도는 사이에 시계가 여기까지 갑니다(시작한 뒤의 시간).
+        fn plan_ends_at(&self, secs: u64) {
+            self.plan_ends.set(Some(Duration::from_secs(secs)));
+        }
+
+        // plan이 받은 물음들입니다(부른 차례).
+        fn asked(&self) -> Vec<Vec<Ask>> {
+            self.asked.borrow().clone()
+        }
+
+        // 이 장비의 홈입니다. 사설 무늬는 진짜 함수가 설정과 이 홈의 .npmrc에서 읽습니다.
+        fn home(&self) -> PathBuf {
+            self.root.path().join("home")
         }
 
         // 맞추기(3번)가 돌려줄 줄들입니다. 부르지 않은 Fake는 맞추기의 부름을 적지 않습니다.
@@ -787,6 +1007,8 @@ mod tests {
                             first: now(),
                             missed: 0,
                             last: None,
+                            version: None,
+                            version_at: None,
                         },
                     );
                 }
@@ -812,13 +1034,22 @@ mod tests {
                     answers[0].clone()
                 }
             };
-            let plan = || {
+            let plan = |asks: &[Ask]| {
                 self.calls.borrow_mut().push("plan");
+                self.asked.borrow_mut().push(asks.to_vec());
                 if self.hold.get() {
                     *self.held.borrow_mut() = lock_within(&data.join(state::LOCK), ZERO).unwrap();
                 }
-                self.plan.borrow().clone()
+                if let Some(end) = self.plan_ends.get() {
+                    self.elapsed.set(end);
+                }
+                self.plan.borrow().clone().map(|planned| Planned {
+                    answers: self.answers.borrow().clone(),
+                    ..planned
+                })
             };
+            let home = self.home();
+            let private = |cfg: &Config| check::private_patterns(cfg, &home);
             let stamp =
                 |t: DateTime<Utc>| list::stamp(t, &FixedOffset::east_opt(9 * 3600).unwrap());
             let day = |t: DateTime<Utc>| {
@@ -846,6 +1077,7 @@ mod tests {
                 load: &load,
                 check: &check,
                 plan: &plan,
+                private: &private,
                 stamp: &stamp,
                 day: &day,
                 log: &log,
@@ -930,6 +1162,8 @@ mod tests {
                         first: now(),
                         missed: 0,
                         last: None,
+                        version: None,
+                        version_at: None,
                     },
                 );
             }
@@ -981,14 +1215,15 @@ mod tests {
     }
 
     #[test]
-    fn an_upgrade_wakes() {
+    fn an_upgrade_alone_does_not_wake() {
         let f = Fake::new();
         f.weekly_done();
-        f.plan_with(Ok(Planned {
-            lines: vec![planned("demo-book", "claude", "2.1.97", "2.1.98")],
-            error: None,
-        }));
-        assert_eq!(f.wake().out.as_deref(), Some("깨움: 올릴 것 1, 새 알림 0"));
+        f.plan_with(chosen(
+            vec![planned("demo-book", "claude", "2.1.97", "2.1.98")],
+            None,
+        ));
+        let woke = f.wake();
+        assert_eq!((woke.code, woke.out.as_deref()), (10, Some(NOTHING_LINE)));
         let up = &f.state().list.unwrap().upgrades[0];
         assert_eq!(
             [
@@ -1076,7 +1311,7 @@ mod tests {
 
     #[test]
     fn each_note_wakes_first_and_then_skips_with_11() {
-        let cases: [(&str, Prepare); 7] = [
+        let cases: [(&str, Prepare); 6] = [
             ("config", |f| f.write_config("demo = [")),
             ("marker", |f| f.remove_marker()),
             ("check", |f| f.check_with(vec![failed()])),
@@ -1089,9 +1324,6 @@ mod tests {
                         ended: None,
                     }
                 })
-            }),
-            ("guard", |f| {
-                f.seed(|s| s.guard_unseen = Some(at("2026-12-19T07:00:00Z")))
             }),
         ];
         for (word, prepare) in cases {
@@ -1121,14 +1353,29 @@ mod tests {
     #[test]
     fn the_11_line_names_the_oldest_note_in_local_time() {
         let f = Fake::new();
-        f.weekly_done();
-        f.check_with(vec![failed()]);
-        f.seed(|s| s.guard_unseen = Some(at("2026-12-19T07:00:00Z")));
+        // 저장된 목록은 키의 차례라 config가 맨 앞이고, 가장 오래된 것은 그 뒤의 wake-cut(이틀 전부터)이다
+        let cut = |started: &str| {
+            f.seed(|s| {
+                s.run = Run {
+                    started: Some(at(started)),
+                    ended: None,
+                }
+            })
+        };
+        cut("2026-12-19T06:00:00Z");
+        f.set_start(at("2026-12-19T07:00:00Z"));
         f.wake();
+        f.set_start(now());
+        f.weekly_done();
+        f.write_config("demo = [");
+        cut("2026-12-21T06:00:00Z");
+        f.wake();
+        assert_eq!(f.notes().len(), 2);
         f.tell_all();
+        cut("2026-12-21T06:00:00Z");
         assert_eq!(
             f.wake().out.as_deref(),
-            Some("건너뜀: 알린 실패가 이어지는 중 (guard, 12월 19일 16:00부터)")
+            Some("건너뜀: 알린 실패가 이어지는 중 (wake-cut, 12월 19일 16:00부터)")
         );
     }
 
@@ -1320,10 +1567,15 @@ mod tests {
         );
     }
 
+    // 올려도 됨인 항목도, 물을 것이 있는 줄도 없을 때입니다. 지원 기간 정보로 읽는 node가 최신이면 물을 것이 없습니다.
     #[test]
     fn choosing_is_not_called_without_an_allow_item() {
         let f = Fake::new();
-        f.write_config(&FAKE_CONFIG.replace("update = \"allow\"\n", ""));
+        f.write_config(&format!(
+            "{}\n[[items]]\ndevice = \"demo-book\"\nkind = \"program\"\nname = \"node\"\n",
+            FAKE_CONFIG.replace("update = \"allow\"\n", "")
+        ));
+        f.report(&[("demo-book", "node", ProgramStatus::Latest, "22.1.0")]);
         f.seed(|s| {
             s.told.insert(
                 "plan:demo-book/claude:dates".to_string(),
@@ -1331,6 +1583,8 @@ mod tests {
                     first: now(),
                     missed: 0,
                     last: None,
+                    version: None,
+                    version_at: None,
                 },
             );
         });
@@ -1343,13 +1597,7 @@ mod tests {
     fn a_start_error_or_an_error_without_lines_is_plan_error() {
         let answers = [
             (Err("demo-start-error".to_string()), "demo-start-error"),
-            (
-                Ok(Planned {
-                    lines: vec![],
-                    error: Some("demo-inner-error".to_string()),
-                }),
-                "demo-inner-error",
-            ),
+            (chosen(vec![], Some("demo-inner-error")), "demo-inner-error"),
         ];
         for (answer, text) in answers {
             let f = Fake::new();
@@ -1366,32 +1614,35 @@ mod tests {
     #[test]
     fn lines_with_an_error_keep_the_lines_and_add_no_note() {
         let f = Fake::new();
-        f.plan_with(Ok(Planned {
-            lines: vec![planned("demo-book", "claude", "2.1.97", "2.1.98")],
-            error: Some("demo-inner-error".to_string()),
-        }));
+        f.plan_with(chosen(
+            vec![planned("demo-book", "claude", "2.1.97", "2.1.98")],
+            Some("demo-inner-error"),
+        ));
         f.wake();
         assert_eq!(f.list().upgrades.len(), 1);
         assert!(f.notes().is_empty());
         assert!(f.logged().iter().any(|l| l.contains("demo-inner-error")));
     }
 
+    // 없어진 실행 전 검사가 적던 칸(guardUnseen)이 남은 상태 파일로 시작해도 고르고, 쪽지를 싣지 않습니다.
     #[test]
-    fn a_standing_guard_mark_stops_choosing_and_carries_the_note() {
+    fn an_old_guard_mark_does_not_stop_choosing() {
         let f = Fake::new();
-        f.seed(|s| s.guard_unseen = Some(at("2026-12-19T07:00:00Z")));
         plant_plan_keys(&f);
+        let file = f.data().join(state::FILE);
+        let mut old: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        old["guardUnseen"] = serde_json::json!("2026-12-19T07:00:00Z");
+        std::fs::write(&file, old.to_string()).unwrap();
+        f.plan_with(chosen(
+            vec![planned("demo-book", "claude", "2.1.97", "2.1.98")],
+            None,
+        ));
         f.wake();
-        assert_eq!(f.calls(), ["check"]);
-        assert_eq!(plan_keys_missed(&f), [0, 0]);
-        let keys: Vec<String> = f
-            .list()
-            .notices
-            .iter()
-            .filter(|n| n.kind == Kind::Note)
-            .map(|n| n.key.clone())
-            .collect();
-        assert_eq!(keys, ["note:guard@2026-12-19T07:00:00Z".to_string()]);
+        assert_eq!(f.calls(), ["check", "plan"]);
+        assert_eq!(f.list().upgrades.len(), 1);
+        assert!(f.notes().is_empty(), "{:?}", f.notes());
+        assert_eq!(plan_keys_missed(&f), [1, 1]);
     }
 
     #[test]
@@ -1525,6 +1776,8 @@ mod tests {
                     first: now(),
                     missed: 0,
                     last: None,
+                    version: None,
+                    version_at: None,
                 },
             );
         });
@@ -1604,6 +1857,10 @@ mod tests {
         assert!(
             wake.contains("CheckOptions::unattended()")
                 && wake.contains("Request::allowed(None, false, true)")
+                && wake.contains("gather_and_finish(asks, &|| clock.elapsed() >= LATE_AFTER)")
+                // 사설 무늬는 점검과 같은 것(설정의 무늬와 홈의 .npmrc)이다. 설정의 무늬만 넘기면 사설 꾸러미의 이름이 바깥으로 나간다.
+                && wake.contains("|cfg: &Config| check::private_patterns(cfg, &home)")
+                && !wake.contains("private_name_patterns")
                 && wake.contains("with_timezone(&chrono::Local).date_naive()")
         );
         for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/agent")).unwrap() {
@@ -1612,6 +1869,7 @@ mod tests {
                 concat!("send_", "update"),
                 concat!("Request::", "direct"),
                 concat!("Request::", "screen"),
+                concat!("Request::", "named"),
                 concat!("build_update", "_script"),
                 concat!("Up", "Item"),
             ] {
@@ -1638,14 +1896,6 @@ mod tests {
             assert!(entry.file_type().unwrap().is_file(), "{:?}", entry.path());
         }
     } // src/agent 아래에 하위 폴더가 없다
-
-    #[test]
-    fn the_allowed_commands_do_not_include_project_sync() {
-        let allow = include_str!("allow.rs"); // 고치지 않는 파일이다. 봇의 허용 목록에 맞추기 명령이 없음을 글로 본다
-        for word in ["project sync", "project", "sync"] {
-            assert!(!allow.contains(word), "{word}");
-        }
-    }
 
     #[test]
     fn a_busy_check_is_tried_again_every_5_seconds_up_to_90() {
@@ -1736,6 +1986,432 @@ mod tests {
         );
     }
 
+    // demo-book에 등록한 프로그램 하나의 설정 글입니다. source가 빈 글이면 적지 않습니다.
+    fn program(name: &str, source: &str, allow: bool) -> String {
+        let source = if source.is_empty() {
+            String::new()
+        } else {
+            format!("source = \"{source}\"\n")
+        };
+        let update = if allow { "update = \"allow\"\n" } else { "" };
+        format!(
+            "\n[[items]]\ndevice = \"demo-book\"\nkind = \"program\"\nname = \"{name}\"\n{source}{update}"
+        )
+    }
+
+    // npm 전역으로 깐 줄입니다(꾸러미의 이름은 줄의 이름).
+    fn npm_row(name: &str, version: &str, latest: Option<&str>) -> ProgramVersion {
+        ProgramVersion {
+            version: Some(version.into()),
+            latest: latest.map(String::from),
+            install: Some(Install {
+                kind: InstallKind::NpmGlobal,
+                detail: Some(name.into()),
+            }),
+            ..ProgramVersion::new(name, ProgramStatus::Behind)
+        }
+    }
+
+    // demo-cli 1.3.0(5시간 전)과 1.2.9(80시간 전)를 읽은 답입니다.
+    fn cli_answer() -> Answer {
+        let candidate = |version: &str, hours: i64| Candidate {
+            version: Exact3::parse(version).unwrap(),
+            at: now() - chrono::Duration::hours(hours),
+        };
+        Answer {
+            dates: Some(vec![candidate("1.3.0", 5), candidate("1.2.9", 80)]),
+            latest: Some("1.3.0".into()),
+            settled: Some("1.2.9".into()),
+            malice: BTreeMap::from([
+                ("1.3.0".to_string(), Malice::Clean),
+                ("1.2.9".to_string(), Malice::Clean),
+            ]),
+            exploited: None,
+        }
+    }
+
+    // 버전 칸의 (버전, 시간, 악성 여부)입니다.
+    fn cell(cell: &Option<crate::agent::model::Cell>) -> Option<(&str, Option<u32>, &str)> {
+        cell.as_ref()
+            .map(|c| (c.version.as_str(), c.age_hours, c.malicious.as_str()))
+    }
+
+    impl Fake {
+        // 장비 등록만 있는 설정에 프로그램 항목들을 붙입니다.
+        fn programs(&self, items: &[String]) {
+            let head = FAKE_CONFIG.split("\n[[items]]").next().unwrap();
+            self.write_config(&format!("{head}{}", items.concat()));
+        }
+
+        // demo-book의 줄들로 개인 보고서를 씁니다.
+        fn rows(&self, programs: Vec<ProgramVersion>) {
+            self.section(DeviceSection::read("demo-book", now(), None, programs));
+        }
+
+        fn section(&self, section: DeviceSection) {
+            let report = Report {
+                schema_version: SCHEMA_VERSION,
+                file: ReportFile::Personal,
+                generated_at: now(),
+                projects: vec![],
+                devices: vec![section],
+                findings: vec![],
+                plugins: vec![],
+                lookups: vec![],
+            };
+            write_report(&self.data(), &report).unwrap();
+        }
+
+        // demo-cli 1.2.3(보고서의 최신 1.3.0) 하나를 둡니다. 답은 cli_answer입니다.
+        fn one_cli(&self, allow: bool) {
+            self.programs(&[program("demo-cli", "npm:demo-cli", allow)]);
+            self.rows(vec![npm_row("demo-cli", "1.2.3", Some("1.3.0"))]);
+            self.answer_with(vec![cli_answer()]);
+        }
+
+        // 처음 본 때의 줄 하나를 심습니다. 등록에 없는 이름이라, 항목의 줄을 짓는 실행이면 지웁니다.
+        fn plant_seen(&self) -> SeenTable {
+            let seen = SeenTable::from([(
+                "demo-book/demo-gone".to_string(),
+                vec![SeenVersion {
+                    version: "9.9.9".into(),
+                    at: now() - day(),
+                }],
+            )]);
+            self.seed(|s| s.seen = seen.clone());
+            seen
+        }
+    }
+
+    #[test]
+    fn a_program_that_is_only_told_is_still_gathered_and_listed() {
+        let f = Fake::new();
+        f.one_cli(false);
+        plant_plan_keys(&f);
+        f.wake();
+        assert_eq!(f.calls(), ["check", "plan"]);
+        let asked = f.asked();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].len(), 1);
+        let ask = &asked[0][0];
+        assert_eq!(ask.source, ProgramSource::Npm("demo-cli".into()));
+        assert_eq!(
+            (ask.installed.as_str(), ask.latest.as_deref()),
+            ("1.2.3", Some("1.3.0"))
+        );
+        assert_eq!(f.list().items.len(), 1);
+        let item = &f.list().items[0];
+        assert_eq!(
+            (item.item.as_str(), item.version.as_str()),
+            ("demo-cli", "1.2.3")
+        );
+        assert_eq!(cell(&item.latest), Some(("1.3.0", Some(5), "clean")));
+        assert_eq!(cell(&item.settled), Some(("1.2.9", Some(80), "clean")));
+        assert_eq!(item.last, None);
+        assert!(f.notes().is_empty() && f.list().upgrades.is_empty());
+        // 고를 것이 없는 실행이라 고르기의 키를 센다
+        assert_eq!(plan_keys_missed(&f), [1, 1]);
+    }
+
+    #[test]
+    fn runs_without_a_good_check_list_no_items() {
+        let cases: [(&str, Prepare, &[&str]); 6] = [
+            (
+                "잘림",
+                |f| {
+                    f.seed(|s| {
+                        s.run = Run {
+                            started: Some(now() - day()),
+                            ended: None,
+                        }
+                    })
+                },
+                &["wake-cut"],
+            ),
+            ("겹침", |f| f.check_with(vec![Checked::Busy]), &["busy"]),
+            ("점검 실패", |f| f.check_with(vec![failed()]), &["check"]),
+            ("오프라인", |f| f.set_offline(true), &[]),
+            ("설정 오류", |f| f.write_config("demo = ["), &["config"]),
+            ("표시 없음", |f| f.remove_marker(), &["marker"]),
+        ];
+        for (name, prepare, notes) in cases {
+            let f = Fake::new();
+            f.one_cli(true);
+            let seen = f.plant_seen();
+            prepare(&f);
+            f.wake();
+            assert!(!f.calls().contains(&"plan"), "{name}");
+            assert!(f.list().items.is_empty(), "{name}");
+            assert_eq!(f.state().seen, seen, "{name}");
+            assert_eq!(f.notes(), notes, "{name}");
+        }
+        // 거울: 좋은 점검이면 줄이 실리고, 등록에 없는 처음 본 때의 줄은 지운다
+        let f = Fake::new();
+        f.one_cli(true);
+        f.plant_seen();
+        f.wake();
+        assert_eq!((f.list().items.len(), f.state().seen.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_late_run_lists_the_rows_with_unread_cells() {
+        for allow in [false, true] {
+            let f = Fake::new();
+            f.programs(&[
+                program("demo-cli", "npm:demo-cli", allow),
+                program("node", "", false),
+            ]);
+            f.rows(vec![
+                npm_row("demo-cli", "1.2.3", Some("1.3.0")),
+                ProgramVersion {
+                    install: None,
+                    ..npm_row("node", "22.1.0", Some("22.9.0"))
+                },
+            ]);
+            f.answer_with(vec![cli_answer()]);
+            plant_plan_keys(&f);
+            f.set_elapsed(LATE_AFTER);
+            f.wake();
+            assert_eq!(f.calls(), ["check"], "{allow}");
+            assert_eq!(f.notes(), ["late"], "{allow}");
+            let items = f.list().items;
+            assert_eq!(items.len(), 2, "{allow}");
+            // 물을 열쇠가 있는 칸은 읽지 못함이고, 없는 칸은 묻지 않음이다
+            assert_eq!(cell(&items[0].latest), Some(("1.3.0", None, "unread")));
+            assert_eq!(cell(&items[1].latest), Some(("22.9.0", None, "unasked")));
+            assert_eq!((&items[0].settled, &items[1].settled), (&None, &None));
+            // 올려도 됨이 없으면 고르지 않은 실행이 아니다
+            let missed = if allow { [0, 0] } else { [1, 1] };
+            assert_eq!(plan_keys_missed(&f), missed, "{allow}");
+        }
+    }
+
+    // 올려도 됨인 항목이 있고 사실을 모으는 도중에 늦었다: 고르지 않았고(lines가 None) 그때까지의 답은 남는다.
+    #[test]
+    fn late_inside_the_plan_notes_late_and_keeps_the_answers() {
+        let f = Fake::new();
+        f.one_cli(true);
+        plant_plan_keys(&f);
+        f.plan_with(not_chosen());
+        f.plan_ends_at(420);
+        f.wake();
+        assert_eq!(f.calls(), ["check", "plan"]);
+        assert_eq!(f.notes(), ["late"]);
+        let list = f.list();
+        assert!(list.upgrades.is_empty());
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(
+            cell(&list.items[0].settled),
+            Some(("1.2.9", Some(80), "clean"))
+        );
+        assert_eq!(plan_keys_missed(&f), [0, 0]);
+    }
+
+    // 고른 줄이 왔어도 끝났을 때 420초가 지났으면 묻지 못한 칸이 있을 수 있다고 알린다. 고른 것은 그대로다.
+    #[test]
+    fn late_with_lines_keeps_the_upgrades_and_notes_late() {
+        for (ends, notes) in [(419, vec![]), (420, vec!["late".to_string()])] {
+            let f = Fake::new();
+            f.one_cli(true);
+            plant_plan_keys(&f);
+            f.plan_with(chosen(
+                vec![planned("demo-book", "demo-cli", "1.2.3", "1.2.9")],
+                None,
+            ));
+            f.plan_ends_at(ends);
+            f.wake();
+            assert_eq!(f.notes(), notes, "{ends}");
+            assert_eq!(f.list().upgrades.len(), 1, "{ends}");
+            assert_eq!(plan_keys_missed(&f), [1, 1], "{ends}");
+        }
+        // 물은 것이 없던 실행에는 싣지 않는다
+        let f = Fake::new();
+        f.plan_ends_at(420);
+        f.wake();
+        assert_eq!(f.asked(), [vec![]]);
+        assert!(f.notes().is_empty());
+    }
+
+    #[test]
+    fn late_while_gathering_without_an_allowed_item_still_notes_late() {
+        let f = Fake::new();
+        f.one_cli(false);
+        plant_plan_keys(&f);
+        f.answer_with(vec![Answer::default()]);
+        f.plan_ends_at(420);
+        f.wake();
+        assert_eq!(f.calls(), ["check", "plan"]);
+        assert_eq!(f.notes(), ["late"]);
+        assert_eq!(
+            cell(&f.list().items[0].latest),
+            Some(("1.3.0", None, "unread"))
+        );
+        assert_eq!(plan_keys_missed(&f), [1, 1]);
+    }
+
+    // 시작하지 못함, 조회용 클라이언트를 만들지 못함(줄 없이 온 안쪽 오류, 답은 모두 기본값): 쪽지가 실리고 새 버전이 있는 줄도 남는다.
+    #[test]
+    fn a_plan_error_still_lists_the_items() {
+        for allow in [false, true] {
+            for answer in [
+                Err("demo-start-error".to_string()),
+                chosen(vec![], Some("demo-inner-error")),
+            ] {
+                let f = Fake::new();
+                f.one_cli(allow);
+                f.plan_with(answer);
+                f.answer_with(vec![Answer::default()]);
+                f.wake();
+                assert_eq!(f.notes(), ["plan-error"], "{allow}");
+                let items = f.list().items;
+                assert_eq!(items.len(), 1, "{allow}");
+                assert_eq!(cell(&items[0].latest), Some(("1.3.0", None, "unread")));
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_seen_time_is_kept_between_runs() {
+        let f = Fake::new();
+        f.programs(&[program("node", "", false)]);
+        f.rows(vec![npm_row("node", "22.1.0", Some("22.9.0"))]);
+        let first = at("2026-12-22T07:00:00+09:00");
+        for (when, settled) in [
+            ("2026-12-22T07:00:00+09:00", None),
+            ("2026-12-23T07:00:00+09:00", None),
+            ("2026-12-25T06:59:59+09:00", None),
+            (
+                "2026-12-25T07:00:00+09:00",
+                Some(("22.9.0", None, "unasked")),
+            ),
+        ] {
+            f.set_start(at(when));
+            f.wake();
+            let state = f.state();
+            assert_eq!(cell(&f.list().items[0].settled), settled, "{when}");
+            assert_eq!(
+                state.seen["demo-book/node"],
+                [SeenVersion {
+                    version: "22.9.0".into(),
+                    at: first,
+                }],
+                "{when}"
+            );
+        }
+        // 깨진 상태 파일이면 빈 표에서 다시 시작한다
+        std::fs::write(f.data().join(state::FILE), "not json").unwrap();
+        f.wake();
+        assert_eq!(f.list().items[0].settled, None);
+        assert_eq!(f.state().seen["demo-book/node"][0].at, f.start.get());
+    }
+
+    // 홈의 .npmrc로만 사설인 범위의 이름은 물음이 되지 않는다(나온 날도 악성 여부도 바깥에 묻지 않는다). 설정의 무늬는 비어 있다.
+    #[test]
+    fn a_name_private_only_by_the_npmrc_is_never_asked() {
+        let asked = |npmrc: Option<&str>| {
+            let f = Fake::new();
+            f.programs(&[
+                program("demo-cli", "npm:demo-cli", true),
+                program("demo-tool", "npm:@demo/tool", false),
+            ]);
+            // 사설 이름은 점검도 최신을 묻지 않아 보고서에 최신이 없다
+            f.rows(vec![
+                npm_row("demo-cli", "1.2.3", Some("1.3.0")),
+                ProgramVersion {
+                    install: Some(Install {
+                        kind: InstallKind::NpmGlobal,
+                        detail: Some("@demo/tool".into()),
+                    }),
+                    ..npm_row("demo-tool", "2.0.0", None)
+                },
+            ]);
+            if let Some(text) = npmrc {
+                std::fs::write(f.home().join(".npmrc"), text).unwrap();
+            }
+            f.wake();
+            assert_eq!(f.calls(), ["check", "plan"]);
+            f.asked().concat()
+        };
+        let private = asked(Some("@demo:registry=https://npm.demo.example/\n"));
+        assert_eq!(private.len(), 1);
+        assert_eq!(private[0].source, ProgramSource::Npm("demo-cli".into()));
+        assert!(!format!("{private:?}").contains("@demo/"));
+        // 거울: 사설이 아니면 묻는다
+        assert_eq!(asked(None).len(), 2);
+    }
+
+    // 지난 시도는 그 장비의 세 기록에서 나온다. 봇의 기록을 읽지 못하면 한 줄 남기고 나머지로 정한다.
+    #[test]
+    fn the_last_try_comes_from_the_records_of_that_device() {
+        let hours = chrono::Duration::hours;
+        let f = Fake::new();
+        f.one_cli(true);
+        let mut section = DeviceSection::read(
+            "demo-book",
+            now(),
+            None,
+            vec![npm_row("demo-cli", "1.2.3", Some("1.3.0"))],
+        );
+        section.update_log = Some(UpdateLog {
+            state: UpdateLogState::Read,
+            tried_at: now(),
+            read_at: Some(now()),
+            dropped: 0,
+            records: vec![UpdateRecord {
+                at: now() - hours(3),
+                route: UpdateRoute::Direct,
+                kind: UpdateKind::Program,
+                name: "demo-cli".into(),
+                from: "1.2.3".into(),
+                to: "1.3.0".into(),
+                after: None,
+                code: Some(1),
+                timed_out: false,
+                result: UpdateResult::Failed,
+            }],
+        });
+        f.section(section);
+        let did = |device: &str, ago: i64| {
+            let did = Did {
+                device: device.into(),
+                name: "demo-cli".into(),
+                from: None,
+                to: "1.3.0".into(),
+                result: DidResult::Ok,
+                at: now() - hours(ago),
+                early: true,
+            };
+            did::add(&f.data(), ZERO, did).unwrap();
+        };
+        did("demo-book", 2);
+        did("demo-mini", 1);
+        f.wake();
+        let last = |f: &Fake| {
+            let last = f.list().items[0].last.clone().unwrap();
+            let words = (last.result.into(), last.by.into());
+            (words, last.at, last.early)
+        };
+        let words = |result: &str, by: &str| -> (String, String) { (result.into(), by.into()) };
+        // 봇은 깔았다고 적었지만 점검이 읽은 버전이 낮다
+        assert_eq!(last(&f), (words("failed", "bot"), now() - hours(2), true));
+
+        std::fs::write(f.data().join(did::FILE), "not json").unwrap();
+        f.wake();
+        // 1.3.0은 5시간 전에 나왔으므로 3시간 전의 시도는 72시간 앞이다
+        assert_eq!(
+            last(&f),
+            (words("failed", "program"), now() - hours(3), true)
+        );
+        let told = f.logged();
+        let lines = told.iter().filter(|l| l.contains("봇의 기록")).count();
+        assert_eq!(lines, 1, "{told:?}");
+
+        // 의견대로의 시도가 가장 늦으면 그것이다(끝의 낱말이 없으니 끝을 모른다)
+        f.attempt("demo-book", "demo-cli", "1.3.0");
+        f.wake();
+        assert_eq!(last(&f), (words("unknown", "program"), now(), true));
+    }
+
     #[test]
     fn late_does_not_count_for_plan_and_unfit_keys() {
         let f = Fake::new();
@@ -1752,6 +2428,8 @@ mod tests {
                         first: at("2026-12-20T07:00:00Z"),
                         missed: 0,
                         last: None,
+                        version: None,
+                        version_at: None,
                     },
                 );
             }
@@ -1822,19 +2500,23 @@ mod tests {
         assert_eq!(crate::agent::log::MAX_LINES, 500);
     }
 
+    // 봇이 밖으로 보낸 것의 기록(agent-guard.log)은 더 길게 남긴다.
     #[test]
     fn wake_trims_both_logs_when_it_ends() {
         let f = Fake::new();
-        let many: String = (0..600).map(|i| format!("demo line {i}\n")).collect();
+        let many: String = (0..5_001).map(|i| format!("demo line {i}\n")).collect();
         for file in [log::WAKE_LOG, guard::LOG] {
             std::fs::write(f.data().join(file), &many).unwrap();
         }
         f.wake();
-        for file in [log::WAKE_LOG, guard::LOG] {
+        for (file, count, first) in [
+            (log::WAKE_LOG, 500, "demo line 4501"),
+            (guard::LOG, 5_000, "demo line 1"),
+        ] {
             let text = std::fs::read_to_string(f.data().join(file)).unwrap();
             assert_eq!(
                 (text.lines().count(), text.lines().next()),
-                (500, Some("demo line 100")),
+                (count, Some(first)),
                 "{file}"
             );
         }
@@ -1974,15 +2656,15 @@ mod tests {
             ("demo-book", "claude", ProgramStatus::Behind, "2.1.97"),
             ("demo-book", "gh", ProgramStatus::Latest, "2.60.0"),
         ]);
-        f.plan_with(Ok(Planned {
-            lines: vec![planned("demo-book", "claude", "2.1.97", "2.1.98")],
-            error: None,
-        }));
+        f.plan_with(chosen(
+            vec![planned("demo-book", "claude", "2.1.97", "2.1.98")],
+            None,
+        ));
         assert_eq!(
             f.wake(),
             Woke {
-                code: 0,
-                out: Some("깨움: 올릴 것 1, 새 알림 0".into()),
+                code: 10,
+                out: Some(NOTHING_LINE.into()),
                 err: None
             }
         );
@@ -1993,9 +2675,9 @@ mod tests {
                 list.withheld.accepted,
                 list.notices.len()
             ),
-            (1, 0, 0)
+            (1, 1, 0)
         );
-    } // 가30: 수용은 올리기를 가리지 않는다
+    } // 가30: 수용은 올리기를 가리지 않는다(새 버전 알림은 가리고 수로 센다). 고른 것만으로는 깨우지 않는다
 
     #[test]
     fn an_accepted_company_item_counts_as_company_only() {
@@ -2322,8 +3004,6 @@ mod tests {
             crate::agent::give::give_json(&crate::agent::give::Env {
                 data_dir: &data,
                 now: when,
-                claudecode: false,
-                cwd: None,
                 lock_wait: ZERO,
             });
             let told = crate::agent::told::told(&data, when, ZERO);
@@ -2463,18 +3143,18 @@ mod tests {
         );
         f.give_and_tell("2026-12-22T20:03:10+09:00");
         assert_eq!(osv_last("2026-12-22T20:03:10+09:00"), first);
-        // 다음 날과 그다음 날: osv만 다시 새 것이고, 새 것으로 내줬으므로 last가 옮겨집니다.
+        // 다음 날과 그다음 날: osv와 npm이 다시 새 것이고(kev는 아님), 새 것으로 내줬으므로 last가 옮겨집니다.
         for date in ["2026-12-23", "2026-12-24"] {
             let (made, told) = (
                 format!("{date}T06:59:00+09:00"),
                 format!("{date}T07:03:10+09:00"),
             );
-            assert_eq!(f.wake_at(&made).0, woke(1), "{date}");
+            assert_eq!(f.wake_at(&made).0, woke(2), "{date}");
             assert_eq!(
                 f.fresh_keys(),
                 list(&[
                     ("lookup:kev", false),
-                    ("lookup:npm", false),
+                    ("lookup:npm", true),
                     ("lookup:osv", true)
                 ]),
                 "{date}"
@@ -2506,6 +3186,8 @@ mod tests {
             first: at("2026-12-22T07:03:10+09:00"),
             missed: 0,
             last: Some(at(when)),
+            version: None,
+            version_at: None,
         };
         assert_eq!(
             f.wake_at("2026-12-22T07:00:00+09:00"),
@@ -2517,7 +3199,7 @@ mod tests {
             (skipped.clone(), Some(false))
         ); // 그날의 끝
         // 다음 날과 이틀 뒤: 다른 알림이 새로 생겨 봇이 깨어나 알립니다. vuln은 새 것이 아니고 그 last는 밀리지 않습니다.
-        for (date, source) in [("2026-12-23", "npm"), ("2026-12-24", "github")] {
+        for (date, source) in [("2026-12-23", "kev"), ("2026-12-24", "epss")] {
             f.more(vec![lookup_found(source)]);
             assert_eq!(
                 f.wake_at(&format!("{date}T07:00:00+09:00")),
@@ -2585,5 +3267,911 @@ mod tests {
             f.give_and_tell(told);
             assert_eq!(f.vuln_line(told).last, Some(at(made)), "{told}");
         }
+    }
+
+    // 판 하나의 (버전, 나온 때)입니다. 낮은 버전부터 적습니다.
+    type Release = (&'static str, &'static str);
+    const V130: Release = ("1.3.0", "2026-12-21T02:00:00Z");
+    const V131: Release = ("1.3.1", "2026-12-22T02:00:00Z");
+
+    // 12월의 그날 07:00에 돌고, 봇은 3분 10초 뒤에 알립니다.
+    fn on(day: u32) -> String {
+        format!("2026-12-{day}T07:00:00Z")
+    }
+    fn said_on(day: u32) -> String {
+        format!("2026-12-{day}T07:03:10Z")
+    }
+
+    // when에 읽은 답입니다: 최신은 그때까지 나온 가장 높은 것, settled는 나온 지 72시간이 지난 가장 높은 것입니다.
+    fn read_at(when: DateTime<Utc>, releases: &[Release]) -> Answer {
+        let best = |wait: i64| {
+            let old = |(_, out): &&Release| at(out) + chrono::Duration::hours(wait) <= when;
+            let found = releases.iter().rev().find(old);
+            found.map(|(version, _)| version.to_string())
+        };
+        let dates = releases.iter().map(|(version, out)| Candidate {
+            version: Exact3::parse(version).unwrap(),
+            at: at(out),
+        });
+        Answer {
+            dates: Some(dates.filter(|c| c.at <= when).collect()),
+            latest: best(0),
+            settled: best(72),
+            ..Answer::default()
+        }
+    }
+
+    // 점검이 그 장비에서 읽은 것입니다. 깔린 demo-cli는 늘 1.2.3입니다.
+    #[derive(Clone, Default)]
+    struct Day {
+        releases: Vec<Release>,
+        findings: Vec<Finding>,
+        records: Vec<UpdateRecord>,
+    }
+
+    fn released(releases: &[Release]) -> Day {
+        Day {
+            releases: releases.to_vec(),
+            ..Day::default()
+        }
+    }
+
+    impl Fake {
+        // demo-cli 하나(이 장비, 봇이 깔 수 있음)를 등록하고 주간 요약을 방금 알린 것으로 둡니다(다음 차례는 12월 28일).
+        fn cli_only(opinion: &str) -> Fake {
+            let f = Fake::new();
+            f.programs(&[program("demo-cli", "npm:demo-cli", false), opinion.into()]);
+            f.seed(|s| s.last_weekly = Some(now()));
+            f
+        }
+
+        // when에 그 하루를 돌립니다.
+        fn run_on(&self, when: u32, day: &Day) -> Option<String> {
+            self.run_at(at(&on(when)), day)
+        }
+
+        fn run_at(&self, when: DateTime<Utc>, day: &Day) -> Option<String> {
+            let answer = read_at(when, &day.releases);
+            let row = npm_row("demo-cli", "1.2.3", answer.latest.as_deref());
+            let mut section = DeviceSection::read("demo-book", when, None, vec![row]);
+            section.update_log = Some(UpdateLog {
+                state: UpdateLogState::Read,
+                tried_at: when,
+                read_at: Some(when),
+                dropped: 0,
+                records: day.records.clone(),
+            });
+            self.section(section);
+            self.more(day.findings.clone());
+            self.answer_with(vec![answer]);
+            self.set_start(when);
+            self.wake().out
+        }
+
+        // 봇이 자기 명령으로 1.3.0을 해 본 기록을 그날 07:10에 적습니다.
+        fn did_on(&self, day: u32, result: DidResult, early: bool) {
+            let did = Did {
+                device: "demo-book".into(),
+                name: "demo-cli".into(),
+                from: Some("1.2.3".into()),
+                to: "1.3.0".into(),
+                result,
+                at: at(&format!("2026-12-{day}T07:10:00Z")),
+                early,
+            };
+            did::add(&self.data(), ZERO, did).unwrap();
+        }
+
+        fn item(&self) -> crate::agent::model::Item {
+            let mut items = self.list().items;
+            assert_eq!(items.len(), 1);
+            items.remove(0)
+        }
+    }
+
+    // 프로그램의 올리기 명령이 24일에 1.3.0을 올려 본 기록입니다.
+    fn tried(result: UpdateResult) -> UpdateRecord {
+        UpdateRecord {
+            at: at("2026-12-24T07:10:00Z"),
+            route: UpdateRoute::Direct,
+            kind: UpdateKind::Program,
+            name: "demo-cli".into(),
+            from: "1.2.3".into(),
+            to: "1.3.0".into(),
+            after: None,
+            code: None,
+            timed_out: false,
+            result,
+        }
+    }
+
+    // 점검이 깔리지 않은 올리기마다 내는 결과입니다.
+    fn not_up() -> Finding {
+        found(
+            "program.update-failed:demo-book/demo-cli",
+            Scope::Personal,
+            Menu::Program,
+            Some("demo-book"),
+            None,
+        )
+    }
+
+    fn woke(settled: usize, fresh: usize) -> Option<String> {
+        Some(format!("깨움: 올릴 것 {settled}, 새 알림 {fresh}"))
+    }
+    fn nothing() -> Option<String> {
+        Some(NOTHING_LINE.to_string())
+    }
+
+    // 설계 4.5절의 표입니다.
+    #[test]
+    fn a_version_is_told_on_day_one_and_installed_on_day_four() {
+        let f = Fake::cli_only("");
+        let day = released(&[V130]);
+        assert_eq!(f.run_on(21, &day), woke(0, 1));
+        assert_eq!(
+            f.fresh_keys(),
+            [("newer:demo-book/demo-cli:behind".to_string(), true)]
+        );
+        let item = f.item();
+        assert_eq!(cell(&item.latest), Some(("1.3.0", Some(5), "unread")));
+        assert_eq!((item.settled, item.told), (None, None));
+        f.give_and_tell(&said_on(21));
+        for (when, hours) in [(22, 29), (23, 53)] {
+            assert_eq!(f.run_on(when, &day), nothing(), "{when}");
+            let item = f.item();
+            assert_eq!(cell(&item.latest), Some(("1.3.0", Some(hours), "unread")));
+            assert_eq!(item.settled, None);
+            assert_eq!(item.told, Some(at(&said_on(21))), "{when}");
+        }
+        assert_eq!(f.run_on(24, &day), woke(1, 0));
+        let item = f.item();
+        assert_eq!(cell(&item.settled), Some(("1.3.0", Some(77), "unread")));
+        assert_eq!(item.told, Some(at(&said_on(21))));
+    }
+
+    // 1.3.0을 21일에 알리고, 24일에 72시간이 지나 깨어난 봇이 요약까지 마친 데입니다.
+    fn settled_and_told() -> Fake {
+        let f = Fake::cli_only("");
+        let day = released(&[V130]);
+        assert_eq!(f.run_on(21, &day), woke(0, 1));
+        f.give_and_tell(&said_on(21));
+        assert_eq!(f.run_on(24, &day), woke(1, 0));
+        f.give_and_tell(&said_on(24));
+        f
+    }
+
+    #[test]
+    fn a_version_that_did_not_go_up_wakes_once_and_not_daily() {
+        // (이름, 봇의 기록, 프로그램의 기록, 점검이 실패의 결과를 내는가, 목록의 last)
+        type Case = (
+            &'static str,
+            Option<DidResult>,
+            Option<UpdateResult>,
+            bool,
+            &'static str,
+        );
+        let cases: [Case; 7] = [
+            ("봇이 실패", Some(DidResult::Failed), None, true, "failed"),
+            // 깔았다고 적었는데 점검이 1.2.3을 읽었다
+            ("봇이 깔았다 함", Some(DidResult::Ok), None, true, "failed"),
+            (
+                "프로그램이 실패",
+                None,
+                Some(UpdateResult::Failed),
+                true,
+                "failed",
+            ),
+            (
+                "봇이 하지 않음",
+                Some(DidResult::Skipped),
+                None,
+                false,
+                "skipped",
+            ),
+            (
+                "봇의 모르는 낱말",
+                Some(DidResult::Unknown),
+                None,
+                false,
+                "unknown",
+            ),
+            (
+                "프로그램의 끝을 모름",
+                None,
+                Some(UpdateResult::Running),
+                false,
+                "unknown",
+            ),
+            // 장비의 기록은 올림인데 읽은 버전이 낮다. 점검은 이것으로 결과를 내지 않는다
+            (
+                "프로그램이 올렸다 함",
+                None,
+                Some(UpdateResult::Done),
+                false,
+                "failed",
+            ),
+        ];
+        for (name, bot, program, noticed, last) in cases {
+            let f = settled_and_told();
+            if let Some(result) = bot {
+                f.did_on(24, result, false);
+            }
+            let day = Day {
+                findings: if noticed { vec![not_up()] } else { vec![] },
+                records: program.map(tried).into_iter().collect(),
+                ..released(&[V130])
+            };
+            if noticed {
+                assert_eq!(f.run_on(25, &day), woke(0, 1), "{name}");
+                f.give_and_tell(&said_on(25));
+            } else {
+                assert_eq!(f.run_on(25, &day), nothing(), "{name}");
+            }
+            let item = f.item();
+            let tried = item.last.unwrap();
+            assert_eq!((tried.to.as_str(), tried.result.as_str()), ("1.3.0", last));
+            // 72시간이 지난 버전은 목록에 그대로 있다
+            assert!(item.settled.is_some(), "{name}");
+            for when in [26, 27] {
+                assert_eq!(f.run_on(when, &day), nothing(), "{name} {when}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_newer_version_after_telling_wakes_again() {
+        let (first, both) = (released(&[V130]), released(&[V130, V131]));
+        let f = Fake::cli_only("");
+        assert_eq!(f.run_on(21, &first), woke(0, 1));
+        f.give_and_tell(&said_on(21));
+        assert_eq!(f.run_on(22, &both), woke(0, 1));
+        // 새 버전은 아직 알린 적이 없다
+        assert_eq!(f.item().told, None);
+        // 알리지 않고 끝났으면 다시 깨운다
+        assert_eq!(f.run_on(22, &both), woke(0, 1));
+        f.give_and_tell(&said_on(22));
+        assert_eq!(f.run_on(23, &both), nothing());
+        assert_eq!(f.item().told, Some(at(&said_on(22))));
+        // 앞 버전을 깔지 않고 넘겼어도 뒤의 버전이 72시간을 지나면 깨운다
+        assert_eq!(f.run_on(24, &both), woke(1, 0));
+        f.did_on(24, DidResult::Skipped, false);
+        assert_eq!(f.run_on(25, &both), woke(1, 0));
+        assert_eq!(
+            f.item().settled.unwrap().version.as_str(),
+            "1.3.1",
+            "넘긴 것은 1.3.0뿐이다"
+        );
+
+        // 봇이 깔지 않는 항목은 처음 한 번만 깨운다
+        let f = Fake::cli_only("update = \"never\"\n");
+        assert_eq!(f.run_on(21, &first), woke(0, 1));
+        f.give_and_tell(&said_on(21));
+        assert_eq!(f.run_on(22, &both), nothing());
+        assert_eq!(f.item().hands.as_str(), "notify");
+    }
+
+    // 버전을 적지 않던 옛 판이 남긴 줄입니다.
+    #[test]
+    fn old_told_lines_do_not_turn_fresh_at_once() {
+        let names = ["demo-cli", "demo-tool", "demo-old"];
+        let f = Fake::new();
+        f.programs(&names.map(|name| program(name, &format!("npm:{name}"), false)));
+        let key = |name: &str| format!("newer:demo-book/{name}:behind");
+        f.seed(|s| {
+            s.last_weekly = Some(now());
+            for name in names {
+                s.told.insert(
+                    key(name),
+                    ToldEntry {
+                        first: now() - day(),
+                        missed: 0,
+                        last: Some(now() - day()),
+                        version: None,
+                        version_at: None,
+                    },
+                );
+            }
+        });
+        let wake = |when: u32, first: &[Release]| {
+            let when = at(&on(when));
+            let answers = [first, &[V130], &[V130]].map(|all| read_at(when, all));
+            let rows = names.iter().zip(&answers);
+            f.rows(
+                rows.map(|(name, a)| npm_row(name, "1.2.3", a.latest.as_deref()))
+                    .collect(),
+            );
+            f.answer_with(answers.to_vec());
+            f.set_start(when);
+            f.wake().out
+        };
+        assert_eq!(wake(21, &[V130]), nothing());
+        let told = f.state().told;
+        for name in names {
+            let entry = &told[&key(name)];
+            let version = entry.version.as_ref().map(|version| version.as_str());
+            assert_eq!((version, entry.version_at), (Some("1.3.0"), None), "{name}");
+        }
+        // 언제 알렸는지는 모른다
+        assert!(f.list().items.iter().all(|item| item.told.is_none()));
+        // 다음 새 버전은 그 항목만 새 것이다
+        assert_eq!(wake(22, &[V130, V131]), woke(0, 1));
+        assert!(f.fresh_keys().contains(&(key("demo-cli"), true)));
+    }
+
+    #[test]
+    fn an_early_failure_is_tried_once_more_when_it_settles() {
+        let f = Fake::cli_only("");
+        let day = released(&[V130]);
+        assert_eq!(f.run_on(21, &day), woke(0, 1));
+        f.give_and_tell(&said_on(21));
+        // 급하다고 보고 72시간 앞에 해 보다 실패했다
+        f.did_on(21, DidResult::Failed, true);
+        let day = Day {
+            findings: vec![not_up()],
+            ..day
+        };
+        assert_eq!(f.run_on(22, &day), woke(0, 1));
+        f.give_and_tell(&said_on(22));
+        assert_eq!(f.run_on(23, &day), nothing());
+        assert_eq!(f.run_on(24, &day), woke(1, 0));
+        f.give_and_tell(&said_on(24));
+        // 한 번 더 한 뒤의 실패는 72시간 뒤의 것이라 멈춘다
+        f.did_on(24, DidResult::Failed, false);
+        for when in [25, 26] {
+            assert_eq!(f.run_on(when, &day), nothing(), "{when}");
+        }
+    }
+
+    #[test]
+    fn an_accepted_item_wakes_only_when_it_settles() {
+        let f = Fake::cli_only(&accepted("program.outdated:demo-book/demo-cli"));
+        let day = released(&[V130]);
+        for when in [21, 23] {
+            assert_eq!(f.run_on(when, &day), nothing(), "{when}");
+            let list = f.list();
+            assert_eq!((list.items.len(), list.withheld.accepted), (1, 1));
+            assert!(list.notices.is_empty(), "{when}");
+        }
+        assert_eq!(f.run_on(24, &day), woke(1, 0));
+    }
+
+    #[test]
+    fn a_held_or_company_item_does_not_wake_by_settling() {
+        let day = released(&[V130]);
+        let f = Fake::cli_only("update = \"never\"\n");
+        assert_eq!(f.run_on(21, &day), woke(0, 1));
+        f.give_and_tell(&said_on(21));
+        assert_eq!(f.run_on(24, &day), nothing());
+        let item = f.item();
+        assert!(item.settled.is_some());
+        assert_eq!(item.why.unwrap().as_str(), "held");
+        assert_eq!(item.told, Some(at(&said_on(21))));
+
+        // 회사 서버의 항목은 올려도 됨이어도 같다
+        let f = Fake::new();
+        f.programs(&[
+            "\n[[devices]]\nname = \"demo-server\"\nkind = \"server\"\nscope = \"company\"\nssh = \"demo-work-alias\"\n".to_string(),
+            program("demo-cli", "npm:demo-cli", true).replace("demo-book", "demo-server"),
+        ]);
+        f.seed(|s| s.last_weekly = Some(now()));
+        let wake = |when: u32| {
+            let when = at(&on(when));
+            let row = npm_row("demo-cli", "1.2.3", Some("1.3.0"));
+            let report = Report {
+                schema_version: SCHEMA_VERSION,
+                file: ReportFile::Local,
+                generated_at: when,
+                projects: vec![],
+                devices: vec![DeviceSection::read("demo-server", when, None, vec![row])],
+                findings: vec![],
+                plugins: vec![],
+                lookups: vec![],
+            };
+            write_report(&f.data(), &report).unwrap();
+            f.answer_with(vec![read_at(when, &[V130])]);
+            f.set_start(when);
+            f.wake().out
+        };
+        assert_eq!(wake(21), woke(0, 1));
+        f.give_and_tell(&said_on(21));
+        assert_eq!(wake(24), nothing());
+        let item = f.item();
+        assert!(item.settled.is_some());
+        assert_eq!(item.why.unwrap().as_str(), "company-server");
+    }
+
+    #[test]
+    fn a_new_vuln_between_the_days_wakes() {
+        let f = Fake::cli_only("");
+        let day = released(&[V130]);
+        assert_eq!(f.run_on(21, &day), woke(0, 1));
+        f.give_and_tell(&said_on(21));
+        let day = Day {
+            findings: vec![vuln_found("demo-cli", Severity::High)],
+            ..day
+        };
+        assert_eq!(f.run_on(22, &day), woke(0, 1));
+        let fresh: Vec<Kind> = f
+            .list()
+            .notices
+            .iter()
+            .filter(|n| n.fresh)
+            .map(|n| n.kind)
+            .collect();
+        assert_eq!(fresh, [Kind::Vuln]);
+        f.give_and_tell(&said_on(22));
+        assert_eq!(f.run_on(23, &day), nothing());
+    }
+
+    impl Fake {
+        // 조회 봇이 when에 demo-cli의 그 버전을 넘긴 것으로 둡니다. 앞에 넘긴 것은 지워집니다.
+        fn hand(&self, to: &str, when: DateTime<Utc>) {
+            let order = Order {
+                device: "demo-book".into(),
+                name: "demo-cli".into(),
+                to: Ver::of(Some(to)),
+                why: Why::Settled,
+                early: Some(false),
+                at: when,
+                version: Ver::of(Some("1.2.3")),
+                install: Word::fixed("npm-global"),
+                method: Word::fixed("run"),
+                daemon: false,
+                started: None,
+                end: None,
+            };
+            orders::change(&self.data(), ZERO, |all| {
+                *all = vec![order];
+                ((), true)
+            })
+            .unwrap();
+        }
+
+        // 목록의 demo-cli 줄에 실린 넘긴 것입니다.
+        fn handed(&self) -> Option<(String, String, DateTime<Utc>)> {
+            let order = self.item().order?;
+            Some((order.to.into(), order.why.into(), order.at))
+        }
+    }
+
+    #[test]
+    fn a_handed_version_does_not_wake_again_but_a_higher_one_does() {
+        let both = released(&[V130, V131]);
+        let f = Fake::cli_only("");
+        assert_eq!(f.run_on(22, &both), woke(0, 1));
+        f.give_and_tell(&said_on(22));
+        assert_eq!(f.run_on(24, &both), woke(1, 0));
+        assert_eq!(f.handed(), None);
+
+        // 넘긴 뒤의 실행은 건너뛰고, 줄에는 넘긴 것이 초까지의 때로 실린다
+        f.hand("1.3.0", at("2026-12-24T07:02:00.987Z"));
+        assert_eq!(f.run_at(at("2026-12-24T08:00:00Z"), &both), nothing());
+        let first = ("1.3.0", "settled", at("2026-12-24T07:02:00Z"));
+        let (to, why, when) = f.handed().unwrap();
+        assert_eq!((to.as_str(), why.as_str(), when), first);
+        assert!(f.item().settled.is_some());
+
+        // 더 높은 버전이 72시간을 지나면 깨운다. 그것도 넘기면 다시 조용하다
+        assert_eq!(f.run_on(25, &both), woke(1, 0));
+        assert_eq!(f.item().settled.unwrap().version.as_str(), "1.3.1");
+        assert_eq!(f.handed().unwrap().0, "1.3.0");
+        f.hand("1.3.1", at("2026-12-25T07:02:00Z"));
+        assert_eq!(f.run_at(at("2026-12-25T08:00:00Z"), &both), nothing());
+
+        // 처리 봇이 해 본 것은 기다리는 것이 아니라 싣지 않는다
+        orders::change(&f.data(), ZERO, |all| {
+            all[0].end = Some(orders::End::Failed);
+            ((), true)
+        })
+        .unwrap();
+        f.run_at(at("2026-12-25T08:10:00Z"), &both);
+        assert_eq!(f.handed(), None);
+    }
+
+    // 이름이 같은 항목이 두 장비에 있으면 넘긴 장비의 줄에만 실린다.
+    #[test]
+    fn an_order_fills_only_the_row_of_its_device() {
+        let f = Fake::new();
+        let cli = program("demo-cli", "npm:demo-cli", false);
+        f.programs(&[
+            "\n[[devices]]\nname = \"demo-mini\"\nkind = \"pc\"\nscope = \"personal\"\nssh = \"demo-mini\"\n".to_string(),
+            cli.replace("demo-book", "demo-mini"),
+            cli,
+        ]);
+        let devices = ["demo-mini", "demo-book"];
+        let row = || npm_row("demo-cli", "1.2.3", Some("1.3.0"));
+        let report = Report {
+            schema_version: SCHEMA_VERSION,
+            file: ReportFile::Personal,
+            generated_at: now(),
+            projects: vec![],
+            devices: devices
+                .map(|device| DeviceSection::read(device, now(), None, vec![row()]))
+                .to_vec(),
+            findings: vec![],
+            plugins: vec![],
+            lookups: vec![],
+        };
+        write_report(&f.data(), &report).unwrap();
+        f.answer_with(vec![cli_answer(), cli_answer()]);
+        f.hand("1.3.0", now() - chrono::Duration::hours(1));
+        f.wake();
+        let items = f.list().items;
+        let mut filled: Vec<_> = items
+            .iter()
+            .map(|item| (item.device.as_str(), item.order.is_some()))
+            .collect();
+        filled.sort();
+        assert_eq!(filled, [("demo-book", true), ("demo-mini", false)]);
+        assert!(items.iter().all(|item| item.hands.as_str() == "install"));
+    }
+
+    // 24일에 나온 1.3.0을 그날 알린 데입니다. 72시간은 27일에야 지나므로 그 앞의 실행은 쪽지로만 깨어납니다.
+    fn told_not_settled() -> (Fake, Day) {
+        let day = released(&[("1.3.0", "2026-12-24T02:00:00Z")]);
+        let f = Fake::cli_only("");
+        assert_eq!(f.run_on(24, &day), woke(0, 1));
+        f.give_and_tell(&said_on(24));
+        (f, day)
+    }
+
+    #[test]
+    fn a_waiting_order_is_noted_after_24_hours_and_a_dropped_one_after_7_days() {
+        let opinion = |f: &Fake, line: &str| {
+            f.programs(&[program("demo-cli", "npm:demo-cli", false), line.into()]);
+        };
+        let skipped = |word: &str, since: &str| Some(skip_line(word, since));
+        let second = chrono::Duration::seconds(1);
+        // (넘긴 때, 쪽지가 생기는 때, 바로 앞에서 깨우는 쪽지, 생기는 쪽지, 그때의 지역 시각)
+        for (handed, due, before, word, since) in [
+            (
+                "2026-12-24T08:00:00Z",
+                "2026-12-25T08:00:00Z",
+                None,
+                "orders-waiting",
+                "12월 25일 17:00",
+            ),
+            (
+                "2026-12-18T08:00:00Z",
+                "2026-12-25T08:00:00Z",
+                Some("orders-waiting"),
+                "orders-dropped",
+                "12월 25일 17:00",
+            ),
+        ] {
+            let (f, day) = told_not_settled();
+            let due = at(due);
+            f.hand("1.3.0", at(handed));
+            // 1초 앞
+            let early = f.run_at(due - second, &day);
+            match before {
+                None => assert_eq!(early, nothing(), "{word}"),
+                Some(_) => {
+                    assert_eq!(early, woke(0, 1), "{word}");
+                    f.give_and_tell("2026-12-25T07:59:59Z");
+                }
+            }
+            assert_eq!(f.notes(), Vec::from_iter(before), "{word}");
+            assert!(f.handed().is_some(), "{word}");
+            // 그때: 처음 한 번 깨운다
+            assert_eq!(f.run_at(due, &day), woke(0, 1), "{word}");
+            assert_eq!(f.notes(), [word]);
+            assert_eq!(f.handed().is_some(), before.is_none(), "{word}");
+            f.give_and_tell("2026-12-25T08:03:10Z");
+            // 다음 날은 깨우지 않는다. 점검을 하지 못한 실행에도 쪽지는 있다
+            let next = at("2026-12-26T08:00:00Z");
+            assert_eq!(f.run_at(next, &day), skipped(word, since));
+            f.check_with(vec![failed()]);
+            f.run_at(next + second, &day);
+            let mut notes = f.notes();
+            notes.sort();
+            assert_eq!(notes, ["check", word]);
+            f.check_with(vec![Checked::Good { warnings: vec![] }]);
+
+            // 손대지 않음이 되면 없다
+            opinion(&f, "update = \"never\"\n");
+            assert_eq!(f.run_at(next + second * 2, &day), nothing(), "{word}");
+            assert_eq!(f.notes(), Vec::<String>::new());
+            // 다시 넘기면 없다. 넘긴 때가 실행과 같은 초여도 앞날로 보지 않는다
+            opinion(&f, "");
+            f.hand("1.3.0", at("2026-12-26T08:10:00.500Z"));
+            let same_second = at("2026-12-26T08:10:00.900Z");
+            assert_eq!(f.run_at(same_second, &day), nothing(), "{word}");
+            assert_eq!(f.notes(), Vec::<String>::new());
+            assert!(f.handed().is_some(), "{word}");
+        }
+    }
+
+    impl Fake {
+        // demo-book의 프로그램마다 1.3.0을 넘긴 줄을 둡니다: (이름, 넘긴 때, 올리기를 시작한 때)
+        fn hand_rows(&self, rows: &[(&str, &str, Option<&str>)]) {
+            let rows = rows.iter().map(|(name, handed, started)| Order {
+                device: "demo-book".into(),
+                name: name.to_string(),
+                to: Ver::of(Some("1.3.0")),
+                why: Why::Urgent,
+                early: None,
+                at: at(handed),
+                version: Ver::of(Some("1.2.3")),
+                install: Word::fixed("npm-global"),
+                method: Word::fixed("run"),
+                daemon: false,
+                started: started.map(at),
+                end: None,
+            });
+            orders::change(&self.data(), ZERO, |all| {
+                *all = rows.collect();
+                ((), true)
+            })
+            .unwrap();
+        }
+
+        // 목록의 쪽지의 키들입니다.
+        fn note_keys(&self) -> Vec<String> {
+            let notices = self.list().notices.into_iter();
+            let notes = notices.filter(|n| n.kind == Kind::Note);
+            notes.map(|n| n.key).collect()
+        }
+    }
+
+    // 올리기가 도중에 끊겨 시작만 남은 줄은 다시 내주지 않지만, 시작에서 하루가 지나면 알린다.
+    #[test]
+    fn an_order_cut_midway_is_noted_a_day_after_it_started() {
+        let (f, day) = told_not_settled();
+        let rows = [(
+            "demo-cli",
+            "2026-12-24T07:30:00Z",
+            Some("2026-12-24T08:10:00.700Z"),
+        )];
+        f.hand_rows(&rows);
+        // 23시간, 하루의 0.1초 앞
+        for early in ["2026-12-25T07:10:00Z", "2026-12-25T08:10:00.600Z"] {
+            assert_eq!(f.run_at(at(early), &day), nothing(), "{early}");
+            assert!(f.note_keys().is_empty(), "{early}");
+        }
+        // 25시간. 때는 다른 쪽지처럼 초까지다
+        assert_eq!(f.run_at(at("2026-12-25T09:10:00Z"), &day), woke(0, 1));
+        assert_eq!(f.note_keys(), ["note:orders-waiting@2026-12-25T08:10:00Z"]);
+        // 목록의 줄에는 넘긴 것으로 싣지 않는다
+        assert_eq!(f.handed(), None);
+        f.give_and_tell("2026-12-25T09:13:10Z");
+        assert_eq!(
+            f.run_at(at("2026-12-25T10:00:00Z"), &day),
+            Some(skip_line("orders-waiting", "12월 25일 17:10"))
+        );
+        // 끝이 적히면 없다
+        orders::change(&f.data(), ZERO, |all| {
+            all[0].end = Some(orders::End::Failed);
+            ((), true)
+        })
+        .unwrap();
+        assert_eq!(f.run_at(at("2026-12-25T10:10:00Z"), &day), nothing());
+        // 봇이 적은 것도 끝이다(넘긴 때 이후의 기록)
+        f.hand_rows(&[(
+            "demo-cli",
+            "2026-12-24T07:05:00Z",
+            Some("2026-12-24T07:06:00Z"),
+        )]);
+        f.did_on(24, DidResult::Skipped, true);
+        assert_eq!(f.run_at(at("2026-12-25T10:20:00Z"), &day), nothing());
+        assert!(f.note_keys().is_empty());
+    }
+
+    // 하루를 넘긴 것이 새로 생길 때마다 한 번씩 깨운다. 하나가 처리되어 앞의 때로 돌아간 것은 이미 알린 것이다.
+    #[test]
+    fn each_order_that_passes_a_day_wakes_once() {
+        let first = "note:orders-waiting@2026-12-25T08:00:00Z";
+        let second = "note:orders-waiting@2026-12-26T10:00:00Z";
+        let cli = ("demo-cli", "2026-12-24T08:00:00Z", None);
+        // 뒤에 넘긴 것은 기다리는 줄이거나, 하루 앞에 시작하고 끊긴 줄이다
+        for tool in [
+            ("demo-tool", "2026-12-25T10:00:00Z", None),
+            (
+                "demo-tool",
+                "2026-12-24T09:00:00Z",
+                Some("2026-12-25T10:00:00Z"),
+            ),
+        ] {
+            let (f, day) = told_not_settled();
+            let both = ["demo-cli", "demo-tool"];
+            f.programs(&both.map(|name| program(name, &format!("npm:{name}"), false)));
+            let run = |when: &str| f.run_at(at(when), &day);
+            // 보고서에 줄이 없는 demo-tool의 알림은 먼저 알려 둔다. 아래에서 깨우는 것은 쪽지뿐이다
+            assert_eq!(run("2026-12-24T07:30:00Z"), woke(0, 1));
+            f.give_and_tell("2026-12-24T07:33:10Z");
+            assert_eq!(run("2026-12-24T07:40:00Z"), nothing());
+            f.hand_rows(&[cli, tool]);
+            assert_eq!(run("2026-12-25T10:30:00Z"), woke(0, 1));
+            assert_eq!(f.note_keys(), [first]);
+            f.give_and_tell("2026-12-25T10:33:10Z");
+            let skipped = Some(skip_line("orders-waiting", "12월 25일 17:00"));
+            assert_eq!(run("2026-12-26T09:59:59Z"), skipped);
+            assert_eq!(f.note_keys(), [first]);
+
+            // 둘째 것이 하루를 넘겼다
+            assert_eq!(run("2026-12-26T10:00:00Z"), woke(0, 1));
+            assert_eq!(f.note_keys(), [second]);
+            f.give_and_tell("2026-12-26T10:03:10Z");
+            let later = Some(skip_line("orders-waiting", "12월 26일 19:00"));
+            assert_eq!(run("2026-12-26T11:00:00Z"), later);
+
+            // 둘째 것이 처리됐다
+            f.hand_rows(&[cli]);
+            assert_eq!(run("2026-12-26T12:00:00Z"), skipped);
+            assert_eq!(f.note_keys(), [first]);
+        }
+    }
+
+    #[test]
+    fn unreadable_orders_give_the_state_note() {
+        const TEXT: &str = "넘긴 것(agent-orders.json)이나 봇의 기록을 읽지 못했습니다";
+        let when = at("2026-12-24T08:00:00Z");
+        let broken = |f: &Fake, file: &str| std::fs::write(f.data().join(file), "not json");
+        // 깨진 넘긴 것의 파일, 그리고 넘긴 것이 있는데 깨진 봇의 기록
+        for (handed, file) in [(false, orders::FILE), (true, did::FILE)] {
+            let (f, day) = told_not_settled();
+            if handed {
+                f.hand("1.3.0", at("2026-12-24T07:30:00Z"));
+            }
+            broken(&f, file).unwrap();
+            assert_eq!(f.run_at(when, &day), woke(0, 1), "{file}");
+            assert_eq!(f.notes(), ["state"], "{file}");
+            assert_eq!(f.handed(), None, "{file}");
+            assert!(f.logged().iter().any(|line| line == TEXT), "{file}");
+        }
+        // 넘긴 것이 없어도 봇의 기록을 읽지 못하면 알린다. 처음 한 번 깨우고 그 뒤는 조용하다
+        let (f, day) = told_not_settled();
+        broken(&f, did::FILE).unwrap();
+        assert_eq!(f.run_at(when, &day), woke(0, 1));
+        assert_eq!(f.notes(), ["state"]);
+        assert!(!f.logged().iter().any(|line| line == TEXT));
+        f.give_and_tell("2026-12-24T08:03:10Z");
+        assert_eq!(
+            f.run_at(at("2026-12-24T09:00:00Z"), &day),
+            Some(skip_line("state", "12월 24일 17:00"))
+        );
+        // 다시 읽히면 없다
+        std::fs::remove_file(f.data().join(did::FILE)).unwrap();
+        assert_eq!(f.run_at(at("2026-12-24T09:10:00Z"), &day), nothing());
+        assert_eq!(f.notes(), Vec::<String>::new());
+    }
+
+    impl Fake {
+        // 보고서의 줄이 새로 읽은 답보다 묵은 날을 돌립니다.
+        fn run_row(&self, when: u32, row: ProgramVersion, releases: &[Release]) -> Option<String> {
+            let when = at(&on(when));
+            self.rows(vec![row]);
+            self.answer_with(vec![read_at(when, releases)]);
+            self.set_start(when);
+            self.wake().out
+        }
+
+        // 목록의 새 버전 알림들입니다.
+        fn newer(&self) -> Vec<Notice> {
+            let all = self.list().notices.into_iter();
+            all.filter(|n| n.kind == Kind::Newer).collect()
+        }
+    }
+
+    // demo-cli 1.2.3의 줄입니다. latest는 보고서가 아는 최신입니다.
+    fn reported(status: ProgramStatus, latest: &str) -> ProgramVersion {
+        ProgramVersion {
+            status,
+            ..npm_row("demo-cli", "1.2.3", Some(latest))
+        }
+    }
+
+    // 보고서의 최신은 하루 묵을 수 있다. 새로 읽은 답의 버전으로 새 것을 정하고 그 버전을 적는다.
+    #[test]
+    fn a_version_only_the_fresh_answer_has_wakes_and_is_told() {
+        let stale = || reported(ProgramStatus::Behind, "1.3.0");
+        let key = "newer:demo-book/demo-cli:behind";
+        let f = Fake::cli_only("");
+        assert_eq!(f.run_row(21, stale(), &[V130]), woke(0, 1));
+        f.give_and_tell(&said_on(21));
+        assert_eq!(f.run_row(22, stale(), &[V130, V131]), woke(0, 1));
+        assert_eq!(f.newer()[0].latest.as_str(), "1.3.1");
+        f.give_and_tell(&said_on(22));
+        let version = f.state().told[key].version.clone();
+        assert_eq!(version.unwrap().as_str(), "1.3.1");
+        // 알린 뒤에는 보고서가 아직 묵었어도 조용하고, 목록의 told는 그 버전을 알린 때다
+        assert_eq!(f.run_row(23, stale(), &[V130, V131]), nothing());
+        assert_eq!(f.item().told, Some(at(&said_on(22))));
+
+        // 알리기만 하는 항목은 보고서의 버전 그대로다
+        let f = Fake::cli_only("update = \"never\"\n");
+        assert_eq!(f.run_row(22, stale(), &[V130, V131]), woke(0, 1));
+        assert_eq!(f.newer()[0].latest.as_str(), "1.3.0");
+    }
+
+    // 보고서의 줄이 최신으로 보여 알림이 없던 날에도, 새로 읽은 답이 더 높으면 그날 알린다.
+    #[test]
+    fn a_row_that_looks_latest_wakes_by_the_fresh_answer() {
+        const V200: Release = ("2.0.0", "2026-12-21T02:00:00Z");
+        for (release, word, severity, after) in [
+            (V130, "behind", Severity::Low, ProgramStatus::Behind),
+            (V200, "major", Severity::Medium, ProgramStatus::Major),
+        ] {
+            let f = Fake::cli_only("");
+            let row = || reported(ProgramStatus::Latest, "1.2.3");
+            assert_eq!(f.run_row(21, row(), &[release]), woke(0, 1), "{word}");
+            let made = f.newer();
+            assert_eq!(made.len(), 1);
+            assert_eq!(made[0].key, format!("newer:demo-book/demo-cli:{word}"));
+            assert_eq!(made[0].since, at(&on(21)));
+            f.give_and_tell(&said_on(21));
+
+            // 다음 날의 보고서는 뒤처짐이다. 보고서의 줄로 지은 알림은 어제 지은 것과 글자 그대로 같고 새 것이 아니다
+            let id = "program.outdated:demo-book/demo-cli";
+            let finding = Finding {
+                severity,
+                ..found(id, Scope::Personal, Menu::Program, Some("demo-book"), None)
+            };
+            let when = at(&on(22));
+            f.rows(vec![reported(after, release.0)]);
+            f.more(vec![finding]);
+            f.answer_with(vec![read_at(when, &[release])]);
+            f.set_start(when);
+            assert_eq!(f.wake().out, nothing(), "{word}");
+            let by_row = f.newer();
+            let same = Notice {
+                fresh: false,
+                since: by_row[0].since,
+                ..made[0].clone()
+            };
+            assert_eq!(by_row, [same], "{word}");
+        }
+    }
+
+    // 보고서가 이틀째 묵어도 처음 본 때가 이어지고 다시 깨우지 않는다.
+    #[test]
+    fn a_notice_made_from_the_answer_carries_on_while_the_row_is_stale() {
+        let f = Fake::cli_only("");
+        let row = || reported(ProgramStatus::Latest, "1.2.3");
+        assert_eq!(f.run_row(21, row(), &[V130]), woke(0, 1));
+        f.give_and_tell(&said_on(21));
+        assert_eq!(f.run_row(22, row(), &[V130]), nothing());
+        assert_eq!(f.newer()[0].since, at(&on(21)));
+        assert_eq!(f.run_row(23, row(), &[V130, V131]), woke(0, 1));
+    }
+
+    // 점검이 최신을 읽지 못한 줄도 같다: 새로 읽은 버전으로 한 번 깨우고, 알린 뒤에는 조용하다.
+    #[test]
+    fn a_row_without_a_known_latest_wakes_once_by_the_fresh_answer() {
+        let f = Fake::cli_only("");
+        let row = || ProgramVersion {
+            status: ProgramStatus::Unknown,
+            ..npm_row("demo-cli", "1.2.3", None)
+        };
+        assert_eq!(f.run_row(21, row(), &[V130]), woke(0, 1));
+        let key = "newer:demo-book/demo-cli:behind".to_string();
+        assert_eq!(f.fresh_keys(), [(key, true)]);
+        f.give_and_tell(&said_on(21));
+        assert_eq!(f.run_row(22, row(), &[V130]), nothing());
+        assert_eq!(f.item().told, Some(at(&said_on(21))));
+    }
+
+    // 답에서 지은 알림도 보고서의 줄로 짓는 알림과 같은 거름을 지난다.
+    #[test]
+    fn a_notice_made_from_the_answer_passes_the_same_filters() {
+        let latest = || reported(ProgramStatus::Latest, "1.2.3");
+        // 수용한 항목은 줄이 목록에 있어도 알리지 않고 센다
+        let f = Fake::cli_only(&accepted("program.outdated:demo-book/demo-cli"));
+        assert_eq!(f.run_row(21, latest(), &[V130]), nothing());
+        assert_eq!((f.newer().len(), f.list().withheld.accepted), (0, 1));
+        assert_eq!(f.list().items.len(), 1);
+        // 봇이 깔지 않는 항목에는 짓지 않는다
+        let f = Fake::cli_only("update = \"never\"\n");
+        assert_eq!(f.run_row(21, latest(), &[V130]), nothing());
+        assert_eq!((f.newer().len(), f.list().items.len()), (0, 1));
+        // 지원이 끝난 줄은 ended로만 알린다
+        let f = Fake::cli_only("");
+        let ended = reported(ProgramStatus::Eol, "1.2.3");
+        assert_eq!(f.run_row(21, ended, &[V130]), woke(0, 1));
+        assert!(f.newer().is_empty());
+        // 답에도 더 높은 버전이 없으면 없다
+        let f = Fake::cli_only("");
+        assert_eq!(f.run_row(21, latest(), &[]), nothing());
     }
 }

@@ -4,6 +4,7 @@ pub mod choose;
 pub mod dates;
 pub mod exception;
 pub mod facts;
+pub mod gather;
 pub mod line;
 pub mod log;
 pub mod pick;
@@ -36,7 +37,7 @@ use crate::reach::{
 use crate::report::ProgramProblem;
 use crate::rules::program::{ProgramSource, ProgramSources};
 use attempts::{Attempt, End, Unreadable};
-use choose::{Asks, Choice, FactsAsk, Go, Rule, Seen, choose};
+use choose::{Asks, Choice, FactsAsk, Go, Named, Rule, Seen, choose, choose_named};
 use dates::{Dates, DatesProblem};
 use facts::Lookups;
 use line::{Blocked, Failure, Line, NONE_ALLOWED, Note, Skip, What, exit_code, notify_count};
@@ -96,9 +97,11 @@ pub enum StartError {
     Mark(&'static str),
 }
 
-/// 무엇을 어떻게 올릴지. 짓는 함수 셋(`direct`, `allowed`, `screen`)으로만 짓는다. `src/update` 밖에서는 화면의 길을 의견을 보지 않게, 터미널인 것처럼 지을 수 없다.
+/// 무엇을 어떻게 올릴지. 짓는 함수 넷(`direct`, `named`, `allowed`, `screen`)으로만 짓는다. `src/update` 밖에서는 화면의 길을 의견을 보지 않게, 터미널인 것처럼, 버전을 적어 지을 수 없다.
 pub struct Request {
     pick: Pick,
+    /// 적은 버전(`--to`). 있으면 버전을 고르지 않고 이것만 올린다. `named`만 채운다.
+    to: Option<String>,
     /// 고를 때와 보내기 직전에 의견이 올려도 됨이어야 한다(화면의 단추).
     must_allow: bool,
     /// 기록 줄에 적는 길.
@@ -110,7 +113,7 @@ pub struct Request {
 }
 
 impl Request {
-    /// 터미널에서 이름을 적어 직접 시킨 것. 의견을 보지 않는다(must_allow: false). 길 `d`.
+    /// 터미널에서 이름을 적어 직접 시킨 것. 올려도 됨인지는 보지 않고 손대지 않음만 거절한다(must_allow: false). 길 `d`.
     pub fn direct(
         device: Option<String>,
         kind: ItemKind,
@@ -120,6 +123,7 @@ impl Request {
     ) -> Request {
         Request {
             pick: Pick::One { device, kind, name },
+            to: None,
             must_allow: false,
             route: Route::Direct,
             tty,
@@ -127,10 +131,26 @@ impl Request {
         }
     }
 
+    /// 버전까지 적어 직접 시킨 것(`--to`). 적은 버전 말고는 `direct`와 같다. 길 `d`.
+    pub fn named(
+        device: Option<String>,
+        kind: ItemKind,
+        name: String,
+        to: String,
+        tty: bool,
+        dry_run: bool,
+    ) -> Request {
+        Request {
+            to: Some(to),
+            ..Request::direct(device, kind, name, tty, dry_run)
+        }
+    }
+
     /// `--allowed`. 길 `a`. 의견은 고를 때 본다(must_allow: false, Pick::Allowed).
     pub fn allowed(device: Option<String>, tty: bool, dry_run: bool) -> Request {
         Request {
             pick: Pick::Allowed { device },
+            to: None,
             must_allow: false,
             route: Route::Allowed,
             tty,
@@ -146,6 +166,7 @@ impl Request {
                 kind,
                 name,
             },
+            to: None,
             must_allow: true,
             route: Route::Screen,
             tty: false,
@@ -211,6 +232,14 @@ pub struct Finished {
     pub error: Option<anyhow::Error>,
 }
 
+/// 사실 모으기까지 한 부름의 끝.
+pub struct Gathered {
+    /// 물은 차례의 답.
+    pub answers: Vec<gather::Answer>,
+    /// None이면 시간이 지나 고르지 않았다.
+    pub finished: Option<Finished>,
+}
+
 /// 처음 읽기와 검사, 이 장비 표시 파일, 대상 찾기를 끝낸다. 장비에도 조회에도 닿지 않는다.
 pub fn start<'a>(req: Request, env: Env<'a>) -> Result<Started<'a>, StartError> {
     let loaded = (env.load)().map_err(StartError::Config)?;
@@ -239,20 +268,50 @@ impl Started<'_> {
 
     /// 나머지(읽기 → 고르기 → 다시 읽기 → 보내기 → 줄)를 한다. 조회는 이 부름 안에서 새로 짓고 부름이 끝나면 버린다.
     pub fn finish(self) -> Finished {
-        if self.selected.aims.is_empty() {
-            return self.begin();
+        self.look_up(&[], &|| false).1
+    }
+
+    /// `finish`와 같되 그 앞에서 `asks`마다의 사실을 모은다. 모으기와 고르기가 나온 날의 조회와 보안 조회(60초)를 하나씩 함께 쓴다.
+    /// 고를 대상이 없어도 모은다. 모은 뒤 `late`가 참이고 고를 대상이 있으면 고르지 않는다.
+    pub fn gather_and_finish(self, asks: &[gather::Ask], late: &dyn Fn() -> bool) -> Gathered {
+        let (answers, finished, chosen) = self.look_up(asks, late);
+        Gathered {
+            answers,
+            finished: chosen.then_some(finished),
+        }
+    }
+
+    // 두 부름이 함께 쓰는 속이다. 돌려주는 것: asks와 같은 차례의 답, 부름의 끝, 늦어서 건너뛰지 않고 끝까지 갔는가.
+    // 고를 대상도 물을 것도 없으면 조회를 짓지 않고 끝난다.
+    fn look_up(
+        self,
+        asks: &[gather::Ask],
+        late: &dyn Fn() -> bool,
+    ) -> (Vec<gather::Answer>, Finished, bool) {
+        if self.selected.aims.is_empty() && asks.is_empty() {
+            return (Vec::new(), self.begin(), true);
         }
         // 쓸 수 없는 토큰 파일은 기록하지도 찍지도 않는다: 올리기의 조회 기록은 finish가 끝나면 버려지고, 알리는 일은 점검이 한다.
         let built = match token::read(self.env.token_file) {
             TokenFile::Ready(token) => Http::with_token(token),
             TokenFile::Absent | TokenFile::Unusable(_) => Http::new(),
         };
+        self.look_up_over(built, asks, late)
+    }
+
+    // look_up의 나머지다. 지은 클라이언트를 받는다: 짓지 못했으면 답은 모두 기본값이고 까닭은 부름의 끝에 싣는다.
+    fn look_up_over(
+        self,
+        built: anyhow::Result<Http>,
+        asks: &[gather::Ask],
+        late: &dyn Fn() -> bool,
+    ) -> (Vec<gather::Answer>, Finished, bool) {
         let http = match built {
             Ok(http) => http,
             Err(error) => {
                 let mut out = self.begin();
                 out.error = Some(error);
-                return out;
+                return (vec![gather::Answer::default(); asks.len()], out, true);
             }
         };
         let now = self.env.now;
@@ -274,9 +333,22 @@ impl Started<'_> {
         let mut facts = |keys: &[PackageKey], grade: bool| lookups.borrow_mut().facts(keys, grade);
         let mut pieces =
             |name: &str, version: Exact3| lookups.borrow_mut().piece_ready_at(name, version);
+        // 사실 모으기를 고르기보다 먼저 한다. 같은 조회라 고르기는 여기서 읽은 답을 다시 묻지 않는다.
+        let mut exploited = |key: &PackageKey| lookups.borrow_mut().exploited(key);
+        let mut wells = gather::Wells {
+            dates: &mut ask,
+            facts: &mut facts,
+            exploited: &mut exploited,
+        };
+        let answers = gather::gather(asks, &mut wells, late, now);
+        // 모으기는 모든 항목을 한 묶음으로 묻는다. 거기서 읽지 못한 것은 고르기가 자기 물음으로 다시 묻는다.
+        lookups.borrow_mut().forget_unread();
+        if !self.selected.aims.is_empty() && late() {
+            return (answers, self.begin(), false);
+        }
         let mut nonce =
             || new_nonce().map_err(|e| anyhow::anyhow!("올리는 글을 만들지 못했습니다: {e}"));
-        self.finish_with(Parts {
+        let finished = self.finish_with(Parts {
             dates: &mut ask,
             facts: &mut facts,
             optional: &mut optional,
@@ -286,7 +358,8 @@ impl Started<'_> {
             npm_default: sources.npm_source_is_default(),
             nonce: &mut nonce,
             limits: UpdateLimits::default(),
-        })
+        });
+        (answers, finished, true)
     }
 
     /// `finish`와 같되 조회, nonce, 시간을 받는다.
@@ -456,7 +529,13 @@ impl Started<'_> {
                 pieces: &mut *parts.pieces,
             };
             let now = self.env.now;
-            let chosen = choose(&seen, homes, &sources, patterns, &mut asks, rule, now);
+            let chosen = match &req.to {
+                None => choose(&seen, homes, &sources, patterns, &mut asks, rule, now),
+                Some(to) => {
+                    let named = Named { seen: &seen, to };
+                    choose_named(&named, homes, &sources, patterns, &mut asks, rule, now)
+                }
+            };
             // 줄이 무엇으로 끝나든 고를 때의 꼬리를 싣는다. 찍을지는 줄이 정한다.
             notes[at] = chosen.note;
             match chosen.choice {
@@ -1429,7 +1508,7 @@ mod tests {
             ),
             (
                 good.replacen("update = \"allow\"", "update = \"maybe\"", 1),
-                "allow나 notify만 쓸 수 있습니다",
+                "allow, notify, never만 쓸 수 있습니다",
             ),
         ] {
             std::fs::write(rig.cfg_path(), text).unwrap();
@@ -1674,6 +1753,42 @@ mod tests {
             "{:?}",
             rig.ssh_calls()
         );
+    }
+
+    // 손대지 않음은 직접 시킨 꼴도 화면의 꼴도 이 장비와 다른 장비 어디에도 닿지 않는다.
+    #[test]
+    fn a_never_item_reaches_no_device() {
+        let rig = book();
+        rig.edit(|c| {
+            for device in ["demo-book", "demo-mini"] {
+                let at = item_at(c, device, "claude");
+                c.items[at].update = Some("never".into());
+            }
+        });
+        let remote = rig.remote("demo-mini-alias");
+        remote.claude("2.1.97");
+        for device in ["demo-book", "demo-mini"] {
+            for req in [
+                one(Some(device), "claude"),
+                Request::screen(device.into(), ItemKind::Program, "claude".to_string()),
+            ] {
+                let got = run_parts(&rig, req, &|_| {}, Ok(vec![old("2.1.98")]), 0);
+                let whats: Vec<&What> = got.finished.lines.iter().map(|l| &l.what).collect();
+                assert_eq!(whats, [&What::Skip(Skip::Never)], "{device}");
+                assert_eq!(
+                    got.lines,
+                    [format!("{device} claude: 올리지 않음 (의견이 손대지 않음)")]
+                );
+                assert_eq!(
+                    (got.finished.sent, got.asked, got.loads),
+                    (false, 0, 1),
+                    "{device}"
+                );
+                assert_eq!(outcome(&got.finished, true).2, 4, "{device}");
+            }
+        }
+        assert!(rig.ssh_calls().is_empty() && rig.args().is_empty());
+        assert!(remote.args().is_empty());
     }
 
     #[test]
@@ -4108,6 +4223,212 @@ mod tests {
         );
     }
 
+    // 이 장비의 그 항목을 버전을 적어 시킨 것(터미널이 아님).
+    fn named(name: &str, to: &str, dry_run: bool) -> Request {
+        Request::named(
+            None,
+            ItemKind::Program,
+            name.into(),
+            to.into(),
+            false,
+            dry_run,
+        )
+    }
+
+    // 버전을 적어 시킨 꼴: 의견을 꼭 보지 않고, 길은 d이고, 적은 버전과 받은 tty, dry_run을 그대로 지닌다. 다른 꼴은 적은 버전이 없다.
+    #[test]
+    fn only_the_named_request_carries_a_version() {
+        for (tty, dry_run) in [(false, false), (true, false), (false, true), (true, true)] {
+            let req = Request::named(
+                Some("demo-mini".into()),
+                ItemKind::Program,
+                "claude".into(),
+                "2.1.99".into(),
+                tty,
+                dry_run,
+            );
+            assert_eq!(
+                (req.must_allow, req.route.letter(), req.tty, req.dry_run),
+                (false, 'd', tty, dry_run)
+            );
+            assert_eq!(req.to.as_deref(), Some("2.1.99"));
+            assert_eq!(
+                req.pick,
+                Pick::One {
+                    device: Some("demo-mini".into()),
+                    kind: ItemKind::Program,
+                    name: "claude".into()
+                }
+            );
+        }
+        let screen = Request::screen("demo-book".into(), ItemKind::Program, "claude".into());
+        for req in [one(None, "claude"), allowed(None), screen] {
+            assert_eq!(req.to, None);
+        }
+    }
+
+    // 평소 1.0.1과 갓 나온 1.0.2가 있고 급한 권고가 1.0.2에서 고쳐졌다. 어느 것이든 적은 버전만 가고, 방법의 줄과 꼬리는 나온 때가 정한다.
+    #[test]
+    fn a_named_request_sends_the_direct_route_and_the_named_version() {
+        let floor = Some("11.17.0");
+        let (rig, prefix) = scoped_book();
+        let (own, req) = (own_with(&TWO_PIECES), named("demo-tool", "1.0.2", false));
+        let (got, _) = run_npm_with(&rig, req, &own_facts, own, floor, &day_ago);
+        assert_eq!(
+            got.lines,
+            ["demo-book demo-tool: 1.0.0 → 1.0.2 올림 (버전을 적어 시켜 3일 대기를 적용하지 않음)"]
+        );
+        assert_eq!(
+            rig.lines("fq-npm-args"),
+            [format!(
+                "install -g --prefix {} --before=2026-12-15T03:04:05Z --min-release-age-exclude=@demo/tool --min-release-age-exclude=@demo/tool-plat --min-release-age-exclude=@demo/tool-plat2 --replace-registry-host=never -- @demo/tool@1.0.2",
+                prefix.display()
+            )]
+        );
+        // 기록의 길은 d이고 찍은 버전은 1.0.2다
+        let log = rig.log();
+        assert!(
+            log[0].ends_with(" d p 64656d6f2d746f6f6c 312e302e30 312e302e32"),
+            "{log:?}"
+        );
+        // 72시간이 지난 버전은 보통의 줄이고 꼬리가 없다. 장비의 npm과 조각은 묻지 않는다. 급한 권고가 있어도 1.0.2로 가지 않는다
+        let (rig, prefix) = scoped_book();
+        let (own, req) = (own_with(&TWO_PIECES), named("demo-tool", "1.0.1", false));
+        let (got, npm_asked) = run_npm_with(&rig, req, &own_facts, own, floor, &unasked);
+        assert_eq!(got.lines, ["demo-book demo-tool: 1.0.0 → 1.0.1 올림"]);
+        assert!(npm_asked.is_empty());
+        assert_eq!(
+            rig.lines("fq-npm-args"),
+            [format!(
+                "install -g --prefix {} --before=2026-12-15T03:04:05Z --replace-registry-host=never -- @demo/tool@1.0.1",
+                prefix.display()
+            )]
+        );
+        // 직접 시킨 꼴처럼 이 설치의 시도 기록을 읽지도 쓰지도 않는다
+        assert_eq!(record(&rig), None);
+        // Claude 설치 프로그램
+        let rig = book();
+        let req = named("claude", "2.1.99", false);
+        let (got, asked) = run_sec(&rig, req, two_ahead(), false, &fixed_in_99, now());
+        assert_eq!(
+            got.lines,
+            ["demo-book claude: 2.1.97 → 2.1.99 올림 (버전을 적어 시켜 3일 대기를 적용하지 않음)"]
+        );
+        assert_eq!(sent_installs(&rig), ["install 2.1.99"]);
+        assert_eq!(asked, [(vec!["2.1.99".to_string()], false)]);
+    }
+
+    #[test]
+    fn a_named_dry_run_prints_the_tail() {
+        let rig = book();
+        for (to, want) in [
+            (
+                "2.1.99",
+                "demo-book claude: 2.1.97 → 2.1.99 올릴 것 (버전을 적어 시켜 3일 대기를 적용하지 않음)",
+            ),
+            ("2.1.98", "demo-book claude: 2.1.97 → 2.1.98 올릴 것"),
+        ] {
+            let req = named("claude", to, true);
+            let (got, _) = run_sec(&rig, req, two_ahead(), true, &fixed_in_99, now());
+            assert_eq!(got.lines, [want]);
+            assert!(!got.finished.sent);
+            assert_eq!(outcome(&got.finished, true).2, 0);
+        }
+        assert_eq!(installs(&rig), 0);
+        assert!(rig.log().is_empty());
+    }
+
+    // 올리지 않음은 4, 하지 못함은 3이고 아무것도 보내지 않는다.
+    #[test]
+    fn named_lines_exit_with_4_and_3() {
+        let rig = book();
+        let bad = |_: &str, _: bool| Fact::Ungraded { malicious: true };
+        let unread = |_: &str, _: bool| Fact::Unread;
+        type Facts<'t> = &'t dyn Fn(&str, bool) -> Fact<Exact3>;
+        let cases: [(&str, Facts<'_>, &str, i32); 4] = [
+            (
+                "2.1.100",
+                &fixed_in_99,
+                "demo-book claude: 올리지 않음 (적은 버전이 판 목록에 없음)",
+                4,
+            ),
+            (
+                "2.1.97",
+                &fixed_in_99,
+                "demo-book claude: 올리지 않음 (적은 버전이 깔린 것보다 높지 않음)",
+                4,
+            ),
+            (
+                "2.1.99",
+                &bad,
+                "demo-book claude: 올리지 않음 (올릴 버전이 악성으로 알려짐)",
+                4,
+            ),
+            (
+                "2.1.99",
+                &unread,
+                "demo-book claude: 하지 못함 (악성 여부를 확인하지 못함)",
+                3,
+            ),
+        ];
+        for (to, facts, want, code) in cases {
+            let req = named("claude", to, false);
+            let (got, _) = run_sec(&rig, req, two_ahead(), true, facts, now());
+            assert_eq!(
+                outcome(&got.finished, true),
+                (vec![want.to_string()], None, code)
+            );
+            assert!(!got.finished.sent, "{want}");
+        }
+        assert_eq!(installs(&rig), 0);
+    }
+
+    // 버전을 적어도 손대지 않음과 회사 서버는 접속 전에 거절하고, 읽은 뒤에 손대지 않음이 된 항목은 보내지 않는다.
+    #[test]
+    fn a_named_request_is_refused_like_the_direct_one() {
+        let rig = book();
+        let on = |device: &str, name: &str| {
+            Request::named(
+                Some(device.into()),
+                ItemKind::Program,
+                name.into(),
+                "2.1.98".into(),
+                false,
+                false,
+            )
+        };
+        let never = |rig: &Rig| {
+            rig.edit(|c| item_mut(c, "demo-book", "claude").update = Some("never".into()))
+        };
+        for (device, name, want) in [
+            ("demo-legacy", "node", "올리지 않음 (회사 서버)"),
+            (
+                "demo-old",
+                "claude",
+                "올리지 않음 (회사 서버와 같은 ssh 별칭)",
+            ),
+        ] {
+            let got = run(&rig, on(device, name));
+            assert_eq!(got.lines, [format!("{device} {name}: {want}")]);
+            assert_eq!((got.finished.sent, got.asked), (false, 0), "{want}");
+        }
+        let got = run_hooked(&rig, on("demo-book", "claude"), &|n| {
+            if n == 2 {
+                never(&rig)
+            }
+        });
+        assert_eq!(got.lines, ["demo-book claude: 올리지 않음 (설정이 바뀜)"]);
+        assert_eq!((got.finished.sent, got.loads), (false, 2));
+        let asked_before = rig.args().len();
+        let got = run(&rig, on("demo-book", "claude"));
+        assert_eq!(
+            got.lines,
+            ["demo-book claude: 올리지 않음 (의견이 손대지 않음)"]
+        );
+        assert_eq!((rig.args().len(), got.asked), (asked_before, 0));
+        assert!(rig.ssh_calls().is_empty() && installs(&rig) == 0);
+    }
+
     // own_lines에서 주석 줄을 빼고, 줄마다 앞뒤 공백을 뗀 것.
     fn code_lines(needle: &str) -> Vec<(String, String)> {
         let mut found: Vec<(String, String)> = own_lines(needle)
@@ -4221,7 +4542,7 @@ mod tests {
                 ),
             ],
         );
-        // 낱말 npm_default가 든 줄을 모두 글자까지 못 박는다: 그 값을 읽는 곳은 조각의 이름을 내보내도 되는지 보는 한 곳뿐이다.
+        // 낱말 npm_default가 든 줄을 모두 글자까지 못 박는다: 그 값을 읽는 곳은 조각의 이름을 내보내도 되는지 보는 함수 하나이고, 예외와 적은 버전이 그것을 한 번씩 부른다.
         let mut lines = code_lines("npm_default");
         lines.retain(|(_, line)| {
             line.split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -4238,6 +4559,10 @@ mod tests {
                     "update/choose.rs",
                     "if pieces_allowed(&own.pieces, held.private, held.rule.npm_default) =>",
                 ),
+                (
+                    "update/choose.rs",
+                    "if pieces_allowed(&own.pieces, private, rule.npm_default) =>",
+                ),
                 ("update/choose.rs", "pub npm_default: bool,"),
                 ("update/choose.rs", "|| (npm_default"),
                 ("update/mod.rs", "npm_default: parts.npm_default,"),
@@ -4248,5 +4573,256 @@ mod tests {
                 ("update/mod.rs", "pub npm_default: bool,"),
             ],
         );
+    }
+
+    // start → gather_and_finish(): run_real과 같은 진짜 조회의 길이다.
+    fn run_gather(
+        rig: &Rig,
+        req: Request,
+        asks: &[gather::Ask],
+        late: &dyn Fn() -> bool,
+    ) -> Gathered {
+        let load = || rig.load();
+        let (edge, data) = (rig.edge(), rig.data_dir());
+        let token_file = crate::net::token::beside(&rig.cfg_path());
+        let env = Env {
+            load: &load,
+            edge: &edge,
+            data_dir: &data,
+            token_file: &token_file,
+            now: now(),
+        };
+        match start(req, env) {
+            Ok(started) => started.gather_and_finish(asks, late),
+            Err(e) => panic!("시작하지 못했습니다: {e}"),
+        }
+    }
+
+    // demo-book의 claude 2.1.97에 대해 물을 것. 보고서에 취약점 결과가 있다.
+    fn claude_ask() -> gather::Ask {
+        gather::Ask {
+            source: ProgramSource::GithubRelease(crate::rules::program::CLAUDE_REPO.into()),
+            installed: "2.1.97".into(),
+            latest: Some("2.1.98".into()),
+            fix: None,
+            key: Some(PackageKey {
+                ecosystem: crate::collect::lockfile::Ecosystem::Npm,
+                name: crate::rules::program::CLAUDE_PACKAGE.into(),
+                version: "2.1.97".into(),
+            }),
+            flagged: true,
+        }
+    }
+
+    fn printed(finished: &Finished) -> Vec<String> {
+        finished.lines.iter().map(Line::printed).collect()
+    }
+
+    // 그 버전 하나만 묻는 묶음 물음에 그 번호들로 답한다. 꼭 한 번이다.
+    fn osv_mock(server: &mut mockito::Server, version: &str, ids: &[&str]) -> mockito::Mock {
+        let vulns: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "modified": "2026-12-01T00:00:00Z"}))
+            .collect();
+        server
+            .mock("POST", "/v1/querybatch")
+            .match_body(mockito::Matcher::Json(serde_json::json!({"queries": [{
+                "package": {"name": crate::rules::program::CLAUDE_PACKAGE, "ecosystem": "npm"},
+                "version": version,
+            }]})))
+            .with_body(serde_json::json!({"results": [{"vulns": vulns}]}).to_string())
+            .expect(1)
+            .create()
+    }
+
+    // 사실 모으기와 고르기가 나온 날의 조회와 보안 조회를 하나씩 함께 쓴다: 같은 곳과 같은 열쇠를 묻는 요청은 한 번뿐이다.
+    #[test]
+    fn gathering_shares_the_dates_and_the_lookups_with_choosing() {
+        let mut server = mockito::Server::new();
+        let releases = dates_mock(&mut server, None, 200, 1);
+        let installed = osv_mock(&mut server, "2.1.97", &["GHSA-demo-0001"]);
+        // 모으기의 악성 물음과 고르기의 악성 거름이 같은 열쇠를 쓴다
+        let usual = osv_mock(&mut server, "2.1.98", &[]);
+        let detail = server
+            .mock("GET", "/v1/vulns/GHSA-demo-0001")
+            .with_body(r#"{"id":"GHSA-demo-0001","aliases":["CVE-2099-0001"]}"#)
+            .expect(1)
+            .create();
+        let kev = server
+            .mock("GET", "/")
+            .with_body(r#"{"vulnerabilities":[{"cveID":"CVE-2099-0001"}]}"#)
+            .expect(1)
+            .create();
+        let rig = Rig::new();
+        rig.demo_at(&server.url());
+        rig.claude("2.1.97");
+        let got = run_gather(&rig, book_only(), &[claude_ask()], &|| false);
+        let answer = &got.answers[0];
+        assert_eq!(
+            (answer.latest.as_deref(), answer.settled.as_deref()),
+            (Some("2.1.98"), Some("2.1.98"))
+        );
+        assert_eq!(answer.at("2.1.98"), "2026-12-13T00:00:00Z".parse().ok());
+        assert_eq!(answer.malice_of("2.1.98"), gather::Malice::Clean);
+        assert_eq!(answer.exploited, Some(true));
+        assert_eq!(printed(&got.finished.unwrap()), [UP_LINE]);
+        for mock in [releases, installed, usual, detail, kev] {
+            mock.assert();
+        }
+    }
+
+    // 모으기는 모든 항목을 한 묶음으로 묻는다. 고를 대상이 아닌 항목의 답이 잘려 묶음 전체를 읽지 못해도,
+    // 고르기는 자기 물음을 전처럼 따로 물어 같은 답을 받는다. 모은 답은 읽지 못함 그대로다.
+    #[test]
+    fn a_cut_answer_of_another_item_does_not_change_the_choice() {
+        let mut server = mockito::Server::new();
+        let releases = dates_mock(&mut server, None, 200, 1);
+        let installed = osv_mock(&mut server, "2.1.97", &[]);
+        let query = |name: &str, version: &str| serde_json::json!({"package": {"name": name, "ecosystem": "npm"}, "version": version});
+        let together = server
+            .mock("POST", "/v1/querybatch")
+            .match_body(mockito::Matcher::Json(serde_json::json!({"queries": [
+                query(crate::rules::program::CLAUDE_PACKAGE, "2.1.98"),
+                query("demo-tool", "1.3.0"),
+            ]})))
+            .with_body(r#"{"results":[{},{"next_page_token":"demo-next"}]}"#)
+            .expect(1)
+            .create();
+        let alone = osv_mock(&mut server, "2.1.98", &[]);
+        let rig = Rig::new();
+        rig.demo_at(&server.url());
+        rig.claude("2.1.97");
+        let other = gather::Ask {
+            source: ProgramSource::Unknown,
+            installed: "1.2.3".into(),
+            latest: Some("1.3.0".into()),
+            fix: None,
+            key: Some(PackageKey {
+                ecosystem: crate::collect::lockfile::Ecosystem::Npm,
+                name: "demo-tool".into(),
+                version: "1.2.3".into(),
+            }),
+            flagged: false,
+        };
+        let got = run_gather(&rig, book_only(), &[claude_ask(), other], &|| false);
+        assert_eq!(got.answers[0].malice_of("2.1.98"), gather::Malice::Unread);
+        assert_eq!(got.answers[1].malice_of("1.3.0"), gather::Malice::Unread);
+        assert_eq!(printed(&got.finished.unwrap()), [UP_LINE]);
+        for mock in [releases, installed, together, alone] {
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn gathering_works_without_an_allowed_item() {
+        let mut server = mockito::Server::new();
+        let releases = dates_mock(&mut server, None, 200, 1);
+        let rig = Rig::new();
+        rig.demo_at(&server.url());
+        rig.claude("2.1.97");
+        rig.edit(|c| c.items.iter_mut().for_each(|item| item.update = None));
+        let got = run_gather(&rig, book_only(), &[claude_ask()], &|| false);
+        assert_eq!(got.answers[0].settled.as_deref(), Some("2.1.98"));
+        // 취약점 조회는 답을 읽지 못했다(모의 서버에 그 길이 없다)
+        assert_eq!(got.answers[0].malice_of("2.1.98"), gather::Malice::Unread);
+        assert_eq!(got.answers[0].exploited, None);
+        let finished = got.finished.unwrap();
+        assert!(finished.none_allowed && finished.lines.is_empty() && finished.error.is_none());
+        assert!(!finished.sent && finished.notify_only == 1);
+        releases.assert();
+        // 장비에는 닿지 않았다
+        assert!(rig.args().is_empty() && rig.ssh_calls().is_empty());
+    }
+
+    // 클라이언트를 짓지 못하면 물은 수만큼의 답이 모두 읽지 못함이고, 까닭이 끝에 실린다. 장비에는 닿지 않는다.
+    #[test]
+    fn a_client_that_cannot_be_built_leaves_every_answer_unread() {
+        let rig = Rig::new();
+        rig.demo();
+        rig.claude("2.1.97");
+        let load = || rig.load();
+        let (edge, data) = (rig.edge(), rig.data_dir());
+        let token_file = crate::net::token::beside(&rig.cfg_path());
+        let env = Env {
+            load: &load,
+            edge: &edge,
+            data_dir: &data,
+            token_file: &token_file,
+            now: now(),
+        };
+        let Ok(started) = start(book_only(), env) else {
+            panic!("시작하지 못했습니다");
+        };
+        let asks = [claude_ask(), claude_ask()];
+        let (answers, finished, chosen) =
+            started.look_up_over(Err(anyhow::anyhow!("demo")), &asks, &|| false);
+        assert_eq!(answers, vec![gather::Answer::default(); 2]);
+        assert_eq!(answers[0].malice_of("2.1.98"), gather::Malice::Unread);
+        assert!(chosen && finished.lines.is_empty() && !finished.sent);
+        assert_eq!(finished.error.unwrap().to_string(), "demo");
+        assert!(rig.args().is_empty() && record(&rig).is_none());
+    }
+
+    #[test]
+    fn late_after_gathering_does_not_choose() {
+        let mut server = mockito::Server::new();
+        let releases = dates_mock(&mut server, None, 200, 1);
+        let rig = Rig::new();
+        rig.demo_at(&server.url());
+        rig.claude("2.1.97");
+        // 물을 것은 나온 날뿐이고, 그것을 읽은 뒤에 늦는다
+        let dates_only = gather::Ask {
+            key: None,
+            flagged: false,
+            ..claude_ask()
+        };
+        let got = run_gather(&rig, book_only(), &[dates_only], &|| releases.matched());
+        assert_eq!(got.answers[0].settled.as_deref(), Some("2.1.98"));
+        assert!(got.finished.is_none());
+        assert!(rig.args().is_empty() && record(&rig).is_none());
+        // 고를 대상이 없으면 늦어도 고르기는 끝난 것(빈 줄)이다. 물음은 하나도 나가지 않는다.
+        rig.edit(|c| c.items.iter_mut().for_each(|item| item.update = None));
+        let got = run_gather(&rig, book_only(), &[claude_ask()], &|| true);
+        assert_eq!(got.answers[0].dates, None);
+        assert_eq!(got.answers[0].malice_of("2.1.98"), gather::Malice::Unread);
+        let finished = got.finished.unwrap();
+        assert!(finished.none_allowed && finished.lines.is_empty());
+        releases.assert();
+    }
+
+    #[test]
+    fn finish_is_the_same_as_before_with_nothing_to_gather() {
+        let mut server = mockito::Server::new();
+        // 두 길에 한 번씩
+        let releases = dates_mock(&mut server, None, 200, 2);
+        let rig = Rig::new();
+        rig.demo_at(&server.url());
+        for gathering in [false, true] {
+            rig.again("2.1.97");
+            let finished = if gathering {
+                let got = run_gather(&rig, book_only(), &[], &|| false);
+                assert!(got.answers.is_empty());
+                got.finished.unwrap()
+            } else {
+                run_real(&rig, book_only()).finished
+            };
+            assert_eq!(
+                outcome(&finished, false),
+                (vec![UP_UNVERIFIED.to_string()], None, 0),
+                "{gathering}"
+            );
+            assert!(finished.sent);
+        }
+        // 고를 대상도 물을 것도 없으면 아무 데도 묻지 않고 끝난다
+        rig.edit(|c| c.items.iter_mut().for_each(|item| item.update = None));
+        for finished in [
+            run_real(&rig, book_only()).finished,
+            run_gather(&rig, book_only(), &[], &|| true)
+                .finished
+                .unwrap(),
+        ] {
+            assert!(finished.none_allowed && finished.lines.is_empty() && !finished.sent);
+        }
+        releases.assert();
     }
 }

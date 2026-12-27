@@ -360,13 +360,13 @@ describe("ProgramsPage", () => {
       cfg,
     );
     const rustc = within(rowOf("rustc"));
-    // 이 장비의 rustc 항목이 있어 업데이트 방식 칸은 의견(update가 없으면 알리기만)입니다.
+    // 이 장비의 rustc 항목이 있어 업데이트 방식 칸은 의견(update가 없으면 봇에게 맡김)입니다.
     expect(
       rustc
         .getAllByRole("cell")
         .slice(1)
         .map((cell) => cell.textContent),
-    ).toEqual(["—", "—", "없음", "—", "알리기만"]);
+    ).toEqual(["—", "—", "없음", "—", "봇에게 맡김"]);
     expect(
       rustc.getByText("셸의 PATH에서 찾지 못했습니다. 설치돼 있다면 항목의 명령에 경로를 적으세요"),
     ).toBeVisible();
@@ -443,6 +443,47 @@ describe("ProgramsPage", () => {
     expect(claude.getByRole("button", { name: "복사" })).toBeInTheDocument();
     // 명령이 없는 줄에는 복사 단추가 없습니다.
     expect(within(rowOf("gh")).queryByRole("button", { name: "복사" })).not.toBeInTheDocument();
+  });
+
+  it("does not offer a system-ops command or the button on a 손대지 않음 row", () => {
+    const command = (name: string) => `system-ops update program '${name}' --device 'demo-mac'`;
+    const behind = { version: "1.0.0", latest: "1.1.0", status: "behind" } as const;
+    renderPage(
+      reportsWith(
+        [
+          program({ name: "claude", ...behind, updatable: { ok: true } }),
+          program({ name: "codex", ...behind, updatable: { ok: true } }),
+          program({ name: "gh", ...behind }),
+        ],
+        [
+          programFinding("outdated", "claude", { suggestion: command("claude") }),
+          programFinding("outdated", "codex", { suggestion: command("codex") }),
+          programFinding("outdated", "gh", { suggestion: "brew upgrade gh" }),
+        ],
+      ),
+      null,
+      config({
+        devices: [MAC],
+        thisDevice: "demo-mac",
+        items: [
+          itemView({ name: "claude", device: "demo-mac", update: "never" }),
+          itemView({ name: "codex", device: "demo-mac", update: "notify" }),
+          itemView({ name: "gh", device: "demo-mac", update: "never" }),
+        ],
+      }),
+    );
+    // 올리기가 거절할 명령이라 앞 글까지 보이지 않습니다.
+    const claude = within(rowOf("claude"));
+    expect(claude.getAllByRole("cell").at(-1)?.textContent).toBe("손대지 않음");
+    expect(claude.queryByRole("button")).not.toBeInTheDocument();
+    // 의견만 다른 줄에는 있습니다.
+    const codex = within(rowOf("codex"));
+    expect(codex.getByText(command("codex"))).toBeInTheDocument();
+    expect(codex.getByRole("button", { name: "복사" })).toBeInTheDocument();
+    // 손으로 치는 다른 명령은 손대지 않음이어도 그대로 안내합니다.
+    const gh = within(rowOf("gh"));
+    expect(gh.getByText("brew upgrade gh")).toBeInTheDocument();
+    expect(gh.getByRole("button", { name: "복사" })).toBeInTheDocument();
   });
 
   it("copy_button_copies_suggestion", async () => {

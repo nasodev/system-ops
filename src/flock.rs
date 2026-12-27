@@ -1,6 +1,6 @@
 // 파일 잠금(flock)을 쥔 File을 감싸는 가드입니다. 점검 잠금(check.lock), 설정 저장의 잠금(save.lock), 올리기의
 // 시도 기록의 잠금(allowed-attempts.lock), 에이전트를 깨우는 한 번의 잠금(agent.lock), 에이전트 상태 파일의
-// 잠금(agent-state.lock)이 씁니다.
+// 잠금(agent-state.lock), 봇이 한 일의 기록의 잠금(agent-did.lock), 처리 봇에게 넘긴 것의 잠금(agent-orders.lock)이 씁니다.
 // flock은 서술자가 아니라 열린 파일 설명에 붙습니다. 다른 스레드가 자식 프로세스를 띄우는 순간에는 그 자식이
 // exec하기 전까지 서술자의 사본을 쥐고 있어, File을 닫기만 하면 그 사본이 살아 있는 동안 잠금이 남습니다.
 // 그래서 버려질 때 먼저 잠금을 풀고(unlock) 그다음 닫습니다. panic으로 끝나도 풀립니다.
