@@ -853,6 +853,49 @@ fn agent_order_and_agent_orders_print_the_fixed_lines() {
     }
 }
 
+// 기다리지 않음을 켠 프로그램은 갓 나온 버전도 settled로 넘겨지고 받은 줄에 waitHours가 있다. 설정에서 끄면 같은 목록으로도 거절한다.
+#[test]
+fn a_no_wait_program_is_handed_over_fresh_and_says_so() {
+    let e = bound_env();
+    assert_eq!(agent(&e, &["agent", "wake"]).status.code(), Some(0));
+    let fresh = serde_json::json!({"version": "1.3.0", "ageHours": 5, "malicious": "clean"});
+    let mut state = state_json(&e);
+    state["list"]["items"] = serde_json::json!([{
+        "device": "demo-mac", "item": "demo-cli", "deviceKind": "pc", "reach": "local",
+        "hands": "install", "install": "npm-global", "method": "run", "daemon": false,
+        "version": "1.2.3", "latest": fresh, "settled": fresh, "fix": null, "vuln": null,
+        "last": null, "opinion": "notify", "waitHours": 0, "told": null
+    }]);
+    std::fs::write(e.data().join("agent.json"), state.to_string()).unwrap();
+    let config = e.path("config/config.toml");
+    let off = std::fs::read_to_string(&config).unwrap()
+        + "\n[[items]]\nkind = \"program\"\nname = \"demo-cli\"\ndevice = \"demo-mac\"\n";
+    std::fs::write(&config, format!("{off}no_wait = true\n")).unwrap();
+    let order = [
+        "agent", "order", "program", "demo-cli", "--device", "demo-mac", "--to", "1.3.0", "--why",
+        "settled",
+    ];
+    assert_eq!(
+        triple(agent(&e, &order)),
+        (Some(0), "넘겼습니다\n".to_string(), String::new())
+    );
+    let (code, out, err) = triple(agent(&e, &["agent", "orders", "--json"]));
+    assert_eq!((code, err.as_str()), (Some(0), ""));
+    assert!(
+        out.contains(r#""to":"1.3.0","why":"settled","waitHours":0,"early":true"#),
+        "{out}"
+    );
+    std::fs::write(&config, off).unwrap();
+    assert_eq!(
+        triple(agent(&e, &order)),
+        (
+            Some(2),
+            String::new(),
+            "오류: 나온 지 72시간이 안 된 버전입니다\n".to_string()
+        )
+    );
+}
+
 #[test]
 fn a_panic_in_agent_order_and_agent_orders_exits_1_with_the_one_line() {
     let e = bound_env();

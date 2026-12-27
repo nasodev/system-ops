@@ -210,6 +210,8 @@ struct Program<'a> {
     row: Option<&'a ProgramVersion>,
     // 봇이 할 일과 까닭입니다. 목록의 항목(items)과 같은 함수의 답입니다.
     hands: Hands,
+    // 봇이 72시간을 기다리지 않는 항목인가입니다.
+    no_wait: bool,
 }
 
 struct Table<'a> {
@@ -283,6 +285,13 @@ impl<'a> Table<'a> {
         found: Option<&Finding>,
     ) -> Notice {
         let since = self.since(&key, found);
+        // 기다리지 않는 항목의 새 버전은 풀이 글이 달라 까닭에 적습니다. 봇이 까는 것일 때만입니다.
+        let at_once = kind == Kind::Newer && program.hands.hands == "install" && program.no_wait;
+        let why = if at_once {
+            Some("no-wait")
+        } else {
+            program.hands.why
+        };
         Notice {
             key,
             item: Some(Name::of(program.name)),
@@ -291,7 +300,7 @@ impl<'a> Table<'a> {
             version: Ver::of(program.row.and_then(|row| row.version.as_deref())),
             latest: Ver::of(program.row.and_then(|row| row.latest.as_deref())),
             hands: Word::fixed(program.hands.hands),
-            why: program.hands.why.map_or_else(Word::none, Word::fixed),
+            why: why.map_or_else(Word::none, Word::fixed),
             ..bare(kind, Name::of(program.device), word, since)
         }
     }
@@ -374,6 +383,7 @@ impl<'a> Table<'a> {
             name: &entry.name,
             row: Some(&row),
             hands: hands(cfg, device, entry),
+            no_wait: entry.skips_wait(),
         };
         let status = program_status(&row, &findings, &host);
         self.newer(inputs, &program, status, findings.first());
@@ -395,6 +405,7 @@ impl<'a> Table<'a> {
             name,
             row,
             hands: hands(inputs.cfg, device, item),
+            no_wait: item.skips_wait(),
         };
         let found = |id: String| report.and_then(|r| r.findings.iter().find(|f| f.id == id));
         let allow = item.opinion() == Opinion::Allow;
@@ -851,6 +862,7 @@ fn item_rule(id: &str) -> Word {
 pub(crate) mod tests {
     use super::*;
     use crate::agent::fresh::{RunFacts, settle_fresh};
+    use crate::agent::meaning::meaning;
     use crate::agent::model::{
         Kind, Name, NoteWord, Notice, Others, SavedList, Upgrade, Ver, Withheld,
     };
@@ -1410,6 +1422,47 @@ pub(crate) mod tests {
             let ended = with(opinion, Eol);
             assert_eq!(keys(&ended), ["ended:demo-mini/gh"], "{opinion:?}");
         }
+    }
+
+    #[test]
+    fn a_no_wait_program_is_told_as_one() {
+        for (opinion, no_wait, hands, why) in [
+            (None, true, "install", "no-wait"),
+            (Some("allow"), true, "install", "no-wait"),
+            (Some("never"), true, "notify", "held"),
+            (None, false, "install", ""),
+        ] {
+            let entry = ItemConfig {
+                update: opinion.map(String::from),
+                no_wait,
+                ..prog("gh", false)
+            };
+            let built = listed(
+                vec![entry],
+                vec![sect(MINI, vec![row("gh", Behind)])],
+                vec![],
+            );
+            let n = &built.notices[0];
+            assert_eq!(
+                (n.kind, n.hands.as_str(), n.why.as_str()),
+                (Kind::Newer, hands, why),
+                "{opinion:?} {no_wait}"
+            );
+            let no_wait_text = "깔린 버전이 뒤처졌고, 기다리지 않는 프로그램이라 새 버전이 나오면 봇이 바로 올립니다";
+            assert_eq!(
+                meaning(Kind::Newer, "behind", hands, why) == Some(no_wait_text),
+                why == "no-wait",
+                "{opinion:?} {no_wait}"
+            );
+        }
+        // 새 버전이 아닌 알림의 까닭은 바뀌지 않는다
+        let entry = ItemConfig {
+            no_wait: true,
+            ..prog("gh", false)
+        };
+        let ended = listed(vec![entry], vec![sect(MINI, vec![row("gh", Eol)])], vec![]);
+        let n = &ended.notices[0];
+        assert_eq!((n.kind, n.why.as_str()), (Kind::Ended, ""));
     }
 
     // 프로그램의 알림은 종류와 상관없이 봇이 할 일을 싣고, 나머지 알림에는 없다.
@@ -3329,6 +3382,7 @@ pub(crate) mod tests {
             vuln: None,
             last: None,
             opinion: Word::fixed("notify"),
+            wait_hours: None,
             told: None,
             order: None,
         };

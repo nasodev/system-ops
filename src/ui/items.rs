@@ -83,6 +83,11 @@ pub struct ItemView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub tell_only: Option<bool>,
+    // 봇이 새 버전을 72시간 기다리지 않는 프로그램이면 true입니다. (ItemConfig::skips_wait) 그 밖에는 칸째 없습니다.
+    // 보이기만 합니다. 켜고 끄는 것은 터미널의 명령뿐이라 더하기와 고치기의 본문에는 이 칸이 없습니다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub no_wait: Option<bool>,
     // 도구에 딸린 스킬 수입니다. 도구가 아니거나 다른 장비의 도구면 0입니다.
     pub skills: u32,
     // 그 항목이 있는 장비입니다. (Config::item_device) 장비가 정해지지 않은 항목은 칸을 빼지 않고 null입니다.
@@ -181,6 +186,7 @@ impl ItemView {
                 None
             },
             tell_only: tell_only(cfg, item).then_some(true),
+            no_wait: item.skips_wait().then_some(true),
             skills: if counted {
                 counts.get(&item.name).copied().unwrap_or(0)
             } else {
@@ -334,6 +340,7 @@ async fn add_item(
             source: body.source,
             device: body.device,
             allow: None,
+            no_wait: None,
         };
         let item = manage::add_item(&state.config_path, &state.home, &state.home, req)
             .map_err(|e| refusal(state, e, &roots))?;
@@ -360,6 +367,7 @@ async fn edit_item(
             command: body.command,
             source: body.source,
             update: None,
+            no_wait: None,
         };
         let (item, reverted) = manage::edit_item(
             &state.config_path,
@@ -742,6 +750,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn item_view_carries_no_wait_only_when_it_is_on() {
+        let mut cfg = base_config();
+        let mut on = item(ItemKind::Program, "demo-on");
+        on.no_wait = true;
+        cfg.items = vec![item(ItemKind::Program, "demo-cli"), on];
+        let items = config_items(&env_with(cfg)).await;
+        assert!(items[0].get("noWait").is_none(), "{items}");
+        assert_eq!(items[1]["noWait"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn the_screen_api_takes_no_wait_neither_on_add_nor_on_edit() {
+        let mut cfg = base_config();
+        let mut on = item(ItemKind::Program, "demo-cli");
+        on.no_wait = true;
+        cfg.items.push(on);
+        let env = env_with(cfg);
+        register_company_device(&env);
+        let before = config_text(&env);
+        let bad = json!({ "error": "요청 형식이 맞지 않습니다" });
+        for body in [
+            r#"{"noWait":true}"#,
+            r#"{"noWait":false}"#,
+            r#"{"no_wait":true}"#,
+        ] {
+            let edit = "/api/items?kind=program&name=demo-cli";
+            assert_eq!(
+                call(&env, Method::PUT, edit, Some(body)).await,
+                (StatusCode::BAD_REQUEST, bad.clone()),
+                "{body}"
+            );
+            let add = body.replacen('{', r#"{"kind":"program","name":"demo-new","#, 1);
+            assert_eq!(
+                call(&env, Method::POST, "/api/items", Some(&add)).await,
+                (StatusCode::BAD_REQUEST, bad.clone()),
+                "{add}"
+            );
+        }
+        assert_eq!(config_text(&env), before);
+        // 화면에서 다른 칸을 고쳐도 켠 값이 남는다
+        let (status, _) = put(
+            &env,
+            "/api/items?kind=program&name=demo-cli",
+            r#"{"command":"demo2"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(config_text(&env).contains("no_wait = true"));
+    }
+
+    #[tokio::test]
     async fn item_view_carries_the_command_toward_the_other_opinion() {
         let mut cfg = base_config();
         let mut on = item(ItemKind::Program, "demo-on");
@@ -1014,6 +1073,7 @@ mod tests {
                 source: None,
                 device: None,
                 allow: None,
+                no_wait: None,
             },
         )
         .unwrap_err();

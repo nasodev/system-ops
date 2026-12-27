@@ -154,6 +154,7 @@ impl SuggestConfig {
 // 파일의 모양이 바뀌어, 그 전의 system-ops가 읽고 저장하면 모르는 칸이 사라지게 될 때 올립니다.
 // 다만 장비 항목의 의견 키(update)는 사라져도 알리기만으로 돌아가 안전하므로 번호를 올리지 않습니다.
 // 그 키의 값 "never"(손대지 않음)는 이 값을 모르는 실행 파일이 설정 검사에서 거절하므로 조용히 사라지지 않습니다.
+// 장비 항목의 no_wait(기다리지 않음)도 사라지면 72시간을 기다리는 쪽으로 돌아가 안전하므로 번호를 올리지 않습니다.
 // 프로젝트의 auto_fix와 handoff, [defaults], [[handoffs]]도 사라지면 auto_fix는 pr로, handoff는 넘기지 않음으로 돌아가 안전하므로 번호를 올리지 않습니다. pr 말고 다른 값을 처음 더하는 단계에서 올립니다.
 // 프로젝트의 key도 사라지면 다음 받아 오기가 no-key로 끝나 받아 오지 않는 쪽이라 안전하므로 번호를 올리지 않습니다.
 pub const CONFIG_VERSION: u32 = 1;
@@ -3290,6 +3291,32 @@ source = "npm:demo-cli"
             (again.items[0].update.as_deref(), again.items[0].opinion()),
             (Some("never"), Opinion::Never)
         );
+    }
+
+    const NO_WAIT_PROGRAM: &str =
+        "[[items]]\nkind = \"program\"\nname = \"demo-cli\"\nno_wait = true\n";
+
+    #[test]
+    fn no_wait_is_kept_only_on_programs_and_false_is_not_written() {
+        let text = format!(
+            "{NO_WAIT_PROGRAM}\n[[items]]\nkind = \"skill\"\nname = \"demo-skill\"\nno_wait = true\n"
+        );
+        let cfg = load_str(&text);
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.items
+                .iter()
+                .map(ItemConfig::skips_wait)
+                .collect::<Vec<_>>(),
+            [true, false]
+        );
+        let saved = save_to_string(&cfg);
+        assert_eq!(saved.matches("no_wait = true").count(), 1, "{saved}");
+        let off = load_str(&NO_WAIT_PROGRAM.replace("true", "false"));
+        assert!(!off.items[0].skips_wait() && !save_to_string(&off).contains("no_wait"));
+        // 의견이 무엇이든 그대로 둔다
+        let held = load_str(&format!("{NO_WAIT_PROGRAM}update = \"never\"\n"));
+        assert!(held.items[0].skips_wait());
     }
 
     // 옛 실행 파일이 update를 모르는 꼴의 대리다. 모르는 키는 읽히고 저장하면 사라진다.

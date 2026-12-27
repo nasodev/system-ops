@@ -6506,6 +6506,119 @@ fn yes_without_update_is_an_argument_error() {
     assert_eq!(e.config_text(), "");
 }
 
+const NO_WAIT_LINE: &str = "기다리지 않음을 켤 항목: demo-mac demo-cli. 새 버전이 나오면 72시간을 기다리지 않고 봇이 바로 올립니다\n";
+
+#[test]
+fn no_wait_asks_saves_and_shows_in_the_list() {
+    let e = env();
+    e.register_this_device("demo-mac", "pc", "personal");
+    e.item_cmd()
+        .args(["item", "add", "program", "demo-cli"])
+        .assert()
+        .success();
+    let plain = e.config_text();
+    let on = ["item", "edit", "program", "demo-cli", "--no-wait"];
+    // 터미널이 아니면 --yes 없이는 저장하지 않는다
+    e.item_cmd()
+        .args(on)
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(format!("{NO_WAIT_LINE}{NO_TERMINAL}"));
+    assert_eq!(e.config_text(), plain);
+    e.item_cmd()
+        .args(on)
+        .arg("--yes")
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(NO_WAIT_LINE);
+    assert_eq!(e.config_text().matches("no_wait = true").count(), 1);
+    e.item_cmd()
+        .args(["item", "add", "program", "demo-b"])
+        .assert()
+        .success();
+    let lines = stdout_lines(&e.item_cmd().args(["item", "list"]).assert().success());
+    assert_eq!(
+        lines,
+        [
+            "demo-mac\t프로그램\tdemo-cli\t—\t의견 봇에게 맡김\t기다리지 않음",
+            "demo-mac\t프로그램\tdemo-b\t—\t의견 봇에게 맡김",
+        ]
+    );
+    let json = e.item_list_json();
+    assert_eq!(json[0]["noWait"], serde_json::json!(true));
+    assert!(json[1].get("noWait").is_none(), "{json}");
+    // 끌 때는 묻지 않는다
+    e.item_cmd()
+        .args(["item", "edit", "program", "demo-cli", "--wait"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr("");
+    assert!(!e.config_text().contains("no_wait"));
+}
+
+#[test]
+fn no_wait_on_add_is_saved_once_and_nothing_is_added_when_not_agreed() {
+    // 이 장비 demo-mac만 있는 새 환경에서 `item add program demo-cli --no-wait <more>`를 부릅니다. (설정의 글, 표준 오류, 성공했는지)
+    let add = |more: &[&str]| {
+        let e = env();
+        e.register_this_device("demo-mac", "pc", "personal");
+        let out = e
+            .item_cmd()
+            .args(["item", "add", "program", "demo-cli", "--no-wait"])
+            .args(more)
+            .assert()
+            .stdout("");
+        let out = out.get_output();
+        (
+            e.config_text(),
+            String::from_utf8(out.stderr.clone()).unwrap(),
+            out.status.success(),
+        )
+    };
+    let count = |text: &str, line: &str| text.lines().filter(|l| *l == line).count();
+    let (text, err, ok) = add(&[]);
+    assert!(!ok && !text.contains("demo-cli"), "{text}");
+    assert_eq!(err, format!("{NO_WAIT_LINE}{NO_TERMINAL}"));
+    let (text, err, ok) = add(&["--yes"]);
+    assert!(ok, "{err}");
+    assert_eq!(err, NO_WAIT_LINE);
+    assert_eq!(
+        (
+            count(&text, "[[items]]"),
+            count(&text, "name = \"demo-cli\""),
+            count(&text, "no_wait = true")
+        ),
+        (1, 1, 1),
+        "{text}"
+    );
+    // 의견과 함께 주면 한 항목에 둘이 함께 적힌다.
+    for (opinion, line, told) in [
+        (
+            "never",
+            "update = \"never\"",
+            "지금은 켜 두어도 올라가지 않습니다\n",
+        ),
+        ("allow", "update = \"allow\"", "올려도 됨으로 둘 항목\n"),
+    ] {
+        let (text, err, ok) = add(&["--update", opinion, "--yes"]);
+        assert!(ok, "{err}");
+        assert_eq!(
+            (
+                count(&text, "[[items]]"),
+                count(&text, "no_wait = true"),
+                count(&text, line)
+            ),
+            (1, 1, 1),
+            "{text}"
+        );
+        let rest = err.strip_prefix(NO_WAIT_LINE).unwrap_or_default();
+        assert!(rest.contains(told), "{err}");
+    }
+}
+
 // 도움말은 줄이 접힐 수 있어 공백을 하나로 모아 본다.
 #[test]
 fn item_edit_help_names_programs_and_item_add_help_stays() {

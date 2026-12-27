@@ -287,6 +287,8 @@ pub enum ItemCmd {
     #[command(subcommand)]
     Add(ItemAddCmd),
     /// 등록한 장비 항목을 고칩니다 (구분, 폴더, 원격, 명령, 읽는 곳을 바꾸면 지난 결과를 바로 지웁니다)
+    // --yes는 물을 것(--update나 --no-wait)이 하나라도 있어야 줄 수 있습니다. 둘을 함께 줄 수 있어 multiple입니다.
+    #[command(group = clap::ArgGroup::new("asks").args(["update", "no_wait"]).multiple(true))]
     Edit {
         kind: ItemKindArg,
         name: String,
@@ -316,8 +318,14 @@ pub enum ItemCmd {
         /// 프로그램의 의견을 정합니다: allow(올려도 됨)나 notify(봇에게 맡김). allow는 무엇에 주는지 찍고 y나 --yes를 받아야 저장합니다. never(손대지 않음)는 묻지 않고 저장하고, 어떤 꼴의 update도 그 항목을 올리지 않습니다
         #[arg(long, value_enum)]
         update: Option<UpdateArg>,
-        /// --update allow가 묻지 않고 저장하게 합니다 (값은 그대로 찍습니다)
-        #[arg(long, requires = "update")]
+        /// 봇이 새 버전을 72시간 기다리지 않고 바로 올리게 합니다. 무엇을 뜻하는지 찍고 y나 --yes를 받아야 저장합니다. 사람이 치는 update와 update --allowed는 그대로 기다립니다
+        #[arg(long)]
+        no_wait: bool,
+        /// 다시 72시간을 기다리게 합니다 (묻지 않습니다)
+        #[arg(long, conflicts_with = "no_wait")]
+        wait: bool,
+        /// --update allow와 --no-wait가 묻지 않고 저장하게 합니다 (값은 그대로 찍습니다)
+        #[arg(long, requires = "asks")]
         yes: bool,
     },
     /// 등록을 지웁니다 (폴더와 설치된 것은 지우지 않고, 지난 결과는 바로 지웁니다)
@@ -356,6 +364,8 @@ pub enum ItemAddCmd {
         device: Option<String>,
     },
     /// 프로그램을 등록합니다 (구분은 항목이 있는 장비를 따릅니다)
+    // 묶음은 item edit의 것과 같습니다.
+    #[command(group = clap::ArgGroup::new("asks").args(["update", "no_wait"]).multiple(true))]
     Program {
         name: String,
         /// 실행 명령 (없으면 이름)
@@ -370,8 +380,11 @@ pub enum ItemAddCmd {
         /// 의견을 정합니다: allow(올려도 됨)나 notify(봇에게 맡김). allow는 무엇에 주는지 찍고 y나 --yes를 받아야 저장합니다. never(손대지 않음)는 묻지 않고 저장하고, 어떤 꼴의 update도 그 항목을 올리지 않습니다
         #[arg(long, value_enum)]
         update: Option<UpdateArg>,
-        /// --update allow가 묻지 않고 저장하게 합니다 (값은 그대로 찍습니다)
-        #[arg(long, requires = "update")]
+        /// 봇이 새 버전을 72시간 기다리지 않고 바로 올리게 합니다. 무엇을 뜻하는지 찍고 y나 --yes를 받아야 저장합니다. 사람이 치는 update와 update --allowed는 그대로 기다립니다
+        #[arg(long)]
+        no_wait: bool,
+        /// --update allow와 --no-wait가 묻지 않고 저장하게 합니다 (값은 그대로 찍습니다)
+        #[arg(long, requires = "asks")]
         yes: bool,
     },
     /// Claude 플러그인을 등록합니다 (이름은 <이름>@<마켓플레이스>)
@@ -713,6 +726,38 @@ mod tests {
                 panic!("edit")
             };
             assert!(matches!(update, Some(UpdateArg::Never)) && got == yes);
+        }
+    }
+
+    #[test]
+    fn no_wait_and_wait_parse_and_yes_needs_something_to_ask() {
+        let parse =
+            |args: &[&str]| Cli::try_parse_from([&["system-ops", "item"][..], args].concat());
+        for tail in [
+            &["--no-wait"][..],
+            &["--no-wait", "--yes"],
+            &["--no-wait", "--update", "allow", "--yes"],
+        ] {
+            for head in [
+                ["add", "program", "demo-cli"],
+                ["edit", "program", "demo-cli"],
+            ] {
+                assert!(
+                    parse(&[&head[..], tail].concat()).is_ok(),
+                    "{head:?} {tail:?}"
+                );
+            }
+        }
+        assert!(parse(&["edit", "program", "demo-cli", "--wait"]).is_ok());
+        for args in [
+            &["edit", "program", "demo-cli", "--no-wait", "--wait"][..],
+            &["edit", "program", "demo-cli", "--wait", "--yes"],
+            &["edit", "program", "demo-cli", "--yes"],
+            &["add", "program", "demo-cli", "--yes"],
+            &["add", "program", "demo-cli", "--wait"],
+            &["add", "skill", "demo-skill", "--no-wait"],
+        ] {
+            assert_eq!(parse(args).unwrap_err().exit_code(), 2, "{args:?}");
         }
     }
 

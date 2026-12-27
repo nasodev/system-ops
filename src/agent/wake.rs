@@ -524,7 +524,8 @@ fn fill_last(
             attempts: &attempts,
         };
         let dates = answers.get(at).and_then(|answer| answer.dates.as_deref());
-        draft.item.last = items::last_of(&draft.name, &draft.ask.installed, &tries, dates, now);
+        let ask = &draft.ask;
+        draft.item.last = items::last_of(&draft.name, &ask.installed, &tries, dates, ask.wait, now);
     }
 }
 
@@ -3282,8 +3283,9 @@ mod tests {
         format!("2026-12-{day}T07:03:10Z")
     }
 
-    // when에 읽은 답입니다: 최신은 그때까지 나온 가장 높은 것, settled는 나온 지 72시간이 지난 가장 높은 것입니다.
-    fn read_at(when: DateTime<Utc>, releases: &[Release]) -> Answer {
+    // when에 읽은 답입니다: 최신은 그때까지 나온 가장 높은 것, settled는 나온 지 hours시간이 지난 가장 높은 것입니다.
+    // 기다리는 항목은 72, 기다리지 않는 항목은 0입니다.
+    fn read_at(when: DateTime<Utc>, releases: &[Release], hours: i64) -> Answer {
         let best = |wait: i64| {
             let old = |(_, out): &&Release| at(out) + chrono::Duration::hours(wait) <= when;
             let found = releases.iter().rev().find(old);
@@ -3296,7 +3298,7 @@ mod tests {
         Answer {
             dates: Some(dates.filter(|c| c.at <= when).collect()),
             latest: best(0),
-            settled: best(72),
+            settled: best(hours),
             ..Answer::default()
         }
     }
@@ -3307,6 +3309,8 @@ mod tests {
         releases: Vec<Release>,
         findings: Vec<Finding>,
         records: Vec<UpdateRecord>,
+        // 설정에서 기다리지 않음을 켠 날입니다.
+        no_wait: bool,
     }
 
     fn released(releases: &[Release]) -> Day {
@@ -3331,7 +3335,7 @@ mod tests {
         }
 
         fn run_at(&self, when: DateTime<Utc>, day: &Day) -> Option<String> {
-            let answer = read_at(when, &day.releases);
+            let answer = read_at(when, &day.releases, if day.no_wait { 0 } else { 72 });
             let row = npm_row("demo-cli", "1.2.3", answer.latest.as_deref());
             let mut section = DeviceSection::read("demo-book", when, None, vec![row]);
             section.update_log = Some(UpdateLog {
@@ -3575,7 +3579,7 @@ mod tests {
         });
         let wake = |when: u32, first: &[Release]| {
             let when = at(&on(when));
-            let answers = [first, &[V130], &[V130]].map(|all| read_at(when, all));
+            let answers = [first, &[V130], &[V130]].map(|all| read_at(when, all, 72));
             let rows = names.iter().zip(&answers);
             f.rows(
                 rows.map(|(name, a)| npm_row(name, "1.2.3", a.latest.as_deref()))
@@ -3619,6 +3623,31 @@ mod tests {
         // 한 번 더 한 뒤의 실패는 72시간 뒤의 것이라 멈춘다
         f.did_on(24, DidResult::Failed, false);
         for when in [25, 26] {
+            assert_eq!(f.run_on(when, &day), nothing(), "{when}");
+        }
+    }
+
+    #[test]
+    fn a_no_wait_program_wakes_on_day_one_and_a_failure_is_not_retried() {
+        let f = Fake::cli_only("no_wait = true\n");
+        let day = Day {
+            no_wait: true,
+            ..released(&[V130])
+        };
+        assert_eq!(f.run_on(21, &day), woke(1, 1));
+        let item = f.item();
+        assert_eq!(cell(&item.settled), Some(("1.3.0", Some(5), "unread")));
+        assert_eq!(item.wait_hours, Some(0));
+        f.give_and_tell(&said_on(21));
+        f.did_on(21, DidResult::Failed, true);
+        let day = Day {
+            findings: vec![not_up()],
+            ..day
+        };
+        assert_eq!(f.run_on(22, &day), woke(0, 1));
+        f.give_and_tell(&said_on(22));
+        // 기다리는 항목이면 24일에 한 번 더 깨운다(an_early_failure_is_tried_once_more_when_it_settles)
+        for when in [23, 24, 25] {
             assert_eq!(f.run_on(when, &day), nothing(), "{when}");
         }
     }
@@ -3669,7 +3698,7 @@ mod tests {
                 lookups: vec![],
             };
             write_report(&f.data(), &report).unwrap();
-            f.answer_with(vec![read_at(when, &[V130])]);
+            f.answer_with(vec![read_at(when, &[V130], 72)]);
             f.set_start(when);
             f.wake().out
         };
@@ -4042,7 +4071,7 @@ mod tests {
         fn run_row(&self, when: u32, row: ProgramVersion, releases: &[Release]) -> Option<String> {
             let when = at(&on(when));
             self.rows(vec![row]);
-            self.answer_with(vec![read_at(when, releases)]);
+            self.answer_with(vec![read_at(when, releases, 72)]);
             self.set_start(when);
             self.wake().out
         }
@@ -4111,7 +4140,7 @@ mod tests {
             let when = at(&on(22));
             f.rows(vec![reported(after, release.0)]);
             f.more(vec![finding]);
-            f.answer_with(vec![read_at(when, &[release])]);
+            f.answer_with(vec![read_at(when, &[release], 72)]);
             f.set_start(when);
             assert_eq!(f.wake().out, nothing(), "{word}");
             let by_row = f.newer();

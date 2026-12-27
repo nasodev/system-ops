@@ -7,9 +7,10 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 
+use crate::agent::hands::hands;
 use crate::check::{
-    purge_device, purge_item, purge_item_outside, purge_project, purge_unkept_devices,
-    with_check_lock,
+    CheckError, check_running, purge_device, purge_item, purge_item_outside, purge_project,
+    purge_unkept_devices, with_check_lock,
 };
 use crate::collect::base::{BaseRead, BaseUnreadable, base_problem, project_remotes, resolve_base};
 use crate::collect::git::classify_remote;
@@ -33,7 +34,7 @@ use crate::registry::{check_register, login_in_use, name_problem};
 use crate::repo_ref::same_repository;
 use crate::report::ReportFile;
 use crate::save_lock::{SaveLock, with_save_lock};
-use crate::turn_on::Confirmed;
+use crate::turn_on::{AgreedNoWait, Confirmed};
 
 // 등록을 고치거나 지우는 일이 거절된 까닭 가운데 부르는 쪽이 따로 알아야 하는 것입니다.
 // anyhow::Error에 담겨 나오며, `err.downcast_ref::<ManageError>()`로 꺼내 볼 수 있습니다. 화면 API는 404로 바꿉니다.
@@ -149,6 +150,9 @@ pub struct AddItem {
     // 프로그램의 의견입니다. Some이면 올려도 됨으로 등록하고, 설정 저장의 잠금 안에서 다시 지은 값이 켜는 걸음이
     // 찍은 값과 같을 때만 저장합니다. 그 값은 켜는 걸음만 짓습니다. 화면 API는 늘 None입니다.
     pub allow: Option<Confirmed>,
+    // 프로그램의 기다리지 않음입니다. Some이면 켜서 등록합니다. 그 값은 묻는 걸음(turn_on::agree_no_wait)만 짓습니다.
+    // 화면 API는 늘 None입니다.
+    pub no_wait: Option<AgreedNoWait>,
 }
 
 // 고치거나 지울 항목입니다. device가 없거나 빈 글이면 이 장비, 이 장비도 없으면 장비가 정해지지 않은 항목입니다.
@@ -170,6 +174,23 @@ pub struct EditItem {
     pub source: Option<Option<String>>,
     // 프로그램의 의견입니다. None은 그대로입니다. 화면 API는 늘 None입니다.
     pub update: Option<SetOpinion>,
+    // 프로그램의 기다리지 않음입니다. None은 그대로입니다. 화면 API는 늘 None입니다.
+    pub no_wait: Option<SetWait>,
+}
+
+// 기다리지 않음을 고치는 요청입니다. 켜는 것은 묻는 걸음이 받아 낸 값(AgreedNoWait)과 함께만 줄 수 있고, 끄는 것(Wait)은
+// 묻지 않으며 키를 지웁니다.
+#[derive(Clone)]
+pub enum SetWait {
+    Wait,
+    NoWait(AgreedNoWait),
+}
+
+// 기다리지 않음을 켜기 전에 찍을 것입니다. installs는 고친 뒤의 항목을 봇이 까는가(hands가 install)입니다.
+pub struct NoWaitLook {
+    pub device: Option<String>,
+    pub name: String,
+    pub installs: bool,
 }
 
 // 의견을 고치는 요청입니다. 올려도 됨은 켜는 걸음이 찍고 받아 낸 값(Confirmed)과 함께만 줄 수 있고, 설정 저장의 잠금
@@ -1435,11 +1456,11 @@ fn edited_text(current: &Option<String>, edit: &Option<Option<String>>) -> Optio
     }
 }
 
-// 종류에 맞지 않는 칸에 값이 있으면 거절합니다. given은 구분, 폴더, 원격 이름, 명령, 최신을 읽는 곳, 의견의 차례로
-// 그 칸에 값이 있는지입니다. (고치는 요청의 Some(None)도 값이 있는 것으로 봅니다)
-// 프로그램은 구분·폴더·원격 이름을, 도구는 명령·읽는 곳·의견을, Claude 플러그인·마켓플레이스·스킬은 구분 말고 모두를
+// 종류에 맞지 않는 칸에 값이 있으면 거절합니다. given은 구분, 폴더, 원격 이름, 명령, 최신을 읽는 곳, 의견, 기다리지 않음의
+// 차례로 그 칸에 값이 있는지입니다. (고치는 요청의 Some(None)도, 기다리지 않음을 끄는 것도 값이 있는 것으로 봅니다)
+// 프로그램은 구분·폴더·원격 이름을, 도구는 명령·읽는 곳·의견·기다리지 않음을, Claude 플러그인·마켓플레이스·스킬은 구분 말고 모두를
 // 쓸 수 없습니다. (설정을 읽을 때 비우는 칸과 같습니다)
-fn refuse_foreign_fields(kind: ItemKind, given: [bool; 6]) -> anyhow::Result<()> {
+fn refuse_foreign_fields(kind: ItemKind, given: [bool; 7]) -> anyhow::Result<()> {
     let program = kind == ItemKind::Program;
     let tool = kind == ItemKind::Tool;
     let fields = [
@@ -1449,6 +1470,7 @@ fn refuse_foreign_fields(kind: ItemKind, given: [bool; 6]) -> anyhow::Result<()>
         ("명령", program),
         ("최신을 읽는 곳", program),
         ("의견", program),
+        ("기다리지 않음", program),
     ];
     for ((field, allowed), given) in fields.into_iter().zip(given) {
         if given && !allowed {
@@ -1744,6 +1766,7 @@ fn add_item_as(
             req.command.is_some(),
             req.source.is_some(),
             opinion != Opinion::Notify,
+            req.no_wait.is_some(),
         ],
     )?;
     with_save_lock(cfg_path, |held| {
@@ -1849,6 +1872,7 @@ fn build_added(
         Opinion::Never => Some("never".to_string()),
         Opinion::Notify => None,
     };
+    item.no_wait = req.no_wait.is_some();
     refuse_personal_company(cfg, &item)?;
     cfg.items.push(item.clone());
     cfg.validate()?;
@@ -1897,11 +1921,51 @@ pub fn preview_add_item(
             req.command.is_some(),
             req.source.is_some(),
             true,
+            req.no_wait.is_some(),
         ],
     )?;
     let mut cfg = Config::load(cfg_path)?;
     let Added { item, .. } = build_added(&mut cfg, home, cwd, req, Opinion::Allow)?;
     printed_for(&cfg, &item).map_err(|reason| not_saved(reason, false))
+}
+
+// 기다리지 않음을 켜기 전에 찍을 것을 그 항목(고치거나 더한 뒤의 것)에서 짓습니다. 봇이 까는지는 봇의 목록과 같은 함수
+// (hands)에 묻고, 장비가 정해지지 않았거나 등록되지 않은 항목은 봇이 까는 것이 아닙니다.
+fn no_wait_look(cfg: &Config, item: &ItemConfig) -> NoWaitLook {
+    let device = cfg.item_device(item);
+    NoWaitLook {
+        device: device.map(str::to_string),
+        name: item.name.clone(),
+        installs: device
+            .and_then(|name| cfg.devices.iter().find(|d| d.name == name))
+            .is_some_and(|device| hands(cfg, device, item).hands == "install"),
+    }
+}
+
+// 기다리지 않음을 켜서 그 의견(opinion)으로 더할 때 찍을 것입니다. 요청의 기다리지 않음 칸과 상관없이 켜려는 요청으로 봅니다.
+// 어느 잠금도 쥐지 않고 아무것도 쓰지 않습니다. 등록의 검사에 걸리면 그 오류 그대로입니다.
+pub fn look_no_wait_add(
+    cfg_path: &Path,
+    home: &Path,
+    cwd: &Path,
+    req: &AddItem,
+    opinion: Opinion,
+) -> anyhow::Result<NoWaitLook> {
+    refuse_foreign_fields(
+        req.kind,
+        [
+            req.scope.is_some(),
+            req.path.is_some(),
+            req.remote.is_some(),
+            req.command.is_some(),
+            req.source.is_some(),
+            opinion != Opinion::Notify,
+            true,
+        ],
+    )?;
+    let mut cfg = Config::load(cfg_path)?;
+    let Added { item, .. } = build_added(&mut cfg, home, cwd, req, opinion)?;
+    Ok(no_wait_look(&cfg, &item))
 }
 
 // 고친 항목(new)이 고치기 전(old)과 "설계가 맡긴 것" 11번의 칸(구분, 도구의 폴더·원격 이름, 프로그램의 명령·읽는 곳)에서
@@ -1956,7 +2020,7 @@ fn report_of(scope: Scope) -> ReportFile {
 // 점검 잠금 안에서 설정 저장의 잠금을 쥐고 합니다(점검 잠금 → 설정 저장의 잠금). 쥐지 못하면 아무것도 쓰지 않고 SaveLockBusy로 끝납니다.
 // 의견을 올려도 됨(찍은 값)으로 고치는 요청은 두 잠금 안에서 다시 지은 값이 찍은 값과 같을 때만 저장합니다. 아니면 지난 줄도
 // 설정도 건드리지 않고 NotSaved로 끝나고, 그 항목이 이미 올려도 됨이었으면 덧붙는 줄의 표시를 씌웁니다.
-// 의견만 고치면 지난 줄과 결과는 지우지 않습니다(results_change에 의견은 들지 않습니다).
+// 의견이나 기다리지 않음만 고치면 지난 줄과 결과는 지우지 않습니다(results_change에 둘은 들지 않습니다).
 // 올려도 됨이던 의견 가운데 바탕이 바뀐 것을 알리기만으로 돌리고 그 수를 돌려줍니다(opinion::revert_changed).
 // 돌려주는 항목은 저장한 설정의 그 자리 것이라 돌린 의견이 보입니다. 같은 요청에 올려도 됨(찍은 값)을 적은 항목은 돌리지 않습니다.
 pub fn edit_item(
@@ -1972,7 +2036,8 @@ pub fn edit_item(
             let mut cfg = Config::load(cfg_path)?;
             let before = cfg.clone();
             let allow = matches!(req.update, Some(SetOpinion::Allow(_)));
-            let Edited { index, old, new } = build_edited(&mut cfg, home, cwd, &item, &req, allow)?;
+            let Edited { index, old, new } =
+                build_edited(&mut cfg, home, cwd, &item, &req, allow, false)?;
             // 올려도 됨은 이 잠금 안에서 다시 지은 값이 찍은 값과 같을 때만 저장합니다. 지난 줄을 지우기 전에 견줍니다.
             // 이미 올려도 됨이었는지는 방금 읽은 설정으로 봅니다.
             if let Some(SetOpinion::Allow(confirmed)) = &req.update
@@ -2014,7 +2079,8 @@ struct Edited {
 
 // 가리킨 항목(item)을 그 요청으로 고쳐 설정(cfg)에 넣고 설정 검사까지 합니다. 파일과 보고서는 건드리지 않습니다.
 // 의견은 allow면 올려도 됨, 요청이 알리기만이면 키를 지우고, 손대지 않음이면 그 값을 적고, 아니면 그대로 둡니다. allow면 요청에 의견이 없어도
-// 의견을 적은 것으로 보아 프로그램이 아닌 종류는 거절합니다.
+// 의견을 적은 것으로 보아 프로그램이 아닌 종류는 거절합니다. no_wait도 같습니다: 참이면 요청에 기다리지 않음이 없어도 켜려는
+// 요청으로 봅니다(켜기 전의 미리 보기만 참을 줍니다). 거짓이면 요청의 칸대로 켜거나 끄고, 칸이 없으면 그대로 둡니다.
 fn build_edited(
     cfg: &mut Config,
     home: &Path,
@@ -2022,6 +2088,7 @@ fn build_edited(
     item: &ItemRef,
     req: &EditItem,
     allow: bool,
+    no_wait: bool,
 ) -> anyhow::Result<Edited> {
     let ItemRef { device, kind, name } = item;
     let kind = *kind;
@@ -2038,6 +2105,7 @@ fn build_edited(
             req.command.is_some(),
             req.source.is_some(),
             req.update.is_some() || allow,
+            req.no_wait.is_some() || no_wait,
         ],
     )?;
     let old = cfg.items[index].clone();
@@ -2088,6 +2156,12 @@ fn build_edited(
             Some(SetOpinion::Allow(_)) | None => {}
         }
     }
+    item.no_wait = match &req.no_wait {
+        _ if no_wait => true,
+        Some(SetWait::NoWait(_)) => true,
+        Some(SetWait::Wait) => false,
+        None => item.no_wait,
+    };
     refuse_personal_company(cfg, &item)?;
     cfg.items[index] = item.clone();
     cfg.validate()?;
@@ -2109,13 +2183,33 @@ pub fn preview_edit_item(
     req: &EditItem,
 ) -> anyhow::Result<Preview> {
     let mut cfg = Config::load(cfg_path)?;
-    let Edited { old, new, .. } = build_edited(&mut cfg, home, cwd, item, req, true)?;
+    let Edited { old, new, .. } = build_edited(&mut cfg, home, cwd, item, req, true, false)?;
     let was_allowed = old.opinion() == Opinion::Allow;
     let printed = printed_for(&cfg, &new).map_err(|reason| not_saved(reason, was_allowed))?;
     Ok(Preview {
         printed,
         was_allowed,
     })
+}
+
+// 그 항목을 그 요청으로 고치며 기다리지 않음을 켤 때 찍을 것입니다. 요청의 기다리지 않음 칸과 상관없이 켜려는 요청으로 보고,
+// allow는 같은 명령이 올려도 됨도 켜려는지입니다(요청의 의견 칸은 찍은 값을 받기 전이라 비어 있습니다).
+// 아무것도 쓰지 않습니다. 점검이 돌고 있으면 설정을 읽기 전에 CheckError::Busy이고, 고치기의 검사에 걸리면 그 오류 그대로입니다.
+pub fn look_no_wait_edit(
+    cfg_path: &Path,
+    data_dir: &Path,
+    home: &Path,
+    cwd: &Path,
+    item: &ItemRef,
+    req: &EditItem,
+    allow: bool,
+) -> anyhow::Result<NoWaitLook> {
+    if check_running(data_dir) {
+        return Err(CheckError::Busy.into());
+    }
+    let mut cfg = Config::load(cfg_path)?;
+    let Edited { new, .. } = build_edited(&mut cfg, home, cwd, item, req, allow, true)?;
+    Ok(no_wait_look(&cfg, &new))
 }
 
 // 등록한 장비 항목을 지우고 저장합니다. 가리킨 장비의 항목(ItemRef, target_device) 하나만 지우고, 그 장비에 없는 항목이면
@@ -6608,6 +6702,7 @@ name = "node"
             source: None,
             device: None,
             allow: None,
+            no_wait: None,
         }
     }
 
@@ -6641,6 +6736,7 @@ name = "node"
             command: None,
             source: None,
             update: None,
+            no_wait: None,
         }
     }
 
@@ -6693,6 +6789,7 @@ name = "node"
                     command: req.command.clone(),
                     source: req.source.clone(),
                     update: req.update.clone(),
+                    no_wait: req.no_wait.clone(),
                 };
                 let item = ItemRef {
                     device: device.map(str::to_string),
@@ -10781,6 +10878,185 @@ path = "~/tools/demo-d"
         };
         item_count(&e, "demo-cli", notify);
         assert_eq!(mini_cli(&e).update, None);
+    }
+
+    // 기다리지 않음을 켜는 고치기입니다.
+    fn no_wait_on() -> EditItem {
+        EditItem {
+            no_wait: Some(SetWait::NoWait(AgreedNoWait::for_test())),
+            ..keep_item()
+        }
+    }
+
+    #[test]
+    fn no_wait_turns_on_and_off_and_stays_through_other_edits() {
+        let e = this_env();
+        e.item_add(prog("demo-cli")).unwrap();
+        e.write_item_rows(&[(ItemKind::Program, "demo-cli")]);
+        let reports = || {
+            (
+                e.report_text(ReportFile::Personal),
+                e.report_text(ReportFile::Local),
+            )
+        };
+        let edit = |req| {
+            e.item_edit(ItemKind::Program, "demo-cli", req)
+                .unwrap()
+                .skips_wait()
+        };
+        let saved = || {
+            Config::load(&e.cfg)
+                .unwrap()
+                .find_item_on(Some("demo-mac"), ItemKind::Program, "demo-cli")
+                .unwrap()
+                .skips_wait()
+        };
+        // 제 보고서가 아닌 쪽의 줄은 어떤 고치기든 지우므로, 그것을 먼저 지워 둔 글과 견준다.
+        assert!(!edit(keep_item()));
+        let before = reports();
+        assert!(before.1.contains("demo-cli"), "{}", before.1);
+        // 켜는 고치기는 지난 결과를 지우지 않는다.
+        assert!(edit(no_wait_on()) && saved());
+        assert_eq!(reports(), before);
+        // 끄는 고치기도 지난 결과를 지우지 않고, 키가 파일에서 빠진다.
+        let off = || EditItem {
+            no_wait: Some(SetWait::Wait),
+            ..keep_item()
+        };
+        assert!(!edit(off()) && !saved());
+        assert!(!e.text().contains("no_wait"), "{}", e.text());
+        assert_eq!(reports(), before);
+        // 다른 칸을 고쳐도 켠 값은 그대로다.
+        assert!(edit(no_wait_on()));
+        for (what, req) in [
+            (
+                "명령",
+                EditItem {
+                    command: Some(Some("demo2".into())),
+                    ..keep_item()
+                },
+            ),
+            (
+                "손대지 않음",
+                EditItem {
+                    update: Some(SetOpinion::Never),
+                    ..keep_item()
+                },
+            ),
+            (
+                "알리기만",
+                EditItem {
+                    update: Some(SetOpinion::Notify),
+                    ..keep_item()
+                },
+            ),
+        ] {
+            assert!(edit(req) && saved(), "{what}");
+        }
+        assert!(!edit(off()));
+        assert!(!e.text().contains("no_wait"), "{}", e.text());
+    }
+
+    #[test]
+    fn no_wait_is_refused_on_other_kinds_and_the_look_writes_nothing() {
+        let e = this_env();
+        e.item_add(new_item(ItemKind::Skill, "demo-skill")).unwrap();
+        e.item_add(prog("demo-cli")).unwrap();
+        add_item_never(&e.cfg, &e.home, &e.home, prog("demo-held")).unwrap();
+        let before = e.text();
+        let text = "스킬에는 기다리지 않음을(를) 쓸 수 없습니다";
+        let off = EditItem {
+            no_wait: Some(SetWait::Wait),
+            ..keep_item()
+        };
+        for req in [no_wait_on(), off] {
+            let err = e.item_edit(ItemKind::Skill, "demo-skill", req).unwrap_err();
+            assert_eq!(format!("{err:#}"), text);
+        }
+        let look = |kind, name: &str, req: &EditItem, allow| {
+            when_free(|| {
+                let item = ItemRef {
+                    device: None,
+                    kind,
+                    name: name.into(),
+                };
+                look_no_wait_edit(&e.cfg, &e.data, &e.home, &e.home, &item, req, allow)
+            })
+        };
+        let refused = look(ItemKind::Skill, "demo-skill", &keep_item(), false);
+        assert_eq!(format!("{:#}", refused.err().unwrap()), text);
+        // 없는 항목이면 종류와 상관없이 그 오류가 먼저다.
+        for kind in [ItemKind::Program, ItemKind::Skill] {
+            let err = look(kind, "demo-nope", &keep_item(), false).err().unwrap();
+            assert!(
+                matches!(
+                    err.downcast_ref::<ManageError>(),
+                    Some(ManageError::ItemNotFound { .. })
+                ),
+                "{err:#}"
+            );
+        }
+        let installs = |name: &str, req: &EditItem, allow| {
+            let look = look(ItemKind::Program, name, req, allow).unwrap();
+            assert_eq!(
+                (look.device.as_deref(), look.name.as_str()),
+                (Some("demo-mac"), name)
+            );
+            look.installs
+        };
+        assert!(installs("demo-cli", &keep_item(), false));
+        assert!(!installs("demo-held", &keep_item(), false));
+        assert!(installs("demo-held", &keep_item(), true));
+        // 같은 명령에 적은 의견은 고친 뒤의 것으로 본다.
+        let to = |update| EditItem {
+            update: Some(update),
+            ..keep_item()
+        };
+        assert!(!installs("demo-cli", &to(SetOpinion::Never), false));
+        assert!(installs("demo-held", &to(SetOpinion::Notify), false));
+        // 더하기의 미리 보기도 같다.
+        let add = |req: &AddItem, opinion| look_no_wait_add(&e.cfg, &e.home, &e.home, req, opinion);
+        let skill = add(&new_item(ItemKind::Skill, "demo-other"), Opinion::Notify);
+        assert_eq!(format!("{:#}", skill.err().unwrap()), text);
+        for (opinion, installs) in [
+            (Opinion::Notify, true),
+            (Opinion::Allow, true),
+            (Opinion::Never, false),
+        ] {
+            let look = add(&prog("demo-new"), opinion).unwrap();
+            assert_eq!(look.installs, installs, "{opinion:?}");
+        }
+        assert_eq!(e.text(), before);
+    }
+
+    // 점검이 돌고 있으면 설정을 읽기 전에 끝난다.
+    #[test]
+    fn the_no_wait_look_ends_with_busy_before_reading_the_config() {
+        let e = this_env();
+        std::fs::write(&e.cfg, "[[items").unwrap();
+        std::fs::create_dir_all(&e.data).unwrap();
+        let held = std::fs::File::create(e.data.join("check.lock")).unwrap();
+        crate::testutil::lock_soon(&held);
+        let item = ItemRef {
+            device: None,
+            kind: ItemKind::Program,
+            name: "demo-cli".into(),
+        };
+        let err = look_no_wait_edit(
+            &e.cfg,
+            &e.data,
+            &e.home,
+            &e.home,
+            &item,
+            &keep_item(),
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(err.downcast_ref::<CheckError>(), Some(CheckError::Busy)),
+            "{err:#}"
+        );
     }
 
     // 설정 파일을 쓰는 것이 꼭 한 번이므로, 더한 뒤에 고치는 둘째 저장이 없다.

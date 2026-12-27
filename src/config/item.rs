@@ -98,6 +98,10 @@ pub struct ItemConfig {
     // 모르는 값은 설정 검사(validate_items)가 멈춥니다. 읽을 때 "notify"는 없는 것으로 바꿉니다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<String>,
+    // 기다리지 않음입니다. 프로그램에만 있고, 참이면 봇이 새 버전을 72시간 기다리지 않습니다. 의견과는 따로입니다.
+    // 거짓은 파일에 적지 않습니다. 읽는 곳은 skips_wait 하나입니다.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_wait: bool,
 }
 
 impl ItemConfig {
@@ -112,7 +116,13 @@ impl ItemConfig {
             command: None,
             source: None,
             update: None,
+            no_wait: false,
         }
+    }
+
+    // 봇의 길에서 72시간을 기다리지 않는 항목인가입니다. 프로그램이고 no_wait일 때만 참입니다.
+    pub fn skips_wait(&self) -> bool {
+        self.kind == ItemKind::Program && self.no_wait
     }
 
     // 이 항목의 의견입니다. 프로그램이고 update가 "allow"일 때만 올려도 됨, "never"일 때만 손대지 않음입니다.
@@ -128,8 +138,9 @@ impl ItemConfig {
     }
 
     // 읽을 때 종류에 맞지 않는 칸을 비웁니다.
-    // 프로그램은 구분·폴더·원격이 없고, 도구는 명령·읽는 곳·의견이 없고, 나머지는 구분만 남습니다.
+    // 프로그램은 구분·폴더·원격이 없고, 도구는 명령·읽는 곳·의견·기다리지 않음이 없고, 나머지는 구분만 남습니다.
     // 프로그램의 의견 "notify"는 없는 것(알리기만)으로 바꿉니다. 그 밖의 값("allow", "never")은 적힌 그대로 둡니다.
+    // 프로그램의 기다리지 않음은 의견이 무엇이든 적힌 그대로 둡니다.
     pub(super) fn drop_foreign_fields(&mut self) {
         match self.kind {
             ItemKind::Program => {
@@ -144,6 +155,7 @@ impl ItemConfig {
                 self.command = None;
                 self.source = None;
                 self.update = None;
+                self.no_wait = false;
             }
             ItemKind::ClaudePlugin | ItemKind::Marketplace | ItemKind::Skill => {
                 self.path = None;
@@ -151,6 +163,7 @@ impl ItemConfig {
                 self.command = None;
                 self.source = None;
                 self.update = None;
+                self.no_wait = false;
             }
         }
     }

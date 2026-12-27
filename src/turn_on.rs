@@ -1,6 +1,7 @@
 // 켜는 걸음의 찍고 묻는 차례입니다. (설계 6.2의 "켜는 걸음")
 // item edit·item add의 --update allow가 이 걸음을 거칩니다. 차례 1(미리 짓기)과 차례 4(잠금 안의 다시 견줌)는
 // manage가 하고, 여기서는 그 사이의 찍기와 묻기, 그리고 끝의 오류에 덧붙는 줄의 표시를 씌우는 일을 합니다.
+// --no-wait의 찍기와 묻기(agree_no_wait)도 여기 있습니다. 둘을 함께 주면 부르는 쪽(main)이 그것을 먼저 부릅니다.
 // 터미널인지와 답은 값으로 받습니다(Terminal). std::io::IsTerminal은 main만 봅니다.
 
 use std::io::{BufRead, Write};
@@ -10,12 +11,15 @@ use anyhow::Context;
 
 use crate::check::{CheckError, check_running};
 use crate::config::ItemConfig;
-use crate::manage::{self, AddItem, EditItem, ItemRef, Preview, SetOpinion};
-use crate::opinion::{NotSaved, PrintedValues, mark_still_allowed, not_saved, reason_of};
+use crate::manage::{self, AddItem, EditItem, ItemRef, NoWaitLook, Preview, SetOpinion};
+use crate::opinion::{NotSaved, PrintedValues, mark_still_allowed, not_saved, reason_of, shown};
 use crate::save_lock::SaveLockBusy;
 
 // 묻는 글입니다. 끝에 공백 하나를 두고 줄을 바꾸지 않습니다. 표준 오류에 찍습니다.
 pub const ASK: &str = "이 항목을 올려도 됨으로 둘까요? y를 치면 저장합니다: ";
+
+// 기다리지 않음을 켤 때 묻는 글입니다. 꼴은 ASK와 같습니다.
+pub const ASK_NO_WAIT: &str = "이 항목에 기다리지 않음을 켤까요? y를 치면 저장합니다: ";
 
 // 값을 찍지 못한 끝의 글입니다. 저장하지 않은 까닭(NotSaved)이 아니라 쓰기 오류를 감싼 글입니다.
 const NOT_PRINTED: &str = "저장하지 않았습니다. 값을 찍지 못했습니다";
@@ -48,6 +52,46 @@ impl Confirmed {
     }
 }
 
+// 묻는 걸음이 받아 낸 값입니다. 칸이 비공개라 시험 밖에서는 agree_no_wait만 짓습니다.
+// manage는 이 값으로만 기다리지 않음을 켜므로, 묻는 걸음을 거치지 않고 켜는 길은 컴파일되지 않습니다.
+#[derive(Clone)]
+pub struct AgreedNoWait(());
+
+impl AgreedNoWait {
+    // 시험이 묻는 걸음을 거치지 않고 값을 짓는 길입니다.
+    #[cfg(test)]
+    pub fn for_test() -> AgreedNoWait {
+        AgreedNoWait(())
+    }
+}
+
+// 기다리지 않음이 무엇을 뜻하는지 찍고 받아들였는지를 봅니다. 봇이 올리지 않는 항목이면 한 줄을 더 찍습니다.
+// --yes면 묻지 않습니다. 받지 못한 끝은 confirm과 같은 두 까닭(NoAnswer, NotTerminal)이고, 올려도 됨과 상관없어
+// 덧붙는 줄의 표시는 씌우지 않습니다. 어느 잠금도 쥐지 않고 아무것도 저장하지 않습니다.
+pub fn agree_no_wait(look: &NoWaitLook, term: &mut Terminal) -> anyhow::Result<AgreedNoWait> {
+    let device = look
+        .device
+        .as_deref()
+        .map_or_else(|| "—".to_string(), shown);
+    writeln!(
+        term.err,
+        "기다리지 않음을 켤 항목: {device} {}. 새 버전이 나오면 72시간을 기다리지 않고 봇이 바로 올립니다",
+        shown(&look.name)
+    )
+    .context(NOT_PRINTED)?;
+    if !look.installs {
+        writeln!(
+            term.err,
+            "봇이 올리지 않는 항목이라(손대지 않음, 회사 서버, ssh 별칭 없음) 지금은 켜 두어도 올라가지 않습니다"
+        )
+        .context(NOT_PRINTED)?;
+    }
+    if !(term.yes || answered_y(term, ASK_NO_WAIT)?) {
+        return Err(NotSaved::NoAnswer.into());
+    }
+    Ok(AgreedNoWait(()))
+}
+
 // 차례 2~3입니다. 어느 잠금도 쥐지 않습니다.
 // 값을 찍고, 찍기만 하고 저장하지 않는 때에 걸리면 그 까닭으로 끝납니다(--yes가 있어도, 터미널이 아니어도).
 // --yes면 묻지 않고 저장하기로 합니다. 표준 입력과 표준 오류 가운데 하나라도 터미널이 아니면 NotTerminal입니다.
@@ -60,20 +104,20 @@ fn confirm(printed: PrintedValues, term: &mut Terminal) -> anyhow::Result<Confir
     if let Some(reason) = printed.refusal() {
         return Err(reason.into());
     }
-    let saving = term.yes || answered_y(term)?;
+    let saving = term.yes || answered_y(term, ASK)?;
     if !saving {
         return Err(NotSaved::NoAnswer.into());
     }
     Ok(Confirmed(printed))
 }
 
-// --yes가 없을 때의 묻기입니다. 둘 가운데 하나라도 터미널이 아니면 NotTerminal로 끝나고, 아니면 묻는 글을 찍고
+// --yes가 없을 때의 묻기입니다. 둘 가운데 하나라도 터미널이 아니면 NotTerminal로 끝나고, 아니면 묻는 글(ask)을 찍고
 // 읽은 답이 y인지를 돌려줍니다.
-fn answered_y(term: &mut Terminal) -> anyhow::Result<bool> {
+fn answered_y(term: &mut Terminal, ask: &str) -> anyhow::Result<bool> {
     if !(term.stdin_tty && term.stderr_tty) {
         return Err(NotSaved::NotTerminal.into());
     }
-    write!(term.err, "{ASK}")
+    write!(term.err, "{ask}")
         .and_then(|()| term.err.flush())
         .context(NOT_PRINTED)?;
     let mut line = String::new();
@@ -197,6 +241,7 @@ mod tests {
             source: Some("github:demo/demo-cli".into()),
             device: Some("demo-mini".into()),
             allow: None,
+            no_wait: None,
         };
         manage::add_item(&e.cfg, &e.home, &e.home, req).unwrap();
         e
@@ -222,6 +267,7 @@ mod tests {
             command: None,
             source: None,
             update: None,
+            no_wait: None,
         }
     }
 
@@ -337,6 +383,7 @@ mod tests {
             source: None,
             device: Some("demo-mini".into()),
             allow: None,
+            no_wait: None,
         };
         let mut term = Terminal {
             stdin_tty: true,
@@ -760,5 +807,58 @@ mod tests {
             .position(|l| l.contains("pub fn for_test("))
             .unwrap();
         assert_eq!(lines[at - 1].trim(), "#[cfg(test)]");
+    }
+
+    #[test]
+    fn no_wait_is_agreed_only_by_y_or_the_flag() {
+        // (둘 다 터미널인가, --yes, 답) → (묻는가, 끝). 끝이 None이면 값을 돌려준다
+        let cases = [
+            (true, false, "y\n", true, None),
+            (true, false, "yes\n", true, Some(NotSaved::NoAnswer)),
+            (true, false, "", true, Some(NotSaved::NoAnswer)),
+            (false, false, "y\n", false, Some(NotSaved::NotTerminal)),
+            (false, true, "", false, None),
+        ];
+        for (tty, yes, answer, asked, end) in cases {
+            for installs in [true, false] {
+                let look = NoWaitLook {
+                    device: Some("demo-mini".into()),
+                    name: "demo-cli".into(),
+                    installs,
+                };
+                let (mut err, mut input) = (Vec::new(), answer.as_bytes());
+                let mut term = Terminal {
+                    stdin_tty: tty,
+                    stderr_tty: tty,
+                    yes,
+                    err: &mut err,
+                    answer: &mut input,
+                };
+                let got = agree_no_wait(&look, &mut term);
+                let out = String::from_utf8(err).unwrap();
+                assert!(out.starts_with("기다리지 않음을 켤 항목: demo-mini demo-cli. 새 버전이 나오면 72시간을 기다리지 않고 봇이 바로 올립니다\n"), "{out}");
+                assert_eq!(
+                    out.contains("지금은 켜 두어도 올라가지 않습니다\n"),
+                    !installs,
+                    "{out}"
+                );
+                assert_eq!(out.contains(ASK_NO_WAIT), asked, "{out}");
+                assert_eq!(got.as_ref().err().and_then(reason_of), end, "{answer:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_asking_step_makes_an_agreed_no_wait() {
+        let made: Vec<(String, String)> = own_lines("AgreedNoWait(")
+            .into_iter()
+            .filter(|(_, l)| !l.contains("struct AgreedNoWait("))
+            .collect();
+        // agree_no_wait의 몸과 for_test
+        assert_eq!(
+            made.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(),
+            ["turn_on.rs", "turn_on.rs"],
+            "{made:?}"
+        );
     }
 }

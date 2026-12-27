@@ -4611,6 +4611,7 @@ mod tests {
                 version: "2.1.97".into(),
             }),
             flagged: true,
+            wait: pick::WAIT,
         }
     }
 
@@ -4703,6 +4704,7 @@ mod tests {
                 version: "1.2.3".into(),
             }),
             flagged: false,
+            wait: pick::WAIT,
         };
         let got = run_gather(&rig, book_only(), &[claude_ask(), other], &|| false);
         assert_eq!(got.answers[0].malice_of("2.1.98"), gather::Malice::Unread);
