@@ -184,8 +184,8 @@ impl MarkState {
     }
 }
 
-pub const UNBOUND_TEXT: &str = "이 장비 표시가 이 기계에 묶여 있지 않습니다. system-ops device this <이름> 으로 다시 정하세요. 그때 올려도 됨은 모두 알리기만으로 돌아갑니다";
-pub const MISMATCH_TEXT: &str = "이 장비 표시가 이 기계에서 정한 것과 다릅니다. system-ops device this <이름> 으로 이 기계의 것을 다시 정하세요. 그때 올려도 됨은 모두 알리기만으로 돌아갑니다";
+pub const UNBOUND_TEXT: &str = "이 장비 표시가 이 기계에 묶여 있지 않습니다. system-ops device this <이름> 으로 다시 정하세요. 그때 올려도 됨은 모두 꺼집니다";
+pub const MISMATCH_TEXT: &str = "이 장비 표시가 이 기계에서 정한 것과 다릅니다. system-ops device this <이름> 으로 이 기계의 것을 다시 정하세요. 그때 올려도 됨은 모두 꺼집니다";
 pub const UNVERIFIED_TEXT: &str =
     "이 기계의 값을 읽지 못해 이 장비 표시를 확인하지 못했습니다. 올리지 않습니다";
 
@@ -198,7 +198,7 @@ pub fn bound_text(reverted: usize) -> String {
     if reverted == 0 {
         BOUND_TEXT.to_string()
     } else {
-        format!("{BOUND_TEXT} 올려도 됨 {reverted}개를 알리기만으로 되돌렸습니다")
+        format!("{BOUND_TEXT} 올려도 됨 {reverted}개를 껐습니다")
     }
 }
 
@@ -449,8 +449,8 @@ mod tests {
         assert_eq!(
             (UNBOUND_TEXT, MISMATCH_TEXT, UNVERIFIED_TEXT),
             (
-                "이 장비 표시가 이 기계에 묶여 있지 않습니다. system-ops device this <이름> 으로 다시 정하세요. 그때 올려도 됨은 모두 알리기만으로 돌아갑니다",
-                "이 장비 표시가 이 기계에서 정한 것과 다릅니다. system-ops device this <이름> 으로 이 기계의 것을 다시 정하세요. 그때 올려도 됨은 모두 알리기만으로 돌아갑니다",
+                "이 장비 표시가 이 기계에 묶여 있지 않습니다. system-ops device this <이름> 으로 다시 정하세요. 그때 올려도 됨은 모두 꺼집니다",
+                "이 장비 표시가 이 기계에서 정한 것과 다릅니다. system-ops device this <이름> 으로 이 기계의 것을 다시 정하세요. 그때 올려도 됨은 모두 꺼집니다",
                 "이 기계의 값을 읽지 못해 이 장비 표시를 확인하지 못했습니다. 올리지 않습니다"
             )
         );

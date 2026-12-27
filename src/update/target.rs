@@ -73,14 +73,15 @@ pub fn select(cfg: &Config, pick: &Pick) -> Result<Selected, StartError> {
                 if only.as_deref().is_some_and(|only| only != on) {
                     continue;
                 }
-                if item.opinion() == Opinion::Allow {
-                    aims.push(Aim {
+                match item.opinion() {
+                    Opinion::Allow => aims.push(Aim {
                         device: on.to_string(),
                         kind: item.kind,
                         name: item.name.clone(),
-                    });
-                } else {
-                    notify_only += 1;
+                    }),
+                    Opinion::Notify => notify_only += 1,
+                    // 손대지 않음은 고르지도 않고, 알리기만의 수에도 넣지 않는다.
+                    Opinion::Never => {}
                 }
             }
             Ok(Selected { aims, notify_only })
@@ -99,14 +100,16 @@ fn device_of<'a>(cfg: &'a Config, aim: &Aim) -> Option<&'a DeviceEntry> {
 }
 
 /// 접속하기 전의 거절. 아래 차례로 보고 처음 걸린 것을 돌려준다(설계 6.5의 1, 7.3의 7~11번).
-/// 종류 → (`must_allow`면) 의견 → 회사 서버 → 회사 서버와 같은 ssh 별칭 → ssh 별칭 없음.
+/// 종류 → 손대지 않음 → (`must_allow`면) 의견 → 회사 서버 → 회사 서버와 같은 ssh 별칭 → ssh 별칭 없음.
 pub fn refuse(cfg: &Config, aim: &Aim, must_allow: bool) -> Option<Skip> {
     if aim.kind != ItemKind::Program {
         return Some(Skip::Kind);
     }
-    // 의견은 그 장비가 어떤 장비인지 보기 전이다. 항목을 찾지 못해도 알리기만이다.
-    if must_allow && item_of(cfg, aim).is_none_or(|item| item.opinion() != Opinion::Allow) {
-        return Some(Skip::NotifyOnly);
+    // 의견은 그 장비가 어떤 장비인지 보기 전이다. 손대지 않음은 어느 꼴이든 거절한다. 항목을 찾지 못해도 알리기만이다.
+    match item_of(cfg, aim).map(ItemConfig::opinion) {
+        Some(Opinion::Never) => return Some(Skip::Never),
+        Some(Opinion::Notify) | None if must_allow => return Some(Skip::NotifyOnly),
+        Some(Opinion::Notify | Opinion::Allow) | None => {}
     }
     // 고른 뒤에 장비가 설정에서 없어졌으면 그 장비가 어떤 장비인지 몰라 보내지 않는다.
     let Some(device) = device_of(cfg, aim) else {
@@ -158,14 +161,16 @@ pub fn basis(cfg: &Config, aim: &Aim) -> Option<Basis> {
     })
 }
 
-/// 다시 읽은 설정(`cfg_now`)에서도 그 항목이 그대로인지. 바탕이 같고, `need_allow`면 의견이 올려도 됨이고,
-/// 그때의 설정으로 본 회사 서버와 같은 ssh 별칭에 걸리지 않아야 참이다.
+/// 다시 읽은 설정(`cfg_now`)에서도 그 항목이 그대로인지. 바탕이 같고, 의견이 손대지 않음이 아니고(`need_allow`면
+/// 올려도 됨이고), 그때의 설정으로 본 회사 서버와 같은 ssh 별칭에 걸리지 않아야 참이다.
 pub fn still_same(first: &Basis, cfg_now: &Config, aim: &Aim, need_allow: bool) -> bool {
     if basis(cfg_now, aim).as_ref() != Some(first) {
         return false;
     }
-    if need_allow && item_of(cfg_now, aim).is_none_or(|item| item.opinion() != Opinion::Allow) {
-        return false;
+    match item_of(cfg_now, aim).map(ItemConfig::opinion) {
+        Some(Opinion::Never) => return false,
+        Some(Opinion::Notify) | None if need_allow => return false,
+        Some(Opinion::Notify | Opinion::Allow) | None => {}
     }
     refuse(cfg_now, aim, false) != Some(Skip::CompanyAlias)
 }
@@ -284,7 +289,7 @@ mod tests {
                 notify_only: 0
             }
         );
-        // --device가 없으면 이 장비다. 직접 시킨 꼴은 의견을 보지 않는다(gh는 notify였다).
+        // --device가 없으면 이 장비다. 직접 시킨 꼴은 알리기만인 항목도 고른다(gh는 notify였다).
         assert_eq!(
             select(&c, &one(None, "claude")).unwrap().aims,
             vec![aim("demo-book", "claude")]
@@ -721,7 +726,87 @@ mod tests {
             let mut now = demo();
             now.items[1].update = off;
             assert!(!still_same(&first, &now, &a, true)); // 의견대로와 단추
-            assert!(still_same(&first, &now, &a, false)); // 직접 시킨 꼴은 의견을 보지 않는다
+            assert!(still_same(&first, &now, &a, false)); // 직접 시킨 꼴은 알리기만이어도 보낸다
+        }
+    }
+
+    // ---- 손대지 않음 ----
+
+    // demo()에 이 장비(demo-book)의 프로그램 demo-cli를 손대지 않음으로 더한 설정이다.
+    fn with_never() -> Config {
+        let mut c = demo();
+        c.items
+            .push(item(None, ItemKind::Program, "demo-cli", Some("never")));
+        c
+    }
+
+    #[test]
+    fn never_is_refused_in_every_form() {
+        let cfg = with_never();
+        // 화면의 단추(must_allow)와 직접 시킨 꼴이 같은 까닭이다.
+        for must_allow in [false, true] {
+            assert_eq!(
+                refuse(&cfg, &aim("demo-book", "demo-cli"), must_allow),
+                Some(Skip::Never)
+            );
+        }
+        // 의견대로는 고르지도, 알리기만으로 세지도 않는다.
+        let all = select(&cfg, &Pick::Allowed { device: None }).unwrap();
+        assert!(all.aims.iter().all(|a| a.name != "demo-cli"));
+        assert_eq!(all.notify_only, 2); // demo-mini의 gh와 demo-server의 codex. never는 빠진다.
+        let book = select(
+            &cfg,
+            &Pick::Allowed {
+                device: Some("demo-book".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (book.aims, book.notify_only),
+            (vec![aim("demo-book", "claude")], 0)
+        );
+    }
+
+    #[test]
+    fn never_comes_before_the_company_server_and_after_the_kind() {
+        let mut cfg = demo();
+        cfg.items.push(item(
+            Some("demo-legacy"),
+            ItemKind::Program,
+            "demo-cli",
+            Some("never"),
+        ));
+        // 도구에 손으로 적힌 never다. 읽을 때 비우는 칸이지만 여기서는 비우지 않은 채로 본다.
+        cfg.items.push(item(
+            Some("demo-legacy"),
+            ItemKind::Tool,
+            "demo-kit",
+            Some("never"),
+        ));
+        let tool = Aim {
+            device: "demo-legacy".into(),
+            kind: ItemKind::Tool,
+            name: "demo-kit".into(),
+        };
+        for must_allow in [false, true] {
+            assert_eq!(
+                refuse(&cfg, &aim("demo-legacy", "demo-cli"), must_allow),
+                Some(Skip::Never)
+            );
+            assert_eq!(refuse(&cfg, &tool, must_allow), Some(Skip::Kind));
+        }
+    }
+
+    #[test]
+    fn never_set_after_the_first_read_is_not_sent() {
+        let a = aim("demo-mini", "claude");
+        let first = basis(&demo(), &a).unwrap();
+        let mut now_never = demo();
+        now_never.items[1].update = Some("never".into());
+        // 바탕은 같고 의견만 바뀌었다.
+        assert_eq!(basis(&now_never, &a).as_ref(), Some(&first));
+        for need_allow in [false, true] {
+            assert!(!still_same(&first, &now_never, &a, need_allow));
         }
     }
 }

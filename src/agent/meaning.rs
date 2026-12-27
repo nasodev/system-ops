@@ -1,10 +1,55 @@
 // 알림의 종류와 낱말을 사람이 읽는 고정된 글로 풉니다. 같은 낱말도 종류가 다르면 뜻이 달라 둘의 짝으로 고릅니다.
+// 새 버전(newer)과 올리지 못함(unfit)은 누가 까는지(hands, why)에 따라서도 글이 다릅니다.
 // 글은 모두 여기 박힌 것이고, 장비나 조회에서 온 글은 들지 않습니다.
 
 use crate::agent::model::Kind;
 
+// 누가 까는지에 따라 달라지는 글입니다(봇 판단 설계 4.5절의 표). 여기에 없는 짝과 hands가 빈 옛 줄은 아래의 글입니다.
+// newer의 major는 앞머리만 다릅니다.
+fn by_hands(kind: Kind, word: &str, hands: &str, why: &str) -> Option<&'static str> {
+    Some(match (kind, word, hands, why) {
+        (Kind::Newer, "behind", "install", _) => {
+            "깔린 버전이 뒤처졌고, 봇이 급하다고 보면 바로, 아니면 나온 지 3일이 지난 버전을 올립니다"
+        }
+        (Kind::Newer, "major", "install", _) => {
+            "깔린 버전이 메이저 버전까지 뒤처졌고, 봇이 급하다고 보면 바로, 아니면 나온 지 3일이 지난 버전을 올립니다"
+        }
+        (Kind::Newer, "behind", "notify", "held") => {
+            "깔린 버전이 뒤처졌고, 의견이 손대지 않음이라 올리지 않습니다"
+        }
+        (Kind::Newer, "major", "notify", "held") => {
+            "깔린 버전이 메이저 버전까지 뒤처졌고, 의견이 손대지 않음이라 올리지 않습니다"
+        }
+        (Kind::Newer, "behind", "notify", "company-server") => {
+            "깔린 버전이 뒤처졌고, 회사 서버의 프로그램이라 봇이 올리지 않습니다"
+        }
+        (Kind::Newer, "major", "notify", "company-server") => {
+            "깔린 버전이 메이저 버전까지 뒤처졌고, 회사 서버의 프로그램이라 봇이 올리지 않습니다"
+        }
+        (Kind::Newer, "behind", "notify", "no-alias") => {
+            "깔린 버전이 뒤처졌고, 장비에 SSH 별칭이 없어 봇이 올리지 못합니다"
+        }
+        (Kind::Newer, "major", "notify", "no-alias") => {
+            "깔린 버전이 메이저 버전까지 뒤처졌고, 장비에 SSH 별칭이 없어 봇이 올리지 못합니다"
+        }
+        (Kind::Unfit, "daemon", "install", _) => {
+            "system-ops의 명령은 데몬을 지닌 프로그램을 올리지 않아, 봇이 자기 명령으로 올리고 다시 켜지는 않습니다"
+        }
+        (
+            Kind::Unfit,
+            "method" | "other-source" | "outside-home" | "unknown" | "other",
+            "install",
+            _,
+        ) => "system-ops의 명령으로는 올리지 못하는 프로그램이라, 봇이 자기 명령으로 올립니다",
+        _ => return None,
+    })
+}
+
 // 코드가 만들지 않는 짝에는 글이 없습니다.
-pub fn meaning(kind: Kind, word: &str) -> Option<&'static str> {
+pub fn meaning(kind: Kind, word: &str, hands: &str, why: &str) -> Option<&'static str> {
+    if let Some(text) = by_hands(kind, word, hands, why) {
+        return Some(text);
+    }
     let text = match kind {
         Kind::Newer => match word {
             "behind" => "깔린 버전이 뒤처졌고, 의견이 알리기만이라 올리지 않습니다",
@@ -44,6 +89,8 @@ pub fn meaning(kind: Kind, word: &str) -> Option<&'static str> {
                 "지난번에 장비에 닿지 못했거나 읽지 못했거나 다른 올리기가 돌고 있어 올리지 못했습니다"
             }
             "cut" => "지난 올리기가 도중에 끊겨 결과를 받지 못했습니다",
+            // 봇의 기록에도, system-ops의 올리기 기록에도 붙는 낱말이라 누가 적었는지는 말하지 않습니다.
+            "not-installed" => "깔았다고 적혀 있지만, 점검이 읽은 버전은 그보다 낮습니다",
             _ => return None,
         },
         Kind::Plan => match word {
@@ -89,13 +136,20 @@ pub fn meaning(kind: Kind, word: &str) -> Option<&'static str> {
             "marker" => "이 장비 표시가 없거나 맞지 않거나 읽히지 않아 점검하지 않았습니다",
             "check" => "점검이 실패해 지난 보고서로 목록을 만들었습니다",
             "busy" => "다른 점검이 돌고 있어 지난 보고서로 목록을 만들었습니다",
-            "late" => "점검이 오래 걸려 이번에는 올릴 것을 고르지 않았습니다",
+            "late" => {
+                "시간이 모자라 올릴 것을 고르지 못했거나 일부 항목의 사실을 읽지 못했을 수 있습니다"
+            }
             "plan-error" => "올릴 것을 고르다가 오류로 끝났습니다",
             "wake-cut" => "지난 실행이 끝나지 못해 이번에는 지난 보고서로 목록을 만들었습니다",
-            "guard" => "봇의 실행 전 검사가 도는 것을 확인하지 못해 올릴 것을 싣지 않았습니다",
             "no-list" => "저장된 목록이 없습니다",
             "state" => "상태 파일을 읽지 못했거나 쓰지 못했습니다",
             "stale" => "목록이 오래됐거나 목록의 때가 앞날이라 올릴 것과 알림을 비웠습니다",
+            "orders-waiting" => {
+                "처리 봇에게 넘긴 지 하루가 지나도록 처리되지 않았거나 올리기가 도중에 끊겨 끝을 알 수 없는 것이 있어, 처리 봇이 도는지와 장비에 닿는지, 그 장비의 버전을 봐야 합니다"
+            }
+            "orders-dropped" => {
+                "처리 봇에게 넘긴 지 7일이 지나도록 처리되지 않아 버린 것이 있습니다"
+            }
             _ => return None,
         },
         Kind::Vuln => match word {
@@ -137,7 +191,15 @@ mod tests {
         (Kind::Unread, &["absent", "unread", "no-row"]),
         (
             Kind::Failed,
-            &["", "failed", "unknown", "blocked", "device", "cut"],
+            &[
+                "",
+                "failed",
+                "unknown",
+                "blocked",
+                "device",
+                "cut",
+                "not-installed",
+            ],
         ),
         (
             Kind::Plan,
@@ -182,27 +244,193 @@ mod tests {
                 "late",
                 "plan-error",
                 "wake-cut",
-                "guard",
                 "no-list",
                 "state",
                 "stale",
+                "orders-waiting",
+                "orders-dropped",
             ],
         ),
         (Kind::Vuln, &["malicious", "fix", "no-fix", ""]),
     ];
+
+    // 알림의 (hands, why)가 가질 수 있는 갈래 모두입니다. 맨 앞은 두 칸이 없는 옛 줄입니다.
+    const WHO: [(&str, &str); 5] = [
+        ("", ""),
+        ("install", ""),
+        ("notify", "held"),
+        ("notify", "company-server"),
+        ("notify", "no-alias"),
+    ];
+
+    // 설계 4.5절의 표에서 온 글입니다(newer의 major는 앞머리만 다름). 긴 글과 명령 이름이 든 글이 있어 규칙을 따로 봅니다.
+    // 맨 끝의 orders-waiting은 누가 까는지와 상관없지만, 봐야 할 것 둘(처리 봇, 장비)을 다 적어 61자라 여기에 둡니다.
+    const BY_HANDS: [&str; 12] = [
+        "깔린 버전이 뒤처졌고, 봇이 급하다고 보면 바로, 아니면 나온 지 3일이 지난 버전을 올립니다",
+        "깔린 버전이 메이저 버전까지 뒤처졌고, 봇이 급하다고 보면 바로, 아니면 나온 지 3일이 지난 버전을 올립니다",
+        "깔린 버전이 뒤처졌고, 의견이 손대지 않음이라 올리지 않습니다",
+        "깔린 버전이 메이저 버전까지 뒤처졌고, 의견이 손대지 않음이라 올리지 않습니다",
+        "깔린 버전이 뒤처졌고, 회사 서버의 프로그램이라 봇이 올리지 않습니다",
+        "깔린 버전이 메이저 버전까지 뒤처졌고, 회사 서버의 프로그램이라 봇이 올리지 않습니다",
+        "깔린 버전이 뒤처졌고, 장비에 SSH 별칭이 없어 봇이 올리지 못합니다",
+        "깔린 버전이 메이저 버전까지 뒤처졌고, 장비에 SSH 별칭이 없어 봇이 올리지 못합니다",
+        "system-ops의 명령은 데몬을 지닌 프로그램을 올리지 않아, 봇이 자기 명령으로 올리고 다시 켜지는 않습니다",
+        "system-ops의 명령으로는 올리지 못하는 프로그램이라, 봇이 자기 명령으로 올립니다",
+        "깔았다고 적혀 있지만, 점검이 읽은 버전은 그보다 낮습니다",
+        "처리 봇에게 넘긴 지 하루가 지나도록 처리되지 않았거나 올리기가 도중에 끊겨 끝을 알 수 없는 것이 있어, 처리 봇이 도는지와 장비에 닿는지, 그 장비의 버전을 봐야 합니다",
+    ];
+
+    // 두 칸이 없는 줄의 글입니다.
+    fn plain(kind: Kind, word: &str) -> Option<&'static str> {
+        meaning(kind, word, "", "")
+    }
+
+    #[test]
+    fn the_texts_follow_who_installs() {
+        for (kind, word, hands, why, text) in [
+            (
+                Kind::Newer,
+                "behind",
+                "install",
+                "",
+                "깔린 버전이 뒤처졌고, 봇이 급하다고 보면 바로, 아니면 나온 지 3일이 지난 버전을 올립니다",
+            ),
+            (
+                Kind::Newer,
+                "behind",
+                "notify",
+                "held",
+                "깔린 버전이 뒤처졌고, 의견이 손대지 않음이라 올리지 않습니다",
+            ),
+            (
+                Kind::Newer,
+                "behind",
+                "notify",
+                "company-server",
+                "깔린 버전이 뒤처졌고, 회사 서버의 프로그램이라 봇이 올리지 않습니다",
+            ),
+            (
+                Kind::Newer,
+                "behind",
+                "notify",
+                "no-alias",
+                "깔린 버전이 뒤처졌고, 장비에 SSH 별칭이 없어 봇이 올리지 못합니다",
+            ),
+            (
+                Kind::Unfit,
+                "daemon",
+                "install",
+                "",
+                "system-ops의 명령은 데몬을 지닌 프로그램을 올리지 않아, 봇이 자기 명령으로 올리고 다시 켜지는 않습니다",
+            ),
+            (
+                Kind::Unfit,
+                "method",
+                "install",
+                "",
+                "system-ops의 명령으로는 올리지 못하는 프로그램이라, 봇이 자기 명령으로 올립니다",
+            ),
+            (
+                Kind::Failed,
+                "not-installed",
+                "install",
+                "",
+                "깔았다고 적혀 있지만, 점검이 읽은 버전은 그보다 낮습니다",
+            ),
+        ] {
+            assert_eq!(meaning(kind, word, hands, why), Some(text));
+        }
+        // major는 앞머리만 다르다
+        for (hands, why) in &WHO[1..] {
+            let behind = meaning(Kind::Newer, "behind", hands, why).unwrap();
+            assert_eq!(
+                meaning(Kind::Newer, "major", hands, why).unwrap(),
+                behind.replacen(
+                    "깔린 버전이 뒤처졌고",
+                    "깔린 버전이 메이저 버전까지 뒤처졌고",
+                    1
+                )
+            );
+        }
+        // system-ops의 명령이 올리지 못하는 다섯 낱말은 같은 글이다
+        for word in ["method", "other-source", "outside-home", "unknown", "other"] {
+            assert_eq!(
+                meaning(Kind::Unfit, word, "install", ""),
+                meaning(Kind::Unfit, "method", "install", ""),
+                "{word}"
+            );
+        }
+        // 장비 때문인 셋과 나머지 종류는 hands를 보지 않는다
+        for (kind, words) in PAIRS {
+            for word in words {
+                let looks = match kind {
+                    Kind::Newer => true,
+                    Kind::Unfit => !["company-server", "company-alias", "no-alias"].contains(word),
+                    _ => false,
+                };
+                if !looks {
+                    for (hands, why) in WHO {
+                        assert_eq!(
+                            meaning(kind, word, hands, why),
+                            plain(kind, word),
+                            "{kind:?} {word:?} {hands} {why}"
+                        );
+                    }
+                }
+            }
+        }
+        // hands가 비었거나 표에 없는 짝이면 지금의 글이다
+        for (kind, word, hands, why) in [
+            (Kind::Newer, "behind", "", "held"),
+            (Kind::Newer, "behind", "notify", ""),
+            (Kind::Newer, "major", "notify", "demo-why"),
+            (Kind::Newer, "behind", "demo-hands", ""),
+            (Kind::Unfit, "daemon", "notify", "held"),
+            (Kind::Unfit, "method", "notify", "no-alias"),
+        ] {
+            assert_eq!(
+                meaning(kind, word, hands, why),
+                plain(kind, word),
+                "{kind:?} {word:?} {hands} {why}"
+            );
+        }
+        assert_eq!(
+            plain(Kind::Newer, "behind"),
+            Some("깔린 버전이 뒤처졌고, 의견이 알리기만이라 올리지 않습니다")
+        );
+        assert_eq!(
+            plain(Kind::Unfit, "daemon"),
+            Some("의견은 올려도 됨이지만, 데몬을 지닌 프로그램이라 올리지 않습니다")
+        );
+        // hands가 있어도 코드가 만들지 않는 낱말에는 글이 없다
+        assert_eq!(meaning(Kind::Newer, "", "install", ""), None);
+        assert_eq!(meaning(Kind::Unfit, "unread", "install", ""), None);
+        // 고르지 못한 때와 일부 사실을 읽지 못한 때에 모두 맞는 글이다
+        assert_eq!(
+            plain(Kind::Note, "late"),
+            Some(
+                "시간이 모자라 올릴 것을 고르지 못했거나 일부 항목의 사실을 읽지 못했을 수 있습니다"
+            )
+        );
+    }
 
     #[test]
     fn every_pair_the_code_makes_has_a_text() {
         let mut count = 0;
         for (kind, words) in PAIRS {
             for word in words {
-                assert!(meaning(kind, word).is_some(), "{kind:?} {word:?}");
+                for (hands, why) in WHO {
+                    assert!(
+                        meaning(kind, word, hands, why).is_some(),
+                        "{kind:?} {word:?} {hands} {why}"
+                    );
+                }
                 count += 1;
             }
         }
-        assert_eq!(count, 60);
+        assert_eq!(count, 62);
         for (_, word, _) in LOOKUPS {
-            assert!(meaning(Kind::Lookup, word).is_some(), "{word}");
+            assert!(plain(Kind::Lookup, word).is_some(), "{word}");
         }
         for word in [
             N::Config,
@@ -212,12 +440,13 @@ mod tests {
             N::Late,
             N::PlanError,
             N::WakeCut,
-            N::Guard,
             N::NoList,
             N::State,
             N::Stale,
+            N::OrdersWaiting,
+            N::OrdersDropped,
         ] {
-            assert!(meaning(Kind::Note, word.as_str()).is_some(), "{word:?}");
+            assert!(plain(Kind::Note, word.as_str()).is_some(), "{word:?}");
         }
     }
 
@@ -232,35 +461,57 @@ mod tests {
             (Kind::Note, ""),
             (Kind::Vuln, "high"),
         ] {
-            assert_eq!(meaning(kind, word), None, "{kind:?} {word:?}");
+            assert_eq!(plain(kind, word), None, "{kind:?} {word:?}");
         }
     }
 
     #[test]
     fn every_text_keeps_the_rules() {
+        // 목록에 글을 더해 규칙을 비켜 가지 않게 길이를 견줍니다.
+        assert_eq!(BY_HANDS.len(), 12);
+        for text in BY_HANDS {
+            assert!(!text.contains(['.', '`']), "{text}");
+        }
         for (kind, words) in PAIRS {
             for word in words {
-                let text = meaning(kind, word).unwrap();
-                assert!(text.chars().count() <= 60, "{text}");
-                // 한 줄, 한 문장이고 "-ㅂ니다"로 끝난다
-                assert!(
-                    text.ends_with("니다") && !text.contains(['\n', '\r', '.', '`']),
-                    "{text}"
-                );
-                // 소문자로 시작하는 영문 낱말이 없다(GitHub, NPM, SSH는 된다)
-                assert!(
-                    text.split(|c: char| !c.is_ascii_alphabetic())
-                        .all(|part| !part.starts_with(|c: char| c.is_ascii_lowercase())),
-                    "{text}"
-                );
+                for (hands, why) in WHO {
+                    let text = meaning(kind, word, hands, why).unwrap();
+                    if BY_HANDS.contains(&text) {
+                        continue;
+                    }
+                    assert!(text.chars().count() <= 60, "{text}");
+                    // 한 줄, 한 문장이고 "-ㅂ니다"로 끝난다
+                    assert!(
+                        text.ends_with("니다") && !text.contains(['\n', '\r', '.', '`']),
+                        "{text}"
+                    );
+                    // 소문자로 시작하는 영문 낱말이 없다(GitHub, NPM, SSH는 된다)
+                    assert!(
+                        text.split(|c: char| !c.is_ascii_alphabetic())
+                            .all(|part| !part.starts_with(|c: char| c.is_ascii_lowercase())),
+                        "{text}"
+                    );
+                }
             }
         }
+    }
+
+    // 두 봇 설계 덧글 5절의 글 그대로입니다.
+    #[test]
+    fn the_order_notes_have_the_design_texts() {
+        assert_eq!(
+            ["orders-waiting", "orders-dropped"].map(|word| plain(Kind::Note, word).unwrap()),
+            [
+                "처리 봇에게 넘긴 지 하루가 지나도록 처리되지 않았거나 올리기가 도중에 끊겨 끝을 알 수 없는 것이 있어, 처리 봇이 도는지와 장비에 닿는지, 그 장비의 버전을 봐야 합니다",
+                "처리 봇에게 넘긴 지 7일이 지나도록 처리되지 않아 버린 것이 있습니다",
+            ]
+        );
     }
 
     #[test]
     fn the_vuln_texts_tell_removal_from_a_fix() {
         assert_eq!(
-            ["malicious", "fix", "no-fix", ""].map(|word| meaning(Kind::Vuln, word).unwrap()),
+            ["malicious", "fix", "no-fix", ""].map(|word| plain(Kind::Vuln, word).unwrap()),
             [
                 "깔린 버전이 악성으로 알려져, 지우고 그 장비에서 쓰던 비밀값을 바꿔야 합니다",
                 "깔린 버전에 알려진 취약점이 있고, 고친 버전이 나온 것이 있습니다",

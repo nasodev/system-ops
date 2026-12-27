@@ -3044,8 +3044,7 @@ fn device_this_prints_the_bind_line_on_stderr() {
         (
             Some(0),
             String::new(),
-            "이 장비 표시를 이 기계에 묶었습니다 올려도 됨 1개를 알리기만으로 되돌렸습니다\n"
-                .to_string()
+            "이 장비 표시를 이 기계에 묶었습니다 올려도 됨 1개를 껐습니다\n".to_string()
         )
     );
     for file in ["config/this-device", "config/this-device.bound"] {
@@ -4249,7 +4248,7 @@ fn item_add_list_edit_remove() {
         stdout_lines(&listed),
         [
             "demo-mac\t도구\tdemo-tools\t회사\t~/tools/demo-tools",
-            "demo-mac\t프로그램\tdemo-cli\t—\tgithub:demo/demo-cli\t의견 알리기만"
+            "demo-mac\t프로그램\tdemo-cli\t—\tgithub:demo/demo-cli\t의견 봇에게 맡김"
         ]
     );
 
@@ -4295,7 +4294,7 @@ fn item_add_list_edit_remove() {
         stdout_lines(&listed),
         [
             "demo-mac\t도구\tdemo-tools\t개인\t~/tools/demo-tools",
-            "demo-mac\t프로그램\tdemo-cli\t—\t명령 demo-cli-bin\t의견 알리기만"
+            "demo-mac\t프로그램\tdemo-cli\t—\t명령 demo-cli-bin\t의견 봇에게 맡김"
         ]
     );
     e.item_cmd()
@@ -4519,7 +4518,7 @@ fn item_list_puts_the_device_first_and_this_device_on_top() {
     assert_eq!(
         stdout_lines(&listed),
         [
-            "demo-mac\t프로그램\tnode\t—\t의견 알리기만",
+            "demo-mac\t프로그램\tnode\t—\t의견 봇에게 맡김",
             "demo-mac\t스킬\tdemo-skill\t회사",
             "demo-mini\t프로그램\tnode\t—\tendoflife:nodejs\t의견 알리기만"
         ]
@@ -4554,12 +4553,12 @@ fn item_list_device_option_filters_and_refuses_an_unknown_device() {
     );
     assert_eq!(
         list(&["--device", " demo-mac "]),
-        ["demo-mac\t프로그램\tnode\t—\t의견 알리기만"]
+        ["demo-mac\t프로그램\tnode\t—\t의견 봇에게 맡김"]
     );
     assert_eq!(
         list(&["--device", ""]),
         [
-            "demo-mac\t프로그램\tnode\t—\t의견 알리기만",
+            "demo-mac\t프로그램\tnode\t—\t의견 봇에게 맡김",
             "demo-mini\t프로그램\tnode\t—\t의견 알리기만"
         ]
     );
@@ -4618,6 +4617,41 @@ fn item_list_shows_the_opinion_of_programs() {
         [json[0]["update"].as_str(), json[1]["update"].as_str()],
         [Some("allow"), Some("notify")]
     );
+}
+
+// --update never는 터미널이 아니어도 묻지 않고 저장하고(--yes가 함께 와도 같음), 목록에 손대지 않음으로 보인다.
+#[test]
+fn update_never_saves_without_asking_and_shows_in_the_list() {
+    let e = env();
+    e.register_this_device("demo-mac", "pc", "personal");
+    let quiet = |args: &[&str]| {
+        e.item_cmd()
+            .args(args)
+            .assert()
+            .success()
+            .stdout("")
+            .stderr("");
+    };
+    quiet(&["item", "add", "program", "demo-a", "--update", "never"]);
+    quiet(&["item", "add", "program", "demo-b"]);
+    quiet(&[
+        "item", "edit", "program", "demo-b", "--update", "never", "--yes",
+    ]);
+    assert_eq!(e.config_text().matches("update = \"never\"").count(), 2);
+    let lines = stdout_lines(&e.item_cmd().args(["item", "list"]).assert().success());
+    assert_eq!(
+        lines,
+        [
+            "demo-mac\t프로그램\tdemo-a\t—\t의견 손대지 않음",
+            "demo-mac\t프로그램\tdemo-b\t—\t의견 손대지 않음"
+        ]
+    );
+    let json = e.item_list_json();
+    assert_eq!(
+        [json[0]["update"].as_str(), json[1]["update"].as_str()],
+        [Some("never"), Some("never")]
+    );
+    assert!(json[0].get("unfit").is_none(), "{json}");
 }
 
 // 회사 서버, 회사 서버와 별칭이 같은 장비, 별칭이 없는 장비, 보통 장비의 프로그램 항목입니다. 끝의 항목만 의견이 없습니다.
@@ -4706,6 +4740,22 @@ fn item_list_says_why_an_allowed_item_will_not_be_updated() {
             None
         ]
     );
+}
+
+// 회사 서버와 ssh 별칭이 같은 장비는 봇이 까지 않으므로, 그 장비의 알리기만인 항목은 `의견 알리기만`이다.
+#[test]
+fn item_list_keeps_notify_for_a_device_sharing_a_company_alias() {
+    let e = env();
+    e.write_config(&format!(
+        "{UNFIT_CONFIG}\n[[items]]\ndevice = \"demo-old\"\nkind = \"program\"\nname = \"gh\"\n"
+    ));
+    e.register_this_device("demo-book", "pc", "personal");
+    let lines = stdout_lines(&e.item_cmd().args(["item", "list"]).assert().success());
+    let line = lines
+        .iter()
+        .find(|line| line.starts_with("demo-old\t프로그램\tgh\t"))
+        .unwrap();
+    assert!(line.ends_with("\t의견 알리기만"), "{line:?}");
 }
 
 // ssh 별칭이 없는 다른 장비에 프로그램을 등록하면 저장하고, 아직 읽지 않는다는 알림 한 줄을 stderr에 찍습니다.
@@ -5970,7 +6020,7 @@ fn stage4_config_runs_and_reports_the_move() {
         [
             "demo-mac\t도구\tdemo-tools\t개인\t~/tools/demo-tools",
             "demo-mac\t도구\tdemo-kit\t개인\t~/tools/demo-kit\t원격 upstream",
-            "demo-mac\t프로그램\tdemo-cli\t—\tgithub:demo/demo-cli\t의견 알리기만",
+            "demo-mac\t프로그램\tdemo-cli\t—\tgithub:demo/demo-cli\t의견 봇에게 맡김",
         ]
     );
     let stderr = String::from_utf8(listed.get_output().stderr.clone()).unwrap();
@@ -6295,7 +6345,7 @@ fn a_device_edit_prints_how_many_opinions_went_back() {
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
     assert!(
         err.lines()
-            .any(|line| line.starts_with("올려도 됨이던 의견 2개가 알리기만으로 돌아갔습니다.")),
+            .any(|line| line.starts_with("올려도 됨이던 의견 2개가 꺼졌습니다.")),
         "{err}"
     );
     assert!(!e.config_text().contains("update"), "{}", e.config_text());
@@ -6323,7 +6373,7 @@ fn an_item_edit_prints_how_many_opinions_went_back() {
         .assert()
         .success();
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-    let line = "올려도 됨이던 의견 1개가 알리기만으로 돌아갔습니다. 다시 켜려면 system-ops item edit program <이름> --device <장비> --update allow를 쓰세요";
+    let line = "올려도 됨이던 의견 1개가 꺼졌습니다. 다시 켜려면 system-ops item edit program <이름> --device <장비> --update allow를 쓰세요";
     assert!(err.lines().any(|l| l == line), "{err}");
     let text = e.config_text();
     assert!(!text.contains("update"), "{text}");
@@ -6470,12 +6520,12 @@ fn item_edit_help_names_programs_and_item_add_help_stays() {
     };
     let edit = help(&["item", "edit"]);
     assert!(
-        edit.contains("프로그램의 의견을 정합니다: allow(올려도 됨)나 notify(알리기만). allow는 무엇에 주는지 찍고 y나 --yes를 받아야 저장합니다"),
+        edit.contains("프로그램의 의견을 정합니다: allow(올려도 됨)나 notify(봇에게 맡김). allow는 무엇에 주는지 찍고 y나 --yes를 받아야 저장합니다"),
         "{edit}"
     );
     let add = help(&["item", "add", "program"]);
     assert!(
-        add.contains("의견을 정합니다: allow(올려도 됨)나 notify(알리기만).")
+        add.contains("의견을 정합니다: allow(올려도 됨)나 notify(봇에게 맡김).")
             && !add.contains("프로그램의 의견을"),
         "{add}"
     );

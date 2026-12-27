@@ -22,8 +22,8 @@ use crate::lookup::{GITHUB, NPM};
 use crate::model::{Category, Finding, Menu, ProgramVuln, Scope, Severity};
 use crate::net::Net;
 use crate::report::{
-    Install, InstallKind, ProgramProblem, UPDATE_FAILED, UpdateKind, UpdateLog, UpdateLogState,
-    UpdateRecord, UpdateResult,
+    BotMark, BotRecord, Install, InstallKind, ProgramProblem, UPDATE_FAILED, UpdateKind, UpdateLog,
+    UpdateLogState, UpdateRecord, UpdateResult, reached, read_version,
 };
 use crate::rules::vuln::{grade, highest_fixed, vuln_lines};
 use crate::update::line::shown_name;
@@ -905,52 +905,70 @@ fn groups_mark(groups: &[VulnGroup]) -> String {
         .collect()
 }
 
-// 실패한 올리기마다 결과(program.update-failed, 높음) 하나를 만듭니다. 기록 칸을 이번에 읽었을 때(state가 read)만 냅니다.
-// 줄마다 종류가 프로그램이고 이름이 같은 가장 새 기록(목록은 새 것부터라 처음 맞는 것)을 보고, 그 결과가 실패나 끝을 모름이고
-// 깔린 버전이 찍은 버전보다 낮거나 견줄 수 없으면(버전이 없거나 세 칸이 아님) 냅니다. 도는 중, 올림, 모르는 낱말이면 내지 않습니다.
+// 그 항목을 마지막으로 올려 본 것입니다. 장비의 기록이거나 봇이 자기 명령으로 한 일입니다.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Try<'a> {
+    Log(&'a UpdateRecord),
+    Bot(&'a BotRecord),
+}
+
+// 이름(줄의 이름 그대로)이 같은 기록과 봇이 한 일 가운데 늦은 것입니다. 때가 같으면 봇의 것입니다. 두 목록은 새 것부터라 저마다 처음
+// 맞는 것을 봅니다. 봇이 깔지 않기로 한 것과 모르는 낱말의 표시는 올려 본 것이 아니라 뺍니다. 기록 칸을 이번에 읽었는지는 보지 않습니다.
+// now보다 뒤로 적힌 것(장비의 시계가 앞선 경우)은 세지 않습니다. 목록의 last(items::last_of)와 같은 규칙입니다.
+pub fn latest_try<'a>(
+    name: &str,
+    log: Option<&'a UpdateLog>,
+    bot: &'a [BotRecord],
+    now: DateTime<Utc>,
+) -> Option<Try<'a>> {
+    let shown = shown_name(name);
+    let record = log.and_then(|log| {
+        log.records
+            .iter()
+            .find(|r| r.kind == UpdateKind::Program && r.name == shown && r.at <= now)
+    });
+    let bot = bot.iter().find(|b| {
+        b.name == shown && b.at <= now && !matches!(b.mark, BotMark::Skipped | BotMark::Unknown)
+    });
+    match (record, bot) {
+        (Some(record), Some(bot)) if record.at > bot.at => Some(Try::Log(record)),
+        (_, Some(bot)) => Some(Try::Bot(bot)),
+        (record, None) => record.map(Try::Log),
+    }
+}
+
+// 실패한 올리기마다 결과(program.update-failed, 높음) 하나를 만듭니다. 줄마다 마지막으로 올려 본 것(latest_try) 하나로 정합니다.
+// 장비의 기록은 기록 칸을 이번에 읽었을 때(state가 read)만 봅니다. 읽지 못했으면 봇이 한 일로만 냅니다.
+// 봇이 한 일이면 표시가 어긋남이나 실패이고, 이번에 읽은 버전이 봇이 정한 버전보다 낮을 때 냅니다. 표시는 이미 견준 것이지만, 봇의 기록 파일을
+// 읽지 못한 점검은 지난 표시를 그대로 넘기므로 이번 버전으로 한 번 더 봅니다. 버전을 읽지 못했으면 아직 모르는 것이라 내지 않습니다.
+// 장비의 기록이면 그 결과가 실패나 끝을 모름이고
+// 깔린 버전이 찍은 버전보다 낮거나 견줄 수 없으면(버전이 없거나 세 칸이 아님) 냅니다. 도는 중, 모르는 낱말이면 내지 않습니다.
+// 올림이면 이번에 읽은 버전이 찍은 버전보다 낮을 때만 냅니다(done_but_lower. 아래의 지난 버전은 보지 않습니다).
 // 깔린 버전은 줄의 버전입니다. 다만 이번에 버전을 읽지 못한 줄(Unread)은 합친 보고서가 보일 버전, 곧 last(그 장비의 지난
 // 보고서 구역의 줄)에서 이름이 같은 줄의 버전으로 견줍니다. 그런 줄이 없거나 그 버전이 없으면 견줄 수 없는 것으로 봅니다.
 // 기록의 이름은 바꿔 적은 글이라 줄의 이름도 바꿔 적어(shown_name) 견줍니다. 바꿔 적은 글이 같은 두 등록 이름은 가르지 못합니다.
-// 근거는 `<이름> <앞> → <찍은>`과 까닭(failure_cause)입니다. 이름은 줄의 이름을 바꿔 적은 글이고, 기록이 적은 그 밖의 글은 싣지 않습니다.
+// 근거는 `<이름> <앞> → <찍은>`(봇이 앞의 버전을 적지 않았으면 `<이름> → <찍은>`)과 까닭(failure_cause, bot_cause, 올림이면 log_failure의 고정된 글)입니다.
+// 이름은 줄의 이름을 바꿔 적은 글이고, 기록이 적은 그 밖의 글은 싣지 않습니다.
 // 차례는 줄의 차례입니다. 상태(program_status)를 채운 뒤에 부르므로 이 결과가 줄의 상태를 바꾸지 않습니다.
 pub fn update_failed_findings(
     programs: &[ProgramVersion],
     last: &[ProgramVersion],
     log: Option<&UpdateLog>,
+    bot: &[BotRecord],
     host: &ProgramHost,
     now: DateTime<Utc>,
 ) -> Vec<Finding> {
-    let Some(log) = log.filter(|log| log.state == UpdateLogState::Read) else {
-        return Vec::new();
-    };
+    let log = log.filter(|log| log.state == UpdateLogState::Read);
     let mut findings = Vec::new();
     for row in programs {
-        let shown = shown_name(&row.name);
-        let Some(record) = log
-            .records
-            .iter()
-            .find(|r| r.kind == UpdateKind::Program && r.name == shown)
-        else {
+        let evidence = match latest_try(&row.name, log, bot, now) {
+            Some(Try::Log(record)) => log_failure(row, last, record),
+            Some(Try::Bot(record)) => bot_failure(row, record),
+            None => None,
+        };
+        let Some(evidence) = evidence else {
             continue;
         };
-        if !matches!(record.result, UpdateResult::Failed | UpdateResult::Lost) {
-            continue;
-        }
-        let version = if row.status == ProgramStatus::Unread {
-            last.iter()
-                .find(|old| old.name == row.name)
-                .and_then(|old| old.version.as_deref())
-        } else {
-            row.version.as_deref()
-        };
-        let installed = version.and_then(Exact3::parse);
-        let reached = match (installed, Exact3::parse(&record.to)) {
-            (Some(installed), Some(to)) => installed >= to,
-            _ => false,
-        };
-        if reached {
-            continue;
-        }
         let finding = base_finding(
             host,
             format!("{UPDATE_FAILED}{}/{}", host.name(), row.name),
@@ -959,10 +977,7 @@ pub fn update_failed_findings(
             &format!("{} 프로그램 올리기가 실패함", host.label()),
             now,
         )
-        .with_evidence(vec![
-            format!("{shown} {} → {}", record.from, record.to),
-            failure_cause(record),
-        ])
+        .with_evidence(evidence)
         .with_suggestion(&format!(
             "{}의 터미널에서 직접 올려 보고 오류를 확인하세요",
             host.name()
@@ -970,6 +985,68 @@ pub fn update_failed_findings(
         findings.push(finding);
     }
     findings
+}
+
+// 장비의 기록이 실패이고 깔린 버전이 찍은 버전에 닿지 않았거나, 올림인데 읽은 버전이 낮을 때(done_but_lower)의 근거입니다. 아니면 None입니다.
+fn log_failure(
+    row: &ProgramVersion,
+    last: &[ProgramVersion],
+    record: &UpdateRecord,
+) -> Option<Vec<String>> {
+    let change = || format!("{} {} → {}", shown_name(&row.name), record.from, record.to);
+    if let Some(installed) = done_but_lower(row, record) {
+        let cause = format!("올렸다고 기록됐지만 읽은 버전은 {installed}입니다");
+        return Some(vec![change(), cause]);
+    }
+    if !matches!(record.result, UpdateResult::Failed | UpdateResult::Lost) {
+        return None;
+    }
+    let version = if row.status == ProgramStatus::Unread {
+        last.iter()
+            .find(|old| old.name == row.name)
+            .and_then(|old| old.version.as_deref())
+    } else {
+        row.version.as_deref()
+    };
+    let installed = version.and_then(Exact3::parse);
+    let reached = match (installed, Exact3::parse(&record.to)) {
+        (Some(installed), Some(to)) => installed >= to,
+        _ => false,
+    };
+    (!reached).then(|| vec![change(), failure_cause(record)])
+}
+
+// 장비의 기록은 올림인데 이번에 읽은 버전이 그 버전보다 낮으면 읽은 버전입니다. 버전을 이번에 읽지 못했으면 None입니다.
+// 견줄 수 없으면 봇의 것과 달리 낮은 것으로 보지 않습니다: 올림은 그 장비에서 올린 뒤 버전을 읽어 확인한 것이고, 봇의 ok는 확인되지 않은 말입니다.
+pub fn done_but_lower<'a>(row: &'a ProgramVersion, record: &UpdateRecord) -> Option<&'a str> {
+    if record.result != UpdateResult::Done {
+        return None;
+    }
+    read_version(row)
+        .filter(|version| compare_versions(version, &record.to) == Some(Ordering::Less))
+}
+
+// 봇이 한 일이 깔리지 않았을 때의 근거입니다. 아니거나 이번에 버전을 읽지 못했으면 None입니다.
+fn bot_failure(row: &ProgramVersion, record: &BotRecord) -> Option<Vec<String>> {
+    let installed = read_version(row).filter(|version| !reached(version, &record.to))?;
+    let cause = bot_cause(record.mark, installed)?;
+    let shown = shown_name(&row.name);
+    let change = match &record.from {
+        Some(from) => format!("{shown} {from} → {}", record.to),
+        None => format!("{shown} → {}", record.to),
+    };
+    Some(vec![change, cause])
+}
+
+// 봇이 한 일이 실패인 까닭의 글입니다. 실패가 아닌 표시면 None입니다.
+fn bot_cause(mark: BotMark, installed: &str) -> Option<String> {
+    match mark {
+        BotMark::Mismatch => Some(format!(
+            "봇은 깔았다고 적었지만 읽은 버전은 {installed}입니다"
+        )),
+        BotMark::Failed => Some("봇이 깔지 못했다고 적었습니다".to_string()),
+        BotMark::Confirmed | BotMark::Pending | BotMark::Skipped | BotMark::Unknown => None,
+    }
 }
 
 // 실패한 올리기의 까닭 글입니다. 위에서부터 처음 맞는 것입니다: 시간 초과, 끝을 모름, 0이 아닌 종료 코드,
@@ -1226,7 +1303,7 @@ mod tests {
     use crate::model::DeviceKind;
     use crate::net::cache::Cache;
     use crate::net::http::Http;
-    use crate::report::{NoUpdateReason, UpdateKind, UpdateRoute};
+    use crate::report::{BotResult, NoUpdateReason, UpdateKind, UpdateRoute};
     use chrono::TimeZone;
 
     const NODE: &str = r#"[{"cycle":"24","eol":"2028-04-30","latest":"24.11.0","lts":"2025-10-28"},
@@ -2638,7 +2715,8 @@ mod tests {
             ..rec("claude", "2.1.97", "2.1.98", 60, UpdateResult::Failed)
         };
         let rows = [program("claude", Some("2.1.97"), Some("2.1.98"))];
-        let f = update_failed_findings(&rows, &[], Some(&read_log(vec![failed])), &mini(), now());
+        let log = read_log(vec![failed]);
+        let f = update_failed_findings(&rows, &[], Some(&log), &[], &mini(), now());
         assert_eq!(f.len(), 1, "{f:#?}");
         let f = &f[0];
         assert_eq!(f.id, "program.update-failed:demo-mini/claude");
@@ -2705,8 +2783,8 @@ mod tests {
         for (record, want) in cases {
             assert_eq!(failure_cause(&record), want, "{record:?}");
             let rows = [program("claude", Some("2.1.97"), None)];
-            let f =
-                update_failed_findings(&rows, &[], Some(&read_log(vec![record])), &mini(), now());
+            let log = read_log(vec![record]);
+            let f = update_failed_findings(&rows, &[], Some(&log), &[], &mini(), now());
             // 근거는 버전 줄과 까닭 줄 둘뿐이다(고정된 낱말과 버전).
             assert_eq!(
                 f[0].evidence,
@@ -2717,7 +2795,7 @@ mod tests {
 
     // 줄 claude 2.1.97에 대어 본 결과 이름들입니다.
     fn failed_ids(rows: &[ProgramVersion], records: Vec<UpdateRecord>) -> Vec<String> {
-        update_failed_findings(rows, &[], Some(&read_log(records)), &mini(), now())
+        update_failed_findings(rows, &[], Some(&read_log(records)), &[], &mini(), now())
             .into_iter()
             .map(|f| f.id)
             .collect()
@@ -2727,7 +2805,7 @@ mod tests {
     #[test]
     fn only_the_newest_record_of_a_name_counts() {
         let rows = [program("claude", Some("2.1.97"), None)];
-        let done = |ago| rec("claude", "2.1.97", "2.1.98", ago, UpdateResult::Done);
+        let done = |ago| rec("claude", "2.1.96", "2.1.97", ago, UpdateResult::Done);
         let failed = |ago| rec("claude", "2.1.97", "2.1.98", ago, UpdateResult::Failed);
         assert!(failed_ids(&rows, vec![done(60), failed(3600)]).is_empty());
         assert_eq!(
@@ -2772,6 +2850,7 @@ mod tests {
                 std::slice::from_ref(row),
                 last,
                 Some(&read_log(failed())),
+                &[],
                 &mini(),
                 now(),
             )
@@ -2809,7 +2888,7 @@ mod tests {
             kind: UpdateKind::Unknown,
             ..rec("claude", "2.1.97", "2.1.98", 60, UpdateResult::Failed)
         };
-        let done = rec("claude", "2.1.97", "2.1.98", 3600, UpdateResult::Done);
+        let done = rec("claude", "2.1.96", "2.1.97", 3600, UpdateResult::Done);
         assert!(failed_ids(&rows, vec![unknown.clone(), done]).is_empty());
         assert!(failed_ids(&rows, vec![unknown]).is_empty());
     }
@@ -2871,7 +2950,8 @@ mod tests {
     fn a_lost_record_counts_as_a_failure() {
         let rows = [program("claude", Some("2.1.97"), None)];
         let lost = rec("claude", "2.1.97", "2.1.98", 3600, UpdateResult::Lost);
-        let f = update_failed_findings(&rows, &[], Some(&read_log(vec![lost])), &mini(), now());
+        let log = read_log(vec![lost]);
+        let f = update_failed_findings(&rows, &[], Some(&log), &[], &mini(), now());
         assert_eq!(f.len(), 1, "{f:#?}");
         assert_eq!(f[0].id, "program.update-failed:demo-mini/claude");
         assert_eq!(
@@ -2880,14 +2960,90 @@ mod tests {
         );
     }
 
-    // 모르는 낱말은 실패로도 올림으로도 세지 않습니다.
+    // 모르는 낱말은 실패로도 올림으로도 세지 않습니다. 깔린 버전이 낮아 실패와 올림이면 저마다 결과가 나는 자리에서 봅니다.
     #[test]
     fn an_unknown_result_word_makes_no_finding() {
         let rows = [program("claude", Some("2.1.97"), None)];
-        for result in [UpdateResult::Unknown, UpdateResult::Done] {
-            let record = rec("claude", "2.1.97", "2.1.98", 60, result);
-            assert!(failed_ids(&rows, vec![record]).is_empty(), "{result:?}");
+        let of = |result| failed_ids(&rows, vec![rec("claude", "2.1.97", "2.1.98", 60, result)]);
+        assert!(of(UpdateResult::Unknown).is_empty());
+        for result in [UpdateResult::Failed, UpdateResult::Done] {
+            assert_eq!(of(result).len(), 1, "{result:?}");
         }
+    }
+
+    // 올림이라고 적힌 claude 2.1.97 → 2.1.98입니다. 실제 기록처럼 올린 뒤에 읽은 버전이 있습니다.
+    fn done_record(ago: i64) -> UpdateRecord {
+        UpdateRecord {
+            after: Some("2.1.98".into()),
+            ..rec("claude", "2.1.97", "2.1.98", ago, UpdateResult::Done)
+        }
+    }
+
+    // 장비의 기록은 올림인데 이번에 읽은 버전이 그보다 낮으면 실패한 올리기와 같은 결과를 냅니다. 까닭의 글만 다릅니다.
+    #[test]
+    fn a_done_record_read_lower_makes_the_failed_finding() {
+        let row = || program("claude", Some("2.1.97"), None);
+        let log = read_log(vec![done_record(60)]);
+        let done = update_failed_findings(&[row()], &[], Some(&log), &[], &mini(), now());
+        assert_eq!(done.len(), 1, "{done:#?}");
+        assert_eq!(done[0].evidence, DONE_LOWER);
+        let failed = read_log(vec![rec(
+            "claude",
+            "2.1.97",
+            "2.1.98",
+            60,
+            UpdateResult::Failed,
+        )]);
+        let failed = update_failed_findings(&[row()], &[], Some(&failed), &[], &mini(), now());
+        assert_eq!(
+            Finding {
+                evidence: failed[0].evidence.clone(),
+                ..done[0].clone()
+            },
+            failed[0]
+        );
+        // 가장 새 시도일 때만입니다. 봇의 더 늦은 기록이 있으면 그것으로 정합니다
+        assert!(evidence(row(), Some(&log), &[by_bot(10, BotMark::Pending)]).is_empty());
+        assert_eq!(
+            evidence(row(), Some(&log), &[by_bot(3600, BotMark::Failed)]),
+            [DONE_LOWER]
+        );
+        // 이번에 읽은 기록이 아니면 내지 않습니다
+        let unread = UpdateLog {
+            state: UpdateLogState::Unread,
+            ..log
+        };
+        assert!(evidence(row(), Some(&unread), &[]).is_empty());
+    }
+
+    // 읽은 버전이 올림의 버전과 같거나 높으면 없습니다. 견줄 수 없는 버전도 내지 않습니다(봇의 것과 다름).
+    #[test]
+    fn a_done_record_reached_or_not_comparable_makes_nothing() {
+        for version in ["2.1.98", "2.1.100", "demo"] {
+            let rows = [program("claude", Some(version), None)];
+            assert!(
+                failed_ids(&rows, vec![done_record(60)]).is_empty(),
+                "{version}"
+            );
+        }
+    }
+
+    // 이번에 버전을 읽지 못했으면 없습니다. 지난 보고서의 버전이나 줄에 남은 버전이 낮아도 보지 않습니다.
+    #[test]
+    fn a_done_record_makes_nothing_when_the_version_was_not_read() {
+        let log = read_log(vec![done_record(60)]);
+        let last = [program("claude", Some("2.1.97"), None)];
+        for status in [ProgramStatus::Unread, ProgramStatus::Absent] {
+            for version in [None, Some("2.1.97".to_string())] {
+                let row = ProgramVersion {
+                    version,
+                    ..ProgramVersion::new("claude", status)
+                };
+                let found = update_failed_findings(&[row], &last, Some(&log), &[], &mini(), now());
+                assert!(found.is_empty(), "{status:?}: {found:#?}");
+            }
+        }
+        assert!(failed_ids(&[program("claude", None, None)], vec![done_record(60)]).is_empty());
     }
 
     // 칸이 없거나 이번에 읽은 것(Read)이 아니면 실패 기록이 들어 있어도 내지 않습니다.
@@ -2895,7 +3051,7 @@ mod tests {
     fn a_log_that_was_not_read_this_time_makes_nothing() {
         let rows = [program("claude", Some("2.1.97"), None)];
         let failed = rec("claude", "2.1.97", "2.1.98", 60, UpdateResult::Failed);
-        assert!(update_failed_findings(&rows, &[], None, &mini(), now()).is_empty());
+        assert!(update_failed_findings(&rows, &[], None, &[], &mini(), now()).is_empty());
         for state in [
             UpdateLogState::Absent,
             UpdateLogState::Unread,
@@ -2906,7 +3062,7 @@ mod tests {
                 ..read_log(vec![failed.clone()])
             };
             assert!(
-                update_failed_findings(&rows, &[], Some(&log), &mini(), now()).is_empty(),
+                update_failed_findings(&rows, &[], Some(&log), &[], &mini(), now()).is_empty(),
                 "{state:?}"
             );
         }
@@ -2942,6 +3098,7 @@ mod tests {
                 &rows,
                 &[],
                 Some(&read_log(failed(&rewritten))),
+                &[],
                 &mini(),
                 now()
             )
@@ -2962,11 +3119,228 @@ mod tests {
             std::slice::from_ref(&row),
             &[],
             Some(&read_log(vec![failed])),
+            &[],
             &mini(),
             now(),
         ));
         assert_eq!(findings.len(), 1, "{findings:#?}");
         assert_eq!(program_status(&row, &findings, &mini()), before);
+    }
+
+    // 봇이 한 일 하나(때는 now()에서 ago초 전, claude 2.1.97 → 2.1.98). 봇의 말은 표시에서 되짚은 것입니다.
+    fn by_bot(ago: i64, mark: BotMark) -> BotRecord {
+        BotRecord {
+            at: now() - chrono::Duration::seconds(ago),
+            name: "claude".into(),
+            from: Some("2.1.97".into()),
+            to: "2.1.98".into(),
+            result: match mark {
+                BotMark::Failed => BotResult::Failed,
+                BotMark::Skipped => BotResult::Skipped,
+                BotMark::Unknown => BotResult::Unknown,
+                BotMark::Confirmed | BotMark::Mismatch | BotMark::Pending => BotResult::Ok,
+            },
+            mark,
+        }
+    }
+
+    // 줄 claude를 기록 칸과 봇이 한 일에 대어 본 결과의 근거들입니다.
+    fn evidence(
+        row: ProgramVersion,
+        log: Option<&UpdateLog>,
+        bot: &[BotRecord],
+    ) -> Vec<Vec<String>> {
+        update_failed_findings(&[row], &[], log, bot, &mini(), now())
+            .into_iter()
+            .map(|f| f.evidence)
+            .collect()
+    }
+
+    const FROM_LOG: [&str; 2] = ["claude 2.1.97 → 2.1.98", "종료 코드 7"];
+    const DONE_LOWER: [&str; 2] = [
+        "claude 2.1.97 → 2.1.98",
+        "올렸다고 기록됐지만 읽은 버전은 2.1.97입니다",
+    ];
+    const BOT_FAILED: [&str; 2] = ["claude 2.1.97 → 2.1.98", "봇이 깔지 못했다고 적었습니다"];
+    const BOT_MISMATCH: [&str; 2] = [
+        "claude 2.1.97 → 2.1.98",
+        "봇은 깔았다고 적었지만 읽은 버전은 2.1.97입니다",
+    ];
+
+    // 기록과 봇이 한 일 가운데 늦은 것 하나로 정합니다. 때가 같으면 봇의 것입니다.
+    #[test]
+    fn a_bot_record_newer_than_the_log_decides_the_finding() {
+        let failed = |ago| {
+            read_log(vec![UpdateRecord {
+                code: Some(7),
+                ..rec("claude", "2.1.97", "2.1.98", ago, UpdateResult::Failed)
+            }])
+        };
+        let done = |ago| {
+            read_log(vec![rec(
+                "claude",
+                "2.1.96",
+                "2.1.97",
+                ago,
+                UpdateResult::Done,
+            )])
+        };
+        let row = || program("claude", Some("2.1.97"), None);
+        let of = |log: &UpdateLog, bot: BotRecord| evidence(row(), Some(log), &[bot]);
+        // 봇의 것이 늦거나 같은 때
+        for ago in [60, 3600] {
+            assert_eq!(
+                of(&failed(3600), by_bot(ago, BotMark::Mismatch)),
+                [BOT_MISMATCH]
+            );
+            assert_eq!(
+                of(&failed(3600), by_bot(ago, BotMark::Failed)),
+                [BOT_FAILED]
+            );
+            assert_eq!(of(&done(3600), by_bot(ago, BotMark::Failed)), [BOT_FAILED]);
+        }
+        // 기록이 늦음: 지금의 규칙 그대로
+        assert_eq!(of(&failed(60), by_bot(61, BotMark::Mismatch)), [FROM_LOG]);
+        assert_eq!(of(&failed(60), by_bot(61, BotMark::Confirmed)), [FROM_LOG]);
+        assert!(of(&done(60), by_bot(61, BotMark::Failed)).is_empty());
+        // 봇의 것끼리는 새 것부터라 처음 맞는 것
+        let bots = [by_bot(60, BotMark::Failed), by_bot(120, BotMark::Mismatch)];
+        assert_eq!(evidence(row(), None, &bots), [BOT_FAILED]);
+
+        // 결과의 이름, 등급, 제목, 안내는 기록의 것과 같다
+        let from_bot =
+            update_failed_findings(&[row()], &[], None, &bots[..1], &mini(), now()).remove(0);
+        let from_log =
+            update_failed_findings(&[row()], &[], Some(&failed(60)), &[], &mini(), now()).remove(0);
+        assert_eq!(from_bot.severity, Severity::High);
+        assert_eq!(
+            Finding {
+                evidence: from_log.evidence.clone(),
+                ..from_bot
+            },
+            from_log
+        );
+        // 전 버전을 모르면 빼고 적는다. 등록한 이름이 아니면 내지 않는다
+        let bare = BotRecord {
+            from: None,
+            ..by_bot(60, BotMark::Failed)
+        };
+        assert_eq!(
+            evidence(row(), None, std::slice::from_ref(&bare)),
+            [["claude → 2.1.98", "봇이 깔지 못했다고 적었습니다"]]
+        );
+        let other = program("demo-other", Some("2.1.97"), None);
+        assert!(evidence(other, None, &[bare]).is_empty());
+    }
+
+    // 기록 칸을 이번에 읽지 못했으면 기록으로는 새로 내지 않고, 봇이 한 일로는 낸다.
+    #[test]
+    fn a_bot_record_makes_the_finding_when_the_log_was_not_read() {
+        let row = || program("claude", Some("2.1.97"), None);
+        for state in [
+            UpdateLogState::Absent,
+            UpdateLogState::Unread,
+            UpdateLogState::Unknown,
+        ] {
+            // 읽지 못한 칸에 더 늦은 기록이 남아 있어도 보지 않는다
+            let log = UpdateLog {
+                state,
+                ..read_log(vec![rec(
+                    "claude",
+                    "2.1.97",
+                    "2.1.98",
+                    60,
+                    UpdateResult::Failed,
+                )])
+            };
+            assert_eq!(
+                evidence(row(), Some(&log), &[by_bot(3600, BotMark::Mismatch)]),
+                [BOT_MISMATCH],
+                "{state:?}"
+            );
+            assert!(evidence(row(), Some(&log), &[]).is_empty(), "{state:?}");
+        }
+    }
+
+    // 더 늦은 봇의 기록이 확인됐거나, 버전이 정한 버전 이상이 되면 사라진다. 버전을 읽지 못했으면 아직 모르는 것이다.
+    #[test]
+    fn a_confirmed_bot_record_clears_the_failed_finding() {
+        let failed = read_log(vec![rec(
+            "claude",
+            "2.1.97",
+            "2.1.99",
+            3600,
+            UpdateResult::Failed,
+        )]);
+        let at = |version| program("claude", Some(version), None);
+        assert_eq!(evidence(at("2.1.98"), Some(&failed), &[]).len(), 1);
+        for mark in [BotMark::Confirmed, BotMark::Pending] {
+            let bot = [by_bot(60, mark)];
+            assert!(evidence(at("2.1.98"), Some(&failed), &bot).is_empty());
+        }
+        // 봇의 기록 파일을 읽지 못해 지난 표시가 넘어와도 이번 버전으로 다시 본다
+        for mark in [BotMark::Mismatch, BotMark::Failed] {
+            let bot = [by_bot(60, mark)];
+            assert_eq!(evidence(at("2.1.97"), None, &bot).len(), 1, "{mark:?}");
+            for version in ["2.1.98", "2.1.100"] {
+                assert!(evidence(at(version), None, &bot).is_empty(), "{version}");
+            }
+            for status in [ProgramStatus::Unread, ProgramStatus::Absent] {
+                let row = ProgramVersion::new("claude", status);
+                assert!(evidence(row, None, &bot).is_empty(), "{status:?}");
+            }
+        }
+    }
+
+    // 깔지 않기로 한 것과 모르는 낱말은 올려 본 것이 아니라, 그 앞의 것이 마지막이다.
+    #[test]
+    fn a_skipped_record_makes_no_finding() {
+        let row = || program("claude", Some("2.1.97"), None);
+        for mark in [BotMark::Skipped, BotMark::Unknown] {
+            let newest = by_bot(10, mark);
+            assert!(evidence(row(), None, std::slice::from_ref(&newest)).is_empty());
+            let bots = [newest.clone(), by_bot(60, BotMark::Failed)];
+            assert_eq!(evidence(row(), None, &bots), [BOT_FAILED], "{mark:?}");
+            assert_eq!(
+                latest_try("claude", None, &bots, now()),
+                Some(Try::Bot(&bots[1])),
+                "{mark:?}"
+            );
+            let log = read_log(vec![UpdateRecord {
+                code: Some(7),
+                ..rec("claude", "2.1.97", "2.1.98", 60, UpdateResult::Failed)
+            }]);
+            assert_eq!(evidence(row(), Some(&log), &[newest]), [FROM_LOG]);
+        }
+        assert_eq!(latest_try("claude", None, &[], now()), None);
+    }
+
+    // 장비의 시계가 앞서 지금보다 뒤로 적힌 기록은 세지 않는다(목록의 last와 같은 규칙). 지금과 같은 때는 센다.
+    #[test]
+    fn a_record_later_than_now_is_not_the_latest_try() {
+        let row = || program("claude", Some("2.1.97"), None);
+        let failed = |ago| UpdateRecord {
+            code: Some(7),
+            ..rec("claude", "2.1.97", "2.1.98", ago, UpdateResult::Failed)
+        };
+        let done = rec("claude", "2.1.96", "2.1.97", 3600, UpdateResult::Done);
+        // 뒤로 적힌 실패는 건너뛰고 그 앞의 올림이 마지막이다
+        let ahead = read_log(vec![failed(-60), done.clone()]);
+        assert_eq!(
+            latest_try("claude", Some(&ahead), &[], now()),
+            Some(Try::Log(&done))
+        );
+        assert!(evidence(row(), Some(&ahead), &[]).is_empty());
+        // 봇의 것이 있으면 뒤로 적힌 기록이 그것을 가리지 않는다
+        let bots = [by_bot(3600, BotMark::Mismatch)];
+        let ahead = read_log(vec![failed(-60)]);
+        assert_eq!(evidence(row(), Some(&ahead), &bots), [BOT_MISMATCH]);
+        assert_eq!(latest_try("claude", Some(&ahead), &[], now()), None);
+        // 봇의 것도 같은 규칙이다
+        let ahead = [by_bot(-60, BotMark::Failed)];
+        assert_eq!(latest_try("claude", None, &ahead, now()), None);
+        let same = read_log(vec![failed(0)]);
+        assert_eq!(evidence(row(), Some(&same), &[]), [FROM_LOG]);
     }
 
     // 줄에 올릴 수 있는 줄의 칸을 붙인다.

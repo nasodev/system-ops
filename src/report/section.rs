@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::{DeploySection, DeviceReason, DeviceState, ShellPath, UpdateLog};
+use super::{BotRecord, DeploySection, DeviceReason, DeviceState, ShellPath, UpdateLog};
 use crate::collect::device::ProgramVersion;
 
 // 보고서의 장비 구역입니다. 장비마다 하나이고 그 장비의 구분인 보고서(회사 local.json, 개인 personal.json)에만 들어갑니다.
@@ -24,6 +24,10 @@ pub struct DeviceSection {
     pub shell_path: Option<ShellPath>,
     // 마지막으로 읽었을 때의 프로그램 줄입니다. 설정 순서입니다.
     pub programs: Vec<ProgramVersion>,
+    // 봇이 자기 명령으로 한 일과, 점검이 읽은 버전과 견준 표시입니다. 새 것부터 30개까지이고, 하나도 없으면 칸째 적지 않습니다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub bot_log: Option<Vec<BotRecord>>,
     // 그 서버에 떠 있는 것입니다. 읽으려 해 본 적이 없거나 떠 있는 것을 읽지 않는 장비면 칸째 적지 않습니다.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -35,7 +39,7 @@ pub struct DeviceSection {
 }
 
 impl DeviceSection {
-    // 읽은 장비의 구역입니다. state는 read, reason은 null, 두 시각은 at이고 deploy와 update_log는 비웁니다.
+    // 읽은 장비의 구역입니다. state는 read, reason은 null, 두 시각은 at이고 deploy와 update_log, bot_log는 비웁니다.
     pub fn read(
         name: &str,
         at: DateTime<Utc>,
@@ -52,11 +56,13 @@ impl DeviceSection {
             programs,
             deploy: None,
             update_log: None,
+            bot_log: None,
         }
     }
 
     // 닿지 못했거나(unreachable) 닿았지만 읽지 못한(unread) 장비의 구역입니다. 읽으려 해 본 때만 at이고
-    // 읽은 때·PATH·줄·deploy·update_log는 비웁니다. 그 장비의 지난 것은 보고서를 합칠 때 지난 구역에서 가져옵니다.
+    // 읽은 때·PATH·줄·deploy·update_log·bot_log는 비웁니다. 그 장비의 지난 것은 보고서를 합칠 때 지난 구역에서 가져옵니다.
+    // (bot_log는 장비가 아니라 이 설치의 파일에서 오므로, 읽지 못한 장비의 것도 점검이 채웁니다)
     pub fn not_read(
         name: &str,
         at: DateTime<Utc>,
@@ -73,6 +79,7 @@ impl DeviceSection {
             programs: Vec::new(),
             deploy: None,
             update_log: None,
+            bot_log: None,
         }
     }
 }

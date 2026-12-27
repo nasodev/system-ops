@@ -4,6 +4,9 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::agent::did::DidResult;
+use crate::agent::init::Role;
+use crate::agent::orders::Why;
 use crate::config::ItemKind;
 use crate::model::{DeviceKind, ProjectKind, Scope};
 use crate::report::ReportFile;
@@ -67,6 +70,14 @@ pub enum Commands {
         /// 장비 이름. 없으면 직접 시킨 꼴은 이 장비, --allowed는 이 장비와 읽을 수 있는 다른 장비 모두. 읽을 수 없는 장비의 올려도 됨 항목은 접속하지 않고 올리지 않음 줄로 알립니다
         #[arg(long)]
         device: Option<String>,
+        /// 이 버전을 올립니다 (3일이 지나지 않았어도 기다리지 않습니다)
+        #[arg(
+            long,
+            value_name = "버전",
+            requires = "kind",
+            conflicts_with = "allowed"
+        )]
+        to: Option<String>,
         /// 읽고 고르기까지만 하고 무엇을 올릴지 찍습니다. 장비에 쓰는 글을 보내지 않습니다
         #[arg(long)]
         dry_run: bool,
@@ -302,7 +313,7 @@ pub enum ItemCmd {
         /// 프로그램의 최신을 읽는 곳을 지웁니다 (이름으로 정해진 곳에서 읽고, 그런 곳이 없으면 깔린 버전만 보입니다)
         #[arg(long)]
         no_source: bool,
-        /// 프로그램의 의견을 정합니다: allow(올려도 됨)나 notify(알리기만). allow는 무엇에 주는지 찍고 y나 --yes를 받아야 저장합니다
+        /// 프로그램의 의견을 정합니다: allow(올려도 됨)나 notify(봇에게 맡김). allow는 무엇에 주는지 찍고 y나 --yes를 받아야 저장합니다. never(손대지 않음)는 묻지 않고 저장하고, 어떤 꼴의 update도 그 항목을 올리지 않습니다
         #[arg(long, value_enum)]
         update: Option<UpdateArg>,
         /// --update allow가 묻지 않고 저장하게 합니다 (값은 그대로 찍습니다)
@@ -356,7 +367,7 @@ pub enum ItemAddCmd {
         /// 항목이 있는 장비입니다 (적지 않으면 이 장비)
         #[arg(long)]
         device: Option<String>,
-        /// 의견을 정합니다: allow(올려도 됨)나 notify(알리기만). allow는 무엇에 주는지 찍고 y나 --yes를 받아야 저장합니다
+        /// 의견을 정합니다: allow(올려도 됨)나 notify(봇에게 맡김). allow는 무엇에 주는지 찍고 y나 --yes를 받아야 저장합니다. never(손대지 않음)는 묻지 않고 저장하고, 어떤 꼴의 update도 그 항목을 올리지 않습니다
         #[arg(long, value_enum)]
         update: Option<UpdateArg>,
         /// --update allow가 묻지 않고 저장하게 합니다 (값은 그대로 찍습니다)
@@ -436,15 +447,23 @@ pub enum IdentityCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum AgentCmd {
-    /// Claude Code의 PreToolUse 훅이 부릅니다: 표준 입력의 도구 호출 하나를 보고 허용이나 거절을 찍습니다
+    /// 조회 봇의 Claude Code가 부르는 훅입니다: 표준 입력의 도구 호출 하나를 보고 허용(0)이나 거절(2)을 찍습니다
+    #[command(hide = true, disable_help_flag = true)]
     Guard,
-    /// 봇 폴더에 Claude Code의 훅 설정을 씁니다: agent init <봇 폴더>
+    /// 봇 폴더에 그 봇의 Claude Code 설정을 씁니다 (다른 설정이 있으면 거절합니다)
     Init {
+        /// watch(조회 봇: 정한 명령과 웹 읽기만 지나가는 훅), work(처리 봇: 웹 도구를 막음)
+        #[arg(long, value_enum)]
+        role: Option<RoleArg>,
         /// 봇이 도는 폴더. 이미 있어야 합니다
         bot: PathBuf,
     },
     /// 에이전트에게 줄 지침 글을 찍습니다
-    Prompt,
+    Prompt {
+        /// watch(조회 봇의 글), work(처리 봇의 글)
+        #[arg(long, value_enum)]
+        role: Option<RoleArg>,
+    },
     /// 점검을 돌리고 에이전트가 읽을 목록을 저장합니다. 종료 코드로 깨울지를 알립니다 (0 깨움, 10·11 건너뜀)
     Wake,
     /// 저장된 목록을 찍습니다 (네트워크와 ssh를 쓰지 않습니다)
@@ -455,6 +474,43 @@ pub enum AgentCmd {
     },
     /// agent list --json 이 내준 알림을 알렸음으로 적습니다
     Told,
+    /// 에이전트가 자기 명령으로 한 일을 받아 적습니다 (등록한 프로그램만. 다음 점검이 읽은 버전과 견줍니다)
+    Did {
+        kind: ItemKindArg,
+        name: String,
+        /// 항목이 있는 장비입니다
+        #[arg(long)]
+        device: String,
+        /// 깔기 전의 버전 (적지 않으면 지난 점검이 읽은 버전)
+        #[arg(long, value_name = "버전")]
+        from: Option<String>,
+        /// 깔았거나 깔려던 버전
+        #[arg(long, value_name = "버전")]
+        to: String,
+        /// ok(깔았음), failed(깔지 못함), skipped(깔지 않기로 함)
+        #[arg(long, value_enum)]
+        result: DidArg,
+    },
+    /// 조회 봇이 정한 버전을 처리 봇에게 넘깁니다 (등록한 프로그램만. 설정과 저장된 목록으로 검사하고 깔지는 않습니다)
+    Order {
+        kind: ItemKindArg,
+        name: String,
+        /// 항목이 있는 장비입니다
+        #[arg(long)]
+        device: String,
+        /// 깔 버전 (숫자와 점만)
+        #[arg(long, value_name = "버전")]
+        to: String,
+        /// settled(나온 지 72시간이 지남), urgent(급함)
+        #[arg(long, value_enum)]
+        why: WhyArg,
+    },
+    /// 처리 봇이 깔 것(넘겨져 기다리는 것)만 찍습니다. 네트워크와 ssh를 쓰지 않습니다 (종료 코드 0 있음, 10 없음, 1 읽지 못함)
+    Orders {
+        /// 에이전트가 읽는 JSON 한 줄로 찍습니다
+        #[arg(long)]
+        json: bool,
+    },
     /// 개인 프로젝트의 고칠 것 목록을 찍습니다 (뒤 단계의 봇이 읽습니다)
     Fixes {
         /// 뒤 단계의 봇이 읽는 JSON 한 줄로 찍습니다
@@ -508,11 +564,62 @@ impl From<ItemKindArg> for ItemKind {
     }
 }
 
-// 프로그램 항목의 의견입니다. allow는 올려도 됨, notify는 알리기만입니다.
+// 프로그램 항목의 의견입니다. allow는 올려도 됨, notify는 봇에게 맡김, never는 손대지 않음입니다.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum UpdateArg {
     Allow,
     Notify,
+    Never,
+}
+
+// 에이전트가 자기 명령으로 한 일의 끝입니다.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum DidArg {
+    Ok,
+    Failed,
+    Skipped,
+}
+
+impl From<DidArg> for DidResult {
+    fn from(arg: DidArg) -> DidResult {
+        match arg {
+            DidArg::Ok => DidResult::Ok,
+            DidArg::Failed => DidResult::Failed,
+            DidArg::Skipped => DidResult::Skipped,
+        }
+    }
+}
+
+// 봇의 역할입니다. watch는 조회 봇, work는 처리 봇입니다.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum RoleArg {
+    Watch,
+    Work,
+}
+
+impl From<RoleArg> for Role {
+    fn from(arg: RoleArg) -> Role {
+        match arg {
+            RoleArg::Watch => Role::Watch,
+            RoleArg::Work => Role::Work,
+        }
+    }
+}
+
+// 처리 봇에게 넘기는 까닭의 낱말입니다.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum WhyArg {
+    Settled,
+    Urgent,
+}
+
+impl From<WhyArg> for Why {
+    fn from(arg: WhyArg) -> Why {
+        match arg {
+            WhyArg::Settled => Why::Settled,
+            WhyArg::Urgent => Why::Urgent,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -581,6 +688,232 @@ impl From<ReportFileArg> for ReportFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_never_parses_on_add_and_edit() {
+        let parse =
+            |args: &[&str]| Cli::try_parse_from([&["system-ops", "item"][..], args].concat());
+        for (yes, tail) in [
+            (false, &["--update", "never"][..]),
+            (true, &["--update", "never", "--yes"]),
+        ] {
+            let add = parse(&[&["add", "program", "demo-cli"], tail].concat()).unwrap();
+            let Commands::Item(ItemCmd::Add(ItemAddCmd::Program {
+                update, yes: got, ..
+            })) = add.command
+            else {
+                panic!("add")
+            };
+            assert!(matches!(update, Some(UpdateArg::Never)) && got == yes);
+            let edit = parse(&[&["edit", "program", "demo-cli"], tail].concat()).unwrap();
+            let Commands::Item(ItemCmd::Edit {
+                update, yes: got, ..
+            }) = edit.command
+            else {
+                panic!("edit")
+            };
+            assert!(matches!(update, Some(UpdateArg::Never)) && got == yes);
+        }
+    }
+
+    // --to는 항목을 하나 적은 꼴에서만 받는다. --allowed와 함께거나 항목이 없으면 인자 오류(종료 코드 2)다.
+    #[test]
+    fn to_needs_one_item_and_refuses_allowed() {
+        let parse =
+            |args: &[&str]| Cli::try_parse_from([&["system-ops", "update"][..], args].concat());
+        for args in [
+            &["--allowed", "--to", "1.2.3"][..],
+            &["--to", "1.2.3"],
+            &["program", "--to", "1.2.3"],
+            &["program", "demo-cli", "--allowed", "--to", "1.2.3"],
+            &["program", "demo-cli", "--to"],
+        ] {
+            assert_eq!(parse(args).unwrap_err().exit_code(), 2, "{args:?}");
+        }
+        let Commands::Update {
+            name,
+            allowed,
+            dry_run,
+            to,
+            ..
+        } = parse(&["program", "demo-cli", "--to", "1.2.3", "--dry-run"])
+            .unwrap()
+            .command
+        else {
+            panic!("update")
+        };
+        assert_eq!(
+            (name.as_deref(), allowed, dry_run, to.as_deref()),
+            (Some("demo-cli"), false, true, Some("1.2.3"))
+        );
+        let Commands::Update { to, .. } = parse(&["program", "demo-cli"]).unwrap().command else {
+            panic!("update")
+        };
+        assert_eq!(to, None);
+    }
+
+    // 훅이 부르는 agent guard는 읽히지만 도움말에 없다. agent init은 도움말에 있고, 역할이 없는 것은 코드가 본다.
+    #[test]
+    fn agent_guard_is_hidden_and_init_takes_a_role() {
+        let parse =
+            |args: &[&str]| Cli::try_parse_from([&["system-ops", "agent"][..], args].concat());
+        assert!(matches!(
+            parse(&["guard"]).unwrap().command,
+            Commands::Agent(AgentCmd::Guard)
+        ));
+        // 도움말 옵션도 받지 않는다: 훅에 무엇을 붙여 두었든 0으로 끝나지 않는다
+        for args in [&["guard", "--help"][..], &["guard", "-h"]] {
+            assert_eq!(parse(args).unwrap_err().exit_code(), 2, "{args:?}");
+        }
+        let folder = "/opt/demo-home/bot";
+        for (args, want) in [
+            (&["init", "--role", "watch", folder][..], Some(Role::Watch)),
+            (&["init", folder, "--role", "work"], Some(Role::Work)),
+            (&["init", folder], None),
+        ] {
+            let Commands::Agent(AgentCmd::Init { role, bot }) = parse(args).unwrap().command else {
+                panic!("agent init")
+            };
+            assert_eq!(
+                (role.map(Role::from), bot.to_str()),
+                (want, Some(folder)),
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["init"][..],
+            &["init", "--role", "watch"],
+            &["init", "--role", "other", folder],
+            &["init", "--role", folder],
+        ] {
+            assert_eq!(parse(args).unwrap_err().exit_code(), 2, "{args:?}");
+        }
+        let help = parse(&["--help"]).unwrap_err().to_string();
+        let first: Vec<&str> = help
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert!(first.contains(&"prompt"), "{help}");
+        assert!(
+            !first.contains(&"guard") && first.contains(&"init"),
+            "{help}"
+        );
+    }
+
+    // agent did는 장비와 버전과 결과의 낱말을 꼭 받고, 까닭 같은 다른 글을 받는 자리가 없다.
+    #[test]
+    fn agent_did_needs_a_device_a_version_and_one_of_three_words() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from([&["system-ops", "agent", "did"][..], args].concat())
+        };
+        let item = ["program", "demo-cli"];
+        let device = ["--device", "demo-mini"];
+        let to = ["--to", "1.2.4"];
+        let ok = ["--result", "ok"];
+        let from = ["--from", "1.2.3"];
+        for args in [
+            [&item[..], &to, &ok].concat(),
+            [&item[..], &device, &ok].concat(),
+            [&item[..], &device, &to].concat(),
+            [&device[..], &to, &ok].concat(),
+            [&["program"][..], &device, &to, &ok].concat(),
+            [&item[..], &device, &to, &["--result", "unknown"]].concat(),
+            [&item[..], &device, &to, &["--result", "done"]].concat(),
+            [&item[..], &device, &to, &ok, &["--reason", "demo"]].concat(),
+            [&item[..], &device, &to, &ok, &["demo"]].concat(),
+        ] {
+            assert_eq!(parse(&args).unwrap_err().exit_code(), 2, "{args:?}");
+        }
+        for (word, want) in [
+            ("ok", DidResult::Ok),
+            ("failed", DidResult::Failed),
+            ("skipped", DidResult::Skipped),
+        ] {
+            for given in [None, Some("1.2.3")] {
+                let mut args = [&item[..], &device, &to, &["--result", word]].concat();
+                if given.is_some() {
+                    args.extend(from);
+                }
+                let Commands::Agent(AgentCmd::Did {
+                    kind,
+                    name,
+                    device,
+                    from,
+                    to,
+                    result,
+                }) = parse(&args).unwrap().command
+                else {
+                    panic!("did")
+                };
+                assert_eq!(
+                    (
+                        ItemKind::from(kind),
+                        name.as_str(),
+                        device.as_str(),
+                        from.as_deref(),
+                        to.as_str(),
+                        DidResult::from(result)
+                    ),
+                    (
+                        ItemKind::Program,
+                        "demo-cli",
+                        "demo-mini",
+                        given,
+                        "1.2.4",
+                        want
+                    )
+                );
+            }
+        }
+    }
+
+    // agent order는 장비와 버전과 까닭의 낱말을 꼭 받고, 자유로운 글을 받는 자리가 없다.
+    #[test]
+    fn agent_order_needs_a_device_a_version_and_one_of_two_words() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from([&["system-ops", "agent", "order"][..], args].concat())
+        };
+        let item = ["program", "demo-cli"];
+        let device = ["--device", "demo-mini"];
+        let to = ["--to", "1.2.4"];
+        let why = ["--why", "urgent"];
+        for args in [
+            [&item[..], &to, &why].concat(),
+            [&item[..], &device, &why].concat(),
+            [&item[..], &device, &to].concat(),
+            [&device[..], &to, &why].concat(),
+            [&["program"][..], &device, &to, &why].concat(),
+            [&item[..], &device, &to, &["--why", "now"]].concat(),
+            [&item[..], &device, &to, &["--why", "unknown"]].concat(),
+            [&item[..], &device, &to, &why, &["--reason", "demo"]].concat(),
+            [&item[..], &device, &to, &why, &["demo"]].concat(),
+        ] {
+            assert_eq!(parse(&args).unwrap_err().exit_code(), 2, "{args:?}");
+        }
+        for (word, want) in [("settled", Why::Settled), ("urgent", Why::Urgent)] {
+            let args = [&item[..], &device, &to, &["--why", word]].concat();
+            let Commands::Agent(AgentCmd::Order {
+                kind,
+                name,
+                device,
+                to,
+                why,
+            }) = parse(&args).unwrap().command
+            else {
+                panic!("order")
+            };
+            assert_eq!(
+                (
+                    ItemKind::from(kind),
+                    name.as_str(),
+                    device.as_str(),
+                    to.as_str(),
+                    Why::from(why)
+                ),
+                (ItemKind::Program, "demo-cli", "demo-mini", "1.2.4", want)
+            );
+        }
+    }
 
     // project add·edit의 --key와 edit의 --no-key가 읽히고, edit에 둘을 함께 주면 clap이 거절한다(종료 코드 2).
     #[test]

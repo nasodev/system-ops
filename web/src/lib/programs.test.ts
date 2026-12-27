@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  botRecord,
   deploySection,
   deviceSection,
   deviceView,
@@ -13,6 +14,8 @@ import {
 } from "../test/fixtures";
 import type {
   AheadOf,
+  BotMark,
+  BotRecord,
   DeploySection,
   DeployState,
   DeviceSection,
@@ -20,6 +23,7 @@ import type {
   InstallKind,
   ItemView,
   NoUpdateReason,
+  OrderWhy,
   ProgramVersion,
   ProgramVuln,
   ProjectView,
@@ -38,6 +42,7 @@ import {
   installText,
   lastUpdateLine,
   opinionLine,
+  orderLine,
   programNote,
   programRemark,
   programRows,
@@ -186,6 +191,7 @@ describe("programs", () => {
       vuln: null,
       vulnMissed: false,
       opinionLine: null,
+      orderLine: null,
       lastUpdate: null,
       lastUpdateDimmed: false,
       guidePlace: null,
@@ -481,6 +487,8 @@ describe("update column", () => {
   const ALLOW = itemView({ name: "claude", device: "demo-mini", update: "allow" });
   const AT = new Date(2026, 11, 16, 21, 40).toISOString();
   const WHEN = "12월 16일 21:40";
+  // 이 묶음의 기록보다 뒤입니다. 마지막 올리기는 화면을 보는 때보다 뒤로 적힌 것을 세지 않습니다.
+  const NOW = new Date(2026, 11, 17, 12, 0);
   // 회사 보고서(local.json)에 구역과 결과를 담습니다. MINI는 회사 장비입니다.
   const reportsOf = (devices: DeviceSection[], findings: Finding[] = []): ReportsResponse => ({
     personal: null,
@@ -498,12 +506,46 @@ describe("update column", () => {
   const withLog = (records: UpdateRecord[]) =>
     deviceSection({ name: "demo-mini", updateLog: updateLog({ records }) });
 
-  it("opinionLine says 알리기만 or 올려도 됨 and adds a reason only to 올려도 됨", () => {
+  it("orderLine says what waits for the worker bot, why and since when", () => {
+    const at = new Date(2027, 0, 5, 7, 10).toISOString();
+    const waiting = (why: OrderWhy) =>
+      itemView({ name: "claude", device: "demo-mini", order: { to: "1.2.4", why, at } });
+    expect(orderLine(waiting("urgent"))).toBe("처리 봇에게 넘김: 1.2.4 · 급함 · 1월 5일 07:10");
+    expect(orderLine(waiting("settled"))).toBe(
+      "처리 봇에게 넘김: 1.2.4 · 3일이 지남 · 1월 5일 07:10",
+    );
+    // 이 화면이 모르는 낱말이면 그 마디를 뺍니다. 물려받은 열쇠도 낱말이 아닙니다.
+    for (const why of ["later", "constructor"]) {
+      expect(orderLine(waiting(why as OrderWhy))).toBe("처리 봇에게 넘김: 1.2.4 · 1월 5일 07:10");
+    }
+    expect(orderLine(itemView({ name: "claude", device: "demo-mini" }))).toBeNull();
+    expect(orderLine(undefined)).toBeNull();
+    // 표의 줄은 그 장비의 같은 이름 항목의 것을 싣습니다.
+    const reports: ReportsResponse = {
+      personal: null,
+      local: report("local", {
+        devices: [deviceSection({ name: "demo-mini", programs: [program({ name: "claude" })] })],
+      }),
+      errors: [],
+    };
+    expect(programRows(reports, MINI, [waiting("urgent")], NOW)?.[0]?.orderLine).toBe(
+      "처리 봇에게 넘김: 1.2.4 · 급함 · 1월 5일 07:10",
+    );
+  });
+
+  it("opinionLine says who installs it and adds a reason only to 올려도 됨", () => {
     const ok = program({ name: "claude", updatable: { ok: true } });
     const brew = program({ name: "claude", updatable: { ok: false, why: "method" } });
     expect(opinionLine(undefined, ok)).toBeNull();
-    expect(opinionLine(itemView({ name: "claude", device: "demo-mini" }), brew)).toBe("알리기만");
-    expect(opinionLine({ ...ALLOW, update: "notify" }, brew)).toBe("알리기만");
+    expect(opinionLine(itemView({ name: "claude", device: "demo-mini" }), brew)).toBe(
+      "봇에게 맡김",
+    );
+    expect(opinionLine({ ...ALLOW, update: "notify" }, brew)).toBe("봇에게 맡김");
+    // 봇이 깔지 않는 장비(회사 서버, 별칭 없음)의 것은 알리기만이고, 여기에도 까닭은 붙지 않습니다.
+    expect(opinionLine({ ...ALLOW, update: "notify", tellOnly: true }, brew)).toBe("알리기만");
+    expect(opinionLine({ ...ALLOW, update: undefined, tellOnly: true }, brew)).toBe("알리기만");
+    expect(opinionLine({ ...ALLOW, update: "never" }, brew)).toBe("손대지 않음");
+    expect(opinionLine({ ...ALLOW, update: "never", tellOnly: true }, ok)).toBe("손대지 않음");
     expect(opinionLine(ALLOW, ok)).toBe("올려도 됨");
     // 읽지 못해 칸이 없는 줄은 까닭 없이 올려도 됨입니다.
     expect(opinionLine(ALLOW, program({ name: "claude" }))).toBe("올려도 됨");
@@ -547,7 +589,7 @@ describe("update column", () => {
       result: "failed",
       code: 1,
     });
-    expect(lastUpdateLine(withLog([updateRecord({ at: AT }), older]), "claude")).toBe(
+    expect(lastUpdateLine(withLog([updateRecord({ at: AT }), older]), "claude", NOW)).toBe(
       `${WHEN}   2.1.97 → 2.1.98   올림`,
     );
     const words: [string, string][] = [
@@ -559,23 +601,93 @@ describe("update column", () => {
     ];
     for (const [word, label] of words) {
       const section = withLog([updateRecord({ at: AT, result: word as UpdateResult })]);
-      expect(lastUpdateLine(section, "claude"), word).toBe(`${WHEN}   2.1.97 → 2.1.98   ${label}`);
+      expect(lastUpdateLine(section, "claude", NOW), word).toBe(
+        `${WHEN}   2.1.97 → 2.1.98   ${label}`,
+      );
     }
-    expect(lastUpdateLine(withLog([updateRecord({ name: "codex" })]), "claude")).toBeNull();
+    expect(lastUpdateLine(withLog([updateRecord({ name: "codex" })]), "claude", NOW)).toBeNull();
     // 이름은 글자 그대로 견줍니다(결정 17).
-    expect(lastUpdateLine(withLog([updateRecord()]), "Claude")).toBeNull();
-    expect(lastUpdateLine(withLog([updateRecord()]), "claude ")).toBeNull();
-    expect(lastUpdateLine(deviceSection({ name: "demo-mini" }), "claude")).toBeNull();
-    expect(lastUpdateLine(null, "claude")).toBeNull();
+    expect(lastUpdateLine(withLog([updateRecord()]), "Claude", NOW)).toBeNull();
+    expect(lastUpdateLine(withLog([updateRecord()]), "claude ", NOW)).toBeNull();
+    expect(lastUpdateLine(deviceSection({ name: "demo-mini" }), "claude", NOW)).toBeNull();
+    expect(lastUpdateLine(null, "claude", NOW)).toBeNull();
   });
 
   it("lastUpdateLine skips a record of a kind this screen does not know", () => {
     const future = updateRecord({ at: AT, kind: "unknown", result: "done" });
     const known = updateRecord({ at: AT, result: "failed", code: 1, after: undefined });
-    expect(lastUpdateLine(withLog([future, known]), "claude")).toBe(
+    expect(lastUpdateLine(withLog([future, known]), "claude", NOW)).toBe(
       `${WHEN}   2.1.97 → 2.1.98   실패`,
     );
-    expect(lastUpdateLine(withLog([future]), "claude")).toBeNull();
+    expect(lastUpdateLine(withLog([future]), "claude", NOW)).toBeNull();
+  });
+
+  it("lastUpdateLine takes the later of the update log and what the bot did itself", () => {
+    const EARLIER = new Date(2026, 11, 10, 9, 0).toISOString();
+    const byBot = (overrides: Partial<BotRecord> = {}) =>
+      botRecord({ at: AT, name: "claude", from: "2.1.98", to: "2.1.100", ...overrides });
+    const lineOf = (records: UpdateRecord[] | null, botLog: BotRecord[]) =>
+      lastUpdateLine(
+        deviceSection({
+          name: "demo-mini",
+          botLog,
+          ...(records === null ? {} : { updateLog: updateLog({ records }) }),
+        }),
+        "claude",
+        NOW,
+      );
+    const botLine = `${WHEN}   2.1.98 → 2.1.100   올림`;
+    const logLine = `${WHEN}   2.1.97 → 2.1.98   올림`;
+    expect(lineOf([updateRecord({ at: EARLIER })], [byBot()])).toBe(botLine);
+    expect(lineOf([updateRecord({ at: AT })], [byBot({ at: EARLIER })])).toBe(logLine);
+    // 같은 때면 봇의 것입니다.
+    expect(lineOf([updateRecord({ at: AT })], [byBot()])).toBe(botLine);
+    // 기록 칸이 없어도 봇의 것은 보입니다. 앞의 버전을 모르면 —입니다.
+    expect(lineOf(null, [byBot({ from: undefined, mark: "mismatch" })])).toBe(
+      `${WHEN}   — → 2.1.100   실패 · 깔리지 않음`,
+    );
+    // 하지 않음은 한 일이 아니라 건너뛰고, 그 뒤의 것을 봅니다.
+    const skipped = byBot({ result: "skipped", mark: "skipped" });
+    expect(lineOf([updateRecord({ at: EARLIER })], [skipped])).toBe(
+      "12월 10일 09:00   2.1.97 → 2.1.98   올림",
+    );
+    expect(lineOf(null, [skipped, byBot({ at: EARLIER, result: "failed", mark: "failed" })])).toBe(
+      "12월 10일 09:00   2.1.98 → 2.1.100   실패",
+    );
+    expect(lineOf(null, [skipped])).toBeNull();
+    // 다른 이름의 것은 보지 않습니다.
+    expect(lineOf(null, [byBot({ name: "codex" })])).toBeNull();
+  });
+
+  it("lastUpdateLine skips a bot record whose mark is unknown", () => {
+    const strange = botRecord({ at: AT, name: "claude", result: "unknown", mark: "unknown" });
+    const known = botRecord({
+      at: new Date(2026, 11, 10, 9, 0).toISOString(),
+      name: "claude",
+      mark: "failed",
+    });
+    const both = deviceSection({ botLog: [strange, known] });
+    expect(lastUpdateLine(both, "claude", NOW)).toBe("12월 10일 09:00   1.2.3 → 1.3.0   실패");
+    const only = deviceSection({ botLog: [strange] });
+    expect(lastUpdateLine(only, "claude", NOW)).toBeNull();
+    // 업데이트 기록의 표에는 그대로 보입니다.
+    expect(updateLogLook(only)?.rows.map((row) => row.result)).toEqual(["알 수 없음"]);
+  });
+
+  it("lastUpdateLine does not count a record written later than now", () => {
+    const later = new Date(NOW.getTime() + 60_000).toISOString();
+    const bot = botRecord({ at: AT, name: "claude", mark: "mismatch" });
+    const botLine = `${WHEN}   1.2.3 → 1.3.0   실패 · 깔리지 않음`;
+    // 장비의 시계가 앞서 앞날로 적힌 올림이 봇의 실패를 가리지 않습니다.
+    const section = deviceSection({
+      updateLog: updateLog({ records: [updateRecord({ at: later })] }),
+      botLog: [bot],
+    });
+    expect(lastUpdateLine(section, "claude", NOW)).toBe(botLine);
+    // 봇의 것도 같은 규칙이고, 때가 지금과 같은 것은 셉니다.
+    const ahead = deviceSection({ botLog: [{ ...bot, at: later, mark: "confirmed" }, bot] });
+    expect(lastUpdateLine(ahead, "claude", NOW)).toBe(botLine);
+    expect(lastUpdateLine(ahead, "claude", new Date(later))).toMatch(/올림$/);
   });
 
   it("programRows dims the last-result line only when the log of a read section is a past one", () => {
@@ -594,6 +706,14 @@ describe("update column", () => {
       ["claude", line, true],
       ["codex", null, false],
     ]);
+    // 그 줄이 봇의 것이어도 흐리게 그립니다. 읽지 못한 기록에 더 늦은 것이 있을 수 있습니다.
+    const botLog = [botRecord({ at: AT, name: "codex" })];
+    expect(rowsOf(deviceSection({ name: "demo-mini", programs, updateLog: past, botLog }))).toEqual(
+      [
+        ["claude", line, true],
+        ["codex", `${WHEN}   1.2.3 → 1.3.0   올림`, true],
+      ],
+    );
     // 이번에 읽은 기록 칸은 흐리지 않습니다.
     const read = updateLog({ state: "read", records });
     expect(rowsOf(deviceSection({ name: "demo-mini", programs, updateLog: read }))).toEqual([
@@ -672,7 +792,7 @@ describe("update column", () => {
       rows.map((r) => [r.name, r.opinionLine, r.lastUpdate, r.suggestion, r.guidePlace]),
     ).toEqual([
       ["claude", "올려도 됨", `${WHEN}   2.1.97 → 2.1.98   올림`, CMD, "system-ops를 켠 장비에서"],
-      ["codex", "알리기만", null, null, null],
+      ["codex", "봇에게 맡김", null, null, null],
       ["gh", null, null, null, null],
     ]);
   });
@@ -796,6 +916,122 @@ describe("update log", () => {
     const look = updateLogLook(deviceSection({ updateLog: updateLog({ records: routes }) }));
     expect(look?.rows.map((r) => r.route)).toEqual(["직접", "의견대로", "화면", "—", "—"]);
   });
+
+  it("mixes what the bot did itself into the update log, newest first", () => {
+    const look = updateLogLook(
+      deviceSection({
+        updateLog: updateLog({
+          records: [updateRecord({ at: "2026-12-16T12:40:00Z", name: "claude" })],
+        }),
+        botLog: [
+          {
+            at: "2026-12-17T07:10:00Z",
+            name: "demo-cli",
+            from: "1.2.3",
+            to: "1.3.0",
+            result: "ok",
+            mark: "mismatch",
+          },
+        ],
+      }),
+    );
+    expect(look?.rows.map((row) => [row.name, row.route, row.result])).toEqual([
+      ["demo-cli", "봇이 직접", "실패 · 깔리지 않음"],
+      ["claude", "의견대로", "올림"],
+    ]);
+  });
+
+  it("puts the bot's record first at the same time and keeps the order of each list", () => {
+    const at = (day: number) => `2026-12-${day}T01:00:00Z`;
+    const look = updateLogLook(
+      deviceSection({
+        updateLog: updateLog({
+          records: [
+            updateRecord({ at: at(17), name: "log-17" }),
+            updateRecord({ at: at(15), name: "log-15" }),
+          ],
+        }),
+        // 나노초까지 적힌 때도 글자가 아니라 때로 견줍니다.
+        botLog: [
+          botRecord({ at: "2026-12-17T01:00:00.000000000Z", name: "bot-17" }),
+          botRecord({ at: at(16), name: "bot-16" }),
+          botRecord({ at: at(14), name: "bot-14" }),
+        ],
+      }),
+    );
+    expect(look?.rows.map((row) => row.name)).toEqual([
+      "bot-17",
+      "log-17",
+      "bot-16",
+      "log-15",
+      "bot-14",
+    ]);
+    // 줄의 열쇠는 겹치지 않습니다.
+    expect(new Set(look?.rows.map((row) => row.key)).size).toBe(5);
+  });
+
+  it("each mark of the bot has its text and an unknown one is never shown as 올림", () => {
+    const marks: [string, string][] = [
+      ["confirmed", "올림"],
+      ["mismatch", "실패 · 깔리지 않음"],
+      ["failed", "실패"],
+      ["pending", "확인 전"],
+      ["skipped", "하지 않음"],
+      ["unknown", "알 수 없음"],
+      ["brand-new", "알 수 없음"],
+      ["constructor", "알 수 없음"],
+    ];
+    const botLog = marks.map(([mark]) => botRecord({ mark: mark as BotMark }));
+    const look = updateLogLook(deviceSection({ botLog }));
+    expect(look?.rows.map((row) => row.result)).toEqual(marks.map(([, text]) => text));
+    expect(look?.rows.map((row) => row.route)).toEqual(marks.map(() => "봇이 직접"));
+  });
+
+  it("shows the table of a section that has only what the bot did", () => {
+    const at = new Date(2026, 11, 17, 7, 10).toISOString();
+    const botLog = [botRecord({ at }), botRecord({ at, from: undefined })];
+    const look = updateLogLook(deviceSection({ botLog }));
+    expect(look).toMatchObject({ readText: null, note: null, dimmed: false });
+    expect(look?.rows.map((row) => [row.at, row.versions])).toEqual([
+      ["12월 17일 07:10", "1.2.3 → 1.3.0"],
+      ["12월 17일 07:10", "— → 1.3.0"],
+    ]);
+    expect(updateLogLook(deviceSection({ state: "unreachable", botLog }))?.dimmed).toBe(true);
+    // 둘 다 없으면 묶음을 그리지 않습니다.
+    expect(updateLogLook(deviceSection({ botLog: [] }))).toBeNull();
+  });
+
+  it("does not say there is nothing when the bot did something", () => {
+    const botLog = [botRecord()];
+    for (const state of ["absent", "read"] as const) {
+      const look = updateLogLook(deviceSection({ updateLog: updateLog({ state }), botLog }));
+      expect(look, state).toMatchObject({ note: null, dimmed: false });
+      expect(look?.rows, state).toHaveLength(1);
+    }
+    // 기록을 읽지 못했다는 글과 흐림은 봇의 것이 있어도 그대로입니다.
+    const unread = updateLog({ state: "unread" });
+    expect(updateLogLook(deviceSection({ updateLog: unread, botLog }))).toMatchObject({
+      note: UPDATES_UNREAD_MESSAGE,
+      dimmed: true,
+    });
+  });
+
+  it("cuts the mixed list to ten", () => {
+    const hour = (n: number) => new Date(2026, 11, 16, n, 0).toISOString();
+    // 봇의 것은 홀수 시, 기록은 짝수 시이고 저마다 여덟입니다(새 것부터).
+    const hours = [7, 6, 5, 4, 3, 2, 1, 0];
+    const look = updateLogLook(
+      deviceSection({
+        updateLog: updateLog({
+          records: hours.map((n) => updateRecord({ at: hour(n * 2), name: `h${n * 2}` })),
+        }),
+        botLog: hours.map((n) => botRecord({ at: hour(n * 2 + 1), name: `h${n * 2 + 1}` })),
+      }),
+    );
+    expect(look?.rows.map((row) => row.name)).toEqual(
+      [15, 14, 13, 12, 11, 10, 9, 8, 7, 6].map((n) => `h${n}`),
+    );
+  });
 });
 
 describe("update button condition", () => {
@@ -841,6 +1077,7 @@ describe("update button condition", () => {
     // 1: 의견이 올려도 됨
     expect(updateOf(claude(), [found("outdated")], [{ ...ALLOW, update: "notify" }])).toBeNull();
     expect(updateOf(claude(), [found("outdated")], [{ ...ALLOW, update: undefined }])).toBeNull();
+    expect(updateOf(claude(), [found("outdated")], [{ ...ALLOW, update: "never" }])).toBeNull();
     expect(updateOf(claude(), [found("outdated")], [])).toBeNull();
     // 2: 올릴 수 있는 줄(칸이 없는 줄도 아님)
     expect(

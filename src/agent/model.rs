@@ -1,14 +1,16 @@
-// 에이전트가 읽는 목록의 타입과 글자 규칙입니다. 목록의 문자열 칸은 세 타입(Name, Ver, Word)으로만 만들고,
-// 셋 모두 만들 때와 읽을 때(상태 파일에서) 같은 규칙을 지납니다. 타입마다 지키는 것은 이만큼입니다.
+// 에이전트가 읽는 목록의 타입과 글자 규칙입니다. 목록의 문자열 칸은 세 타입(Name, Ver, Word)으로만 만들고, 처리 봇에게 내주는
+// 줄(orders.rs)에는 Alias도 씁니다. 넷 모두 만들 때와 읽을 때(상태 파일에서) 같은 규칙을 지납니다. 타입마다 지키는 것은 이만큼입니다.
 // - Name: 200자까지의 한 줄이고 제어 글자와 보이지 않는 글자를 풀어 적습니다. 설정이나 장비에서 온 이름을 담으며,
 //   그 밖의 글자는 막지 않으므로 문장도 들어갈 수 있습니다. 이름이 아닌 글을 넘기지 않는 것은 부르는 쪽의 일입니다.
 // - Ver: 버전의 꼴(숫자와 점, 12자까지의 꼬리 하나, 모두 32자까지)만 담고, 걸리면 빈 글입니다.
 // - Word: 코드에 박힌 낱말로만 만들고, 상태 파일에서 읽을 때는 낱말의 꼴(소문자·숫자·`-`, 32바이트까지)이 아니면 빈 글입니다.
+// - Alias: 설정에 사용자가 적은 ssh 별칭입니다. 목록에는 싣지 않습니다(조회 봇은 장비에 들어가지 않음). ssh 명령에 그대로 써도 되는 글(devices::ssh_alias_problem)이 아니면 빈 글입니다.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::ItemKind;
+use crate::devices::ssh_alias_problem;
 use crate::model::Severity;
 
 // 알림의 종류입니다. (JSON에서는 "newer", "ended", "unfit", "unread", "failed", "plan", "device", "item", "lookup", "note", "vuln")
@@ -39,10 +41,12 @@ pub enum NoteWord {
     Late,
     PlanError,
     WakeCut,
-    Guard,
     NoList,
     State,
     Stale,
+    // 처리 봇에게 넘긴 것이 하루가 지나도록 기다림, 7일이 지나 버려짐
+    OrdersWaiting,
+    OrdersDropped,
 }
 
 impl NoteWord {
@@ -55,10 +59,11 @@ impl NoteWord {
             NoteWord::Late => "late",
             NoteWord::PlanError => "plan-error",
             NoteWord::WakeCut => "wake-cut",
-            NoteWord::Guard => "guard",
             NoteWord::NoList => "no-list",
             NoteWord::State => "state",
             NoteWord::Stale => "stale",
+            NoteWord::OrdersWaiting => "orders-waiting",
+            NoteWord::OrdersDropped => "orders-dropped",
         }
     }
 }
@@ -168,6 +173,10 @@ impl Word {
         Word(String::new())
     }
 
+    pub fn is_none(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -186,6 +195,28 @@ impl From<WordText> for Word {
 impl From<Word> for String {
     fn from(word: Word) -> String {
         word.0
+    }
+}
+
+// ssh 별칭입니다. 설정 검사와 같은 규칙(ssh_alias_problem)에 걸리면 빈 글입니다. 그 규칙은 영문·숫자와 네 글자만 받아
+// 제어 글자와 보이지 않는 서식 글자도 함께 걸립니다.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub struct Alias(String);
+
+impl From<String> for Alias {
+    fn from(raw: String) -> Alias {
+        if ssh_alias_problem(&raw).is_none() {
+            Alias(raw)
+        } else {
+            Alias(String::new())
+        }
+    }
+}
+
+impl From<Alias> for String {
+    fn from(alias: Alias) -> String {
+        alias.0
     }
 }
 
@@ -232,6 +263,12 @@ pub struct Notice {
     pub latest: Ver,
     pub since: DateTime<Utc>,
     pub count: Option<u32>,
+    // 프로그램의 알림에만 있습니다: 봇이 할 일(install, notify)과 notify일 때의 까닭(held, company-server, no-alias).
+    // 칸이 없는 옛 줄은 빈 낱말이고, 찍지 않습니다.
+    #[serde(default = "Word::none", skip_serializing_if = "Word::is_none")]
+    pub hands: Word,
+    #[serde(default = "Word::none", skip_serializing_if = "Word::is_none")]
+    pub why: Word,
 }
 
 // 올릴 프로그램 하나입니다.
@@ -244,6 +281,92 @@ pub struct Upgrade {
     // 3일 대기의 보안 예외로 올릴 것인가. 아니면 칸을 적지 않고, 적혀 있지 않으면 아님으로 읽습니다.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub security_fix: bool,
+}
+
+// 새 버전이 있는 등록 프로그램 하나입니다(봇 판단 설계 4.1절). 칸의 차례가 찍는 차례이고, 상태 파일에 적는 꼴과 찍는 꼴이 같습니다.
+// null은 없음이나 모름이고, 낱말 unread(읽지 못함)와 unasked(물을 곳이 없음)는 그것과 따로 적습니다.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Item {
+    pub device: Name,
+    pub item: Name,
+    // pc, server
+    pub device_kind: Word,
+    // local, ssh
+    pub reach: Word,
+    // install, notify
+    pub hands: Word,
+    // notify일 때의 까닭: held, company-server, no-alias
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<Word>,
+    pub install: Word,
+    // run, guide, none
+    pub method: Word,
+    pub daemon: bool,
+    pub version: Ver,
+    // 버전 칸 셋은 깔린 버전보다 높을 때만 있습니다.
+    pub latest: Option<Cell>,
+    pub settled: Option<Cell>,
+    pub fix: Option<Cell>,
+    pub vuln: Option<VulnCell>,
+    pub last: Option<Last>,
+    // allow, notify, never
+    pub opinion: Word,
+    pub told: Option<DateTime<Utc>>,
+    // 처리 봇에게 넘겨 기다리는 것이 있을 때만 있습니다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<Handed>,
+}
+
+// 처리 봇에게 넘겨 기다리는 것입니다. why는 settled, urgent입니다.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Handed {
+    pub to: Ver,
+    pub why: Word,
+    pub at: DateTime<Utc>,
+}
+
+// 버전 칸 하나입니다. 나이를 모르면 None입니다. malicious는 clean, malicious, unread, unasked입니다.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Cell {
+    pub version: Ver,
+    pub age_hours: Option<u32>,
+    pub malicious: Word,
+}
+
+// 깔린 버전의 취약점입니다. 아는 것이 있으면 객체, 아니면 낱말(unread, unasked)입니다. 알려진 것이 없으면 칸이 null입니다.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VulnCell {
+    Known(VulnFacts),
+    Word(Word),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VulnFacts {
+    pub count: u32,
+    pub severity: Word,
+    // 악용되고 있는가. None은 모름이고 아님이 아닙니다.
+    pub exploited: Option<bool>,
+    // 깔린 버전이 악성으로 알려졌는가.
+    pub malicious: bool,
+    // 다 확인하지 못해 더 있을 수 있는가.
+    pub partial: bool,
+}
+
+// 그 항목의 지난 시도입니다. result는 ok, failed, skipped, unknown이고 by는 bot, program입니다.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Last {
+    pub to: Ver,
+    pub result: Word,
+    pub by: Word,
+    pub at: DateTime<Utc>,
+    // 그 버전이 나온 지 72시간이 되기 전의 시도인가.
+    pub early: bool,
 }
 
 // 목록에 싣지 않고 수만 센 것입니다.
@@ -267,6 +390,12 @@ pub struct SavedList {
     pub made_at: DateTime<Utc>,
     pub weekly: bool,
     pub upgrades: Vec<Upgrade>,
+    // 두 칸이 없는 옛 파일은 빈 배열과 0으로 읽습니다(없으면 파일 전체가 깨진 것으로 읽힙니다).
+    #[serde(default)]
+    pub items: Vec<Item>,
+    // 크기 때문에 싣지 못한 항목의 수입니다.
+    #[serde(default)]
+    pub items_cut: u32,
     pub notices: Vec<Notice>,
     pub withheld: Withheld,
     pub others: Others,
@@ -345,6 +474,68 @@ mod tests {
                 Name::empty().as_str()
             ),
             ("\"demo-mini\"", "")
+        );
+    }
+
+    #[test]
+    fn an_alias_that_ssh_would_refuse_reads_as_empty() {
+        for ok in ["demo-home", "demo_user@demo-home.example", "a"] {
+            assert_eq!(from_json::<Alias>(&quoted(ok)), Alias::from(ok.to_string()));
+            assert_eq!(
+                serde_json::to_string(&Alias::from(ok.to_string())).unwrap(),
+                quoted(ok)
+            );
+        }
+        let long = "a".repeat(256);
+        for bad in [
+            "",
+            "-oProxyCommand=demo",
+            "demo home",
+            "demo;home",
+            "demo@home@x",
+            "demo\nhome",
+            "demo\u{202e}home",
+            "demo\u{fe0f}",
+            SENTENCE,
+            long.as_str(),
+        ] {
+            for alias in [
+                from_json::<Alias>(&quoted(bad)),
+                Alias::from(bad.to_string()),
+            ] {
+                assert_eq!(serde_json::to_string(&alias).unwrap(), "\"\"", "{bad:?}");
+            }
+        }
+    }
+
+    // 상태 파일에서 읽은 취약점 칸: 객체, 낱말, 없음이 저마다의 꼴로 읽히고, 악용 여부가 없는 객체는 모름이다.
+    #[test]
+    fn a_vuln_cell_reads_back_as_facts_a_word_or_nothing() {
+        let facts =
+            r#"{"count":2,"severity":"urgent","exploited":null,"malicious":true,"partial":true}"#;
+        let known = VulnCell::Known(VulnFacts {
+            count: 2,
+            severity: Word::fixed("urgent"),
+            exploited: None,
+            malicious: true,
+            partial: true,
+        });
+        assert_eq!(serde_json::to_string(&known).unwrap(), facts);
+        assert_eq!(from_json::<Option<VulnCell>>(facts), Some(known.clone()));
+        assert_eq!(
+            from_json::<VulnCell>(&facts.replace(r#""exploited":null,"#, "")),
+            known
+        );
+        for word in ["unread", "unasked"] {
+            assert_eq!(
+                from_json::<Option<VulnCell>>(&quoted(word)),
+                Some(VulnCell::Word(Word::fixed(word)))
+            );
+        }
+        assert_eq!(from_json::<Option<VulnCell>>("null"), None);
+        assert_eq!(
+            from_json::<VulnCell>(&quoted(SENTENCE)),
+            VulnCell::Word(Word::none())
         );
     }
 
@@ -471,10 +662,11 @@ mod tests {
             N::Late,
             N::PlanError,
             N::WakeCut,
-            N::Guard,
             N::NoList,
             N::State,
             N::Stale,
+            N::OrdersWaiting,
+            N::OrdersDropped,
         ];
         let fixed = [
             "config",
@@ -484,10 +676,11 @@ mod tests {
             "late",
             "plan-error",
             "wake-cut",
-            "guard",
             "no-list",
             "state",
             "stale",
+            "orders-waiting",
+            "orders-dropped",
         ];
         assert_eq!(
             (words.map(N::as_str), text(serde_json::json!(words))),

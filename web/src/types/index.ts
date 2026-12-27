@@ -1,5 +1,8 @@
 // 손으로 관리하는 목록입니다. ts-rs가 만든 파일을 한곳에서 내보냅니다. 새 타입을 만들면 여기에 한 줄 추가하세요.
 export type { AheadOf } from "./AheadOf";
+export type { BotMark } from "./BotMark";
+export type { BotRecord } from "./BotRecord";
+export type { BotResult } from "./BotResult";
 export type { CandidateGroup } from "./CandidateGroup";
 export type { CandidateView } from "./CandidateView";
 export type { Category } from "./Category";
@@ -35,6 +38,7 @@ export type { InstallKind } from "./InstallKind";
 export type { InstallSourceView } from "./InstallSourceView";
 export type { ItemCandidate } from "./ItemCandidate";
 export type { ItemKind } from "./ItemKind";
+export type { ItemOrder } from "./ItemOrder";
 export type { ItemSaved } from "./ItemSaved";
 export type { ItemSuggestionsResponse } from "./ItemSuggestionsResponse";
 export type { ItemView } from "./ItemView";
@@ -44,6 +48,7 @@ export type { LookupStatus } from "./LookupStatus";
 export type { Menu } from "./Menu";
 export type { NoUpdateReason } from "./NoUpdateReason";
 export type { Opinion } from "./Opinion";
+export type { OrderWhy } from "./OrderWhy";
 export type { OtherCopy } from "./OtherCopy";
 export type { PackageCounts } from "./PackageCounts";
 export type { PickFolderResponse } from "./PickFolderResponse";

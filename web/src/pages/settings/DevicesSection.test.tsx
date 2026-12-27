@@ -416,7 +416,7 @@ describe("DevicesSection", () => {
   it("tells how many opinions went back after a device edit", async () => {
     const user = userEvent.setup();
     const text =
-      "올려도 됨이던 의견 2개가 알리기만으로 돌아갔습니다. 다시 켜려면 그 항목에 보이는 명령을 터미널에서 치세요.";
+      "올려도 됨이던 의견 2개가 꺼졌습니다. 다시 켜려면 그 항목에 보이는 명령을 터미널에서 치세요.";
     let count = 2;
     const path = "/api/devices/demo-mini";
     const server = holdReply(
@@ -465,7 +465,7 @@ describe("DevicesSection", () => {
     };
     await register("demo-mini");
     expect(
-      within(devicesSection()).getByText(/^올려도 됨이던 의견 1개가 알리기만으로 돌아갔습니다\./),
+      within(devicesSection()).getByText(/^올려도 됨이던 의견 1개가 꺼졌습니다\./),
     ).toHaveAttribute("role", "status");
     count = 0;
     await register("demo-other");
@@ -474,7 +474,7 @@ describe("DevicesSection", () => {
 
   it("장비를 지우는 요청을 보낼 때 돌아간 의견의 줄을 지우고, 취소하면 남긴다", async () => {
     const user = userEvent.setup();
-    const line = /^올려도 됨이던 의견 2개가 알리기만으로 돌아갔습니다\./;
+    const line = /^올려도 됨이던 의견 2개가 꺼졌습니다\./;
     const server = holdReply(
       (method, path) => {
         if (method === "PUT" && path === "/api/devices/demo-mini") {

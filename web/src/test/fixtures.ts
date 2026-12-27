@@ -1,6 +1,7 @@
 // 시험에서 쓰는 가짜 값 만들기입니다. 이름은 코드의 표에 든 공개 이름 여덟(KNOWN_SOURCES) 말고는 모두 example·demo 같은 가짜입니다.
 import type { ProgramRow } from "../lib/programs";
 import type {
+  BotRecord,
   CandidateView,
   ConfigResponse,
   DeployedContainer,
@@ -134,6 +135,7 @@ export function programRow(overrides: Partial<ProgramRow> = {}): ProgramRow {
     vuln: null,
     vulnMissed: false,
     opinionLine: "올려도 됨",
+    orderLine: null,
     lastUpdate: null,
     lastUpdateDimmed: false,
     guidePlace: null,
@@ -167,6 +169,19 @@ export function updateRecord(overrides: Partial<UpdateRecord> = {}): UpdateRecor
     to: "2.1.98",
     after: "2.1.98",
     result: "done",
+    ...overrides,
+  };
+}
+
+// 봇이 자기 명령으로 한 일 한 줄(BotRecord)입니다. 기본값은 1.2.3 → 1.3.0을 깔았고 점검이 확인한 demo-cli입니다.
+export function botRecord(overrides: Partial<BotRecord> = {}): BotRecord {
+  return {
+    at: "2026-12-17T07:10:00Z",
+    name: "demo-cli",
+    from: "1.2.3",
+    to: "1.3.0",
+    result: "ok",
+    mark: "confirmed",
     ...overrides,
   };
 }

@@ -40,8 +40,8 @@ pub const OTHER_MACHINE: &str = "fedcba9876543210fedcba9876543210";
 
 // 표시의 상태가 묶이지 않음·어긋남·확인 못 함일 때 실행 파일이 찍는 글입니다. 시험이 글자 그대로 견주도록
 // 실행 파일의 상수를 쓰지 않고 여기에 그대로 적습니다.
-pub const UNBOUND_TEXT: &str = "이 장비 표시가 이 기계에 묶여 있지 않습니다. system-ops device this <이름> 으로 다시 정하세요. 그때 올려도 됨은 모두 알리기만으로 돌아갑니다";
-pub const MISMATCH_TEXT: &str = "이 장비 표시가 이 기계에서 정한 것과 다릅니다. system-ops device this <이름> 으로 이 기계의 것을 다시 정하세요. 그때 올려도 됨은 모두 알리기만으로 돌아갑니다";
+pub const UNBOUND_TEXT: &str = "이 장비 표시가 이 기계에 묶여 있지 않습니다. system-ops device this <이름> 으로 다시 정하세요. 그때 올려도 됨은 모두 꺼집니다";
+pub const MISMATCH_TEXT: &str = "이 장비 표시가 이 기계에서 정한 것과 다릅니다. system-ops device this <이름> 으로 이 기계의 것을 다시 정하세요. 그때 올려도 됨은 모두 꺼집니다";
 pub const UNVERIFIED_TEXT: &str =
     "이 기계의 값을 읽지 못해 이 장비 표시를 확인하지 못했습니다. 올리지 않습니다";
 

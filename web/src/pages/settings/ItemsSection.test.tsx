@@ -1144,13 +1144,15 @@ describe("ItemsSection", () => {
     );
     const off = rowOf("프로그램 demo-cli");
     expect([
-      off.getByText("알리기만"),
+      off.getByText("봇에게 맡김"),
       off.getByText(TO_ALLOW),
       off.getByRole("button", { name: "복사" }),
     ]).toHaveLength(3);
     const on = rowOf("프로그램 demo-on");
     expect([on.getByText("올려도 됨"), on.getByText(TO_NOTIFY)]).toHaveLength(2);
-    expect(rowOf("스킬 demo-skill").queryByText(/알리기만|올려도 됨/)).not.toBeInTheDocument();
+    expect(
+      rowOf("스킬 demo-skill").queryByText(/봇에게 맡김|알리기만|올려도 됨/),
+    ).not.toBeInTheDocument();
   });
 
   it("바꾸는 명령이 없는 프로그램은 의견만 보인다", () => {
@@ -1172,7 +1174,7 @@ describe("ItemsSection", () => {
     await user.click(screen.getByRole("button", { name: "demo-mac 프로그램 demo-cli 수정" }));
     const dialog = within(await screen.findByRole("dialog"));
     expect([
-      dialog.getByText("알리기만"),
+      dialog.getByText("봇에게 맡김"),
       dialog.getByText(OPINION_TEXT),
       dialog.getByText(TO_ALLOW),
     ]).toHaveLength(3);
@@ -1200,9 +1202,7 @@ describe("ItemsSection", () => {
       await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     };
     await edit();
-    const note = within(itemsSection()).getByText(
-      /^올려도 됨이던 의견 1개가 알리기만으로 돌아갔습니다\./,
-    );
+    const note = within(itemsSection()).getByText(/^올려도 됨이던 의견 1개가 꺼졌습니다\./);
     expect(note).toHaveAttribute("role", "status");
     reverted = 0;
     await edit();
@@ -1211,13 +1211,13 @@ describe("ItemsSection", () => {
 
   it("수정 창의 의견 풀이 글은 정해진 글 그대로다", () => {
     expect(OPINION_TEXT).toBe(
-      "올려도 됨으로 두면 system-ops update --allowed와 프로그램 관리 화면의 올리기 단추가 이 항목을 올립니다. 의견은 터미널에서만 바꿉니다. 켤 때 터미널에 찍히는 장비와 들어가는 길이 맞는지 확인하세요. 터미널에서 직접 시킨 업데이트는 이 값과 상관없이 됩니다. 올려도 됨인 항목은 화면 토큰을 가진 쪽도 아무 때나 올리게 할 수 있습니다.",
+      "봇에게 맡김이면 봇이 급한지와 언제 올릴지를 정해 깝니다. 올려도 됨으로 두면 system-ops update --allowed와 프로그램 관리 화면의 올리기 단추가 이 항목을 올립니다. 손대지 않음으로 두면 봇은 알리기만 하고 프로그램의 명령도 올리지 않습니다. 의견은 터미널에서만 바꿉니다. 켤 때 터미널에 찍히는 장비와 들어가는 길이 맞는지 확인하세요. 터미널에서 직접 시킨 업데이트는 손대지 않음만 아니면 이 값과 상관없이 됩니다. 올려도 됨인 항목은 화면 토큰을 가진 쪽도 아무 때나 올리게 할 수 있습니다.",
     );
   });
 
   it("항목 구역의 다음 저장이 시작되면 돌아간 의견의 줄을 답이 오기 전에 지운다", async () => {
     const user = userEvent.setup();
-    const line = /^올려도 됨이던 의견 1개가 알리기만으로 돌아갔습니다\./;
+    const line = /^올려도 됨이던 의견 1개가 꺼졌습니다\./;
     const server = holdReply(
       (method, path, body) => {
         if (method === "PUT") return { body: { ...ON, update: "notify", opinionsReverted: 1 } };
@@ -1249,7 +1249,7 @@ describe("ItemsSection", () => {
 
   it("항목을 지우는 요청을 보낼 때 돌아간 의견의 줄을 지우고, 취소하면 남긴다", async () => {
     const user = userEvent.setup();
-    const line = /^올려도 됨이던 의견 1개가 알리기만으로 돌아갔습니다\./;
+    const line = /^올려도 됨이던 의견 1개가 꺼졌습니다\./;
     const server = holdReply(
       (method, path) => {
         if (method === "PUT") return { body: { ...ON, update: "notify", opinionsReverted: 1 } };

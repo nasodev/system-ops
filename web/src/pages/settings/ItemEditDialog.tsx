@@ -50,7 +50,7 @@ export function ItemEditDialog({
   reportError: (e: unknown) => void;
   // 보내기를 시작하는 그때 부릅니다. 값 검사에 걸리거나 바뀐 것이 없어 보내지 않으면 부르지 않습니다.
   onSaving: () => void;
-  // 저장한 답의 돌린 수(의견이 알리기만으로 돌아간 수)를 넘깁니다.
+  // 저장한 답의 돌린 수(올려도 됨이 꺼진 의견의 수)를 넘깁니다.
   onSaved: (count: number | undefined) => void;
   onClose: () => void;
 }) {
@@ -132,7 +132,7 @@ export function ItemEditDialog({
             {item.update && (
               <div className="flex flex-col gap-1 text-[13px]">
                 <div className="font-medium">
-                  의견 <span>{opinionLabel(item.update)}</span>
+                  의견 <span>{opinionLabel(item)}</span>
                 </div>
                 <p className="text-[13px] text-muted-foreground">{OPINION_TEXT}</p>
                 {item.opinionCommand && <CopyCommand text={item.opinionCommand} />}

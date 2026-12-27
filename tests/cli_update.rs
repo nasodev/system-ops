@@ -737,6 +737,193 @@ fn update_allowed_rests_after_a_failure() {
     );
 }
 
+// demo-book의 claude를 그 버전으로 한 시간 전에 넘긴 줄 하나를 데이터 폴더에 두고, 그 글을 돌려준다.
+fn hand(rig: &UpdateRig, to: &str) -> String {
+    let at = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let text = serde_json::json!({"schema": 1, "orders": [{
+        "device": "demo-book", "name": "claude", "to": to, "why": "urgent", "early": null, "at": at,
+        "version": "2.1.97", "install": "claude-native", "method": "run", "daemon": false
+    }]})
+    .to_string();
+    std::fs::write(orders_file(rig), &text).unwrap();
+    text
+}
+
+fn orders_file(rig: &UpdateRig) -> std::path::PathBuf {
+    rig.env.data().join("agent-orders.json")
+}
+
+// online()에 취약점 조회의 답(알려진 것 없음)을 더한다.
+fn online_with_osv() -> (UpdateRig, mockito::ServerGuard) {
+    let (rig, mut server) = online();
+    server
+        .mock("POST", "/v1/querybatch")
+        .with_body(r#"{"results":[{}]}"#)
+        .create();
+    let cfg = rig.env.path("config/config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let line = "osv = \"http://127.0.0.1:9\"";
+    assert!(text.contains(line), "osv 줄이 없습니다");
+    std::fs::write(
+        &cfg,
+        text.replace(line, &format!("osv = \"{}\"", server.url())),
+    )
+    .unwrap();
+    (rig, server)
+}
+
+// 버전을 적은 올리기가 끝나면 넘긴 줄에 끝이 적힌다. 시작하지 않은 끝이면 넘긴 줄은 처음 그대로다.
+#[test]
+fn a_named_upgrade_closes_the_matching_order() {
+    let to = &["update", "program", "claude", "--to", "2.1.98"][..];
+    let on = [to, &["--device", "demo-book"]].concat();
+    let went = "2.1.97 → 2.1.98 올림";
+    let cases = [
+        // (인자, 취약점 조회가 답하는가, 손잡이, 줄, 코드, 끝)
+        (on.as_slice(), true, None, went, 0, Some("ok")),
+        (to, true, None, went, 0, Some("ok")),
+        (
+            on.as_slice(),
+            true,
+            Some("fq-fail"),
+            "실패 (종료 코드 7)",
+            3,
+            Some("failed"),
+        ),
+        (
+            on.as_slice(),
+            false,
+            None,
+            "하지 못함 (악성 여부를 확인하지 못함)",
+            3,
+            None,
+        ),
+    ];
+    for (args, answers, knob, line, code, end) in cases {
+        let (rig, _server) = if answers { online_with_osv() } else { online() };
+        if let Some(knob) = knob {
+            rig.knob(knob);
+        }
+        let handed: serde_json::Value = serde_json::from_str(&hand(&rig, "2.1.98")).unwrap();
+        let o = run(&rig, args);
+        assert_eq!(
+            ended(&o),
+            (
+                Some(code),
+                format!("이 장비: demo-book\ndemo-book claude: {line}\n"),
+                String::new()
+            ),
+            "{args:?}"
+        );
+        let text = std::fs::read_to_string(orders_file(&rig)).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let (row, before) = (&saved["orders"][0], &handed["orders"][0]);
+        assert_eq!(
+            (
+                row.get("end").and_then(|end| end.as_str()),
+                row.get("started").is_some()
+            ),
+            (end, end.is_some()),
+            "{text}"
+        );
+        for column in ["device", "name", "to", "why", "version", "method"] {
+            assert_eq!(row[column], before[column], "{column}");
+        }
+    }
+}
+
+// 나온 날을 읽지 못한 날에도 적은 버전이 악성으로 알려졌으면 그렇게 답한다(처리 봇이 어떤 방법으로도 깔지 않는 끝).
+#[test]
+fn a_named_upgrade_says_malicious_even_when_the_dates_cannot_be_read() {
+    // 나온 날의 주소는 닫힌 포트 그대로이고 취약점 조회만 답한다
+    let mut server = mockito::Server::new();
+    let rig = UpdateRig::new();
+    let cfg = rig.env.path("config/config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let osv = format!("osv = \"{}\"", server.url());
+    std::fs::write(&cfg, text.replace("osv = \"http://127.0.0.1:9\"", &osv)).unwrap();
+    server
+        .mock("POST", "/v1/querybatch")
+        .with_body(r#"{"results":[{"vulns":[{"id":"MAL-2099-0001"}]}]}"#)
+        .create();
+    server
+        .mock("GET", "/v1/vulns/MAL-2099-0001")
+        .with_body(r#"{"id":"MAL-2099-0001"}"#)
+        .create();
+    hand(&rig, "2.1.98");
+    let o = run(&rig, &["update", "program", "claude", "--to", "2.1.98"]);
+    assert_eq!(
+        ended(&o),
+        (
+            Some(4),
+            "이 장비: demo-book\ndemo-book claude: 올리지 않음 (올릴 버전이 악성으로 알려짐)\n"
+                .to_string(),
+            String::new()
+        )
+    );
+    // 시작하지 않은 끝이라 넘긴 줄은 닫히지 않는다
+    let text = std::fs::read_to_string(orders_file(&rig)).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let row = &saved["orders"][0];
+    assert_eq!(row["to"], "2.1.98");
+    assert!(
+        row.get("started").is_none() && row.get("end").is_none(),
+        "{text}"
+    );
+}
+
+// --device의 빈 글은 이 장비이고 앞뒤 빈칸은 떼고 본다. 넘긴 것의 짝도 그렇게 찾아 닫는다.
+#[test]
+fn a_named_upgrade_closes_the_order_of_a_blank_or_padded_device() {
+    for device in ["", "  ", " demo-book "] {
+        let (rig, _server) = online_with_osv();
+        hand(&rig, "2.1.98");
+        let to = ["--device", device, "--to", "2.1.98"];
+        let o = run(&rig, &[&["update", "program", "claude"][..], &to].concat());
+        assert_eq!(
+            ended(&o),
+            (
+                Some(0),
+                "이 장비: demo-book\ndemo-book claude: 2.1.97 → 2.1.98 올림\n".to_string(),
+                String::new()
+            ),
+            "{device:?}"
+        );
+        let text = std::fs::read_to_string(orders_file(&rig)).unwrap();
+        assert!(text.contains("\"end\":\"ok\""), "{device:?}: {text}");
+    }
+}
+
+// 짝이 없는 꼴은 넘긴 것의 파일이 있어도 없어도 줄과 코드가 같고, 그 파일도 잠금 파일도 건드리지 않는다.
+#[test]
+fn the_other_forms_never_touch_the_orders() {
+    let forms: [(&[&str], &str); 4] = [
+        (&["update", "program", "claude"], "2.1.98"),
+        (&["update", "--allowed"], "2.1.98"),
+        (
+            &["update", "program", "claude", "--to", "2.1.98", "--dry-run"],
+            "2.1.98",
+        ),
+        // 파일에는 다른 버전의 줄만 있다
+        (&["update", "program", "claude", "--to", "2.1.98"], "2.1.99"),
+    ];
+    for (args, handed) in forms {
+        let (rig, _server) = online_with_osv();
+        let without = ended(&run(&rig, args));
+        assert_eq!(without.0, Some(0), "{args:?}: {without:?}");
+        assert!(without.1.contains("2.1.97 → 2.1.98"), "{without:?}");
+        assert!(!orders_file(&rig).exists(), "{args:?}");
+        let lock = |rig: &UpdateRig| rig.env.data().join("agent-orders.lock");
+        assert!(!lock(&rig).exists(), "{args:?}");
+
+        let (rig, _server) = online_with_osv();
+        let text = hand(&rig, handed);
+        assert_eq!(ended(&run(&rig, args)), without, "{args:?}");
+        assert_eq!(std::fs::read_to_string(orders_file(&rig)).unwrap(), text);
+        assert!(!lock(&rig).exists(), "{args:?}");
+    }
+}
+
 #[test]
 fn only_the_helper_turns_updates_on() {
     // 바늘 글을 concat!으로 쪼개 이 시험의 글이 걸리지 않게 한다. rs_files는 tests 아래 모든 .rs의 (tests에서 본 길, 글)

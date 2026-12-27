@@ -220,7 +220,7 @@ export const GROUP_TITLE = {
 } as const;
 
 // 업데이트 기록 묶음입니다. 장비 탭과 서버 탭이 함께 씁니다. 글은 programs.ts가 고르고 여기서는 그리기만 합니다.
-// look이 null(구역에 기록 칸이 없음)이면 아무것도 그리지 않습니다.
+// look이 null(구역에 기록 칸도 봇이 한 일도 없음)이면 아무것도 그리지 않습니다.
 export function UpdateLogGroup({ look }: { look: UpdateLogLook | null }): ReactNode {
   if (look === null) return null;
   return (
@@ -344,8 +344,8 @@ export function ProgramTable({
   );
 }
 
-// 업데이트 방식 칸입니다. 위에서부터 의견(끝에 올리기 단추), 올리기의 진행이나 결과, 마지막 결과, 안내 명령의 네 줄이고
-// 없는 줄은 건너뜁니다. 넷 다 없으면 "—"입니다(항목을 지운 뒤에도 도는 줄은 보입니다).
+// 업데이트 방식 칸입니다. 위에서부터 의견(끝에 올리기 단추), 올리기의 진행이나 결과, 처리 봇에게 넘긴 것, 마지막 결과,
+// 안내 명령의 다섯 줄이고 없는 줄은 건너뜁니다. 다섯 다 없으면 "—"입니다(항목을 지운 뒤에도 도는 줄은 보입니다).
 // 글은 programs.ts와 update.ts가 고르고 여기서는 그리기만 합니다. 복사되는 글은 안내 명령 그대로이고 앞 글은 복사하지 않습니다.
 // 단추와 그 아래 줄은 updating이 있을 때만 그립니다.
 function UpdateWay({
@@ -361,7 +361,13 @@ function UpdateWay({
   const hasLine =
     updating !== undefined &&
     hasUpdateLine(updating.updates, updateKey(updating.device.name, row.name));
-  if (row.opinionLine === null && row.lastUpdate === null && !row.suggestion && !hasLine) {
+  if (
+    row.opinionLine === null &&
+    row.orderLine === null &&
+    row.lastUpdate === null &&
+    !row.suggestion &&
+    !hasLine
+  ) {
     return "—";
   }
   return (
@@ -375,6 +381,9 @@ function UpdateWay({
       )}
       {updating && (
         <UpdateLine row={row} device={updating.device.name} updates={updating.updates} />
+      )}
+      {row.orderLine !== null && (
+        <div className="break-keep whitespace-normal">{row.orderLine}</div>
       )}
       {/* 세 칸 띄운 글이 접히지 않게 공백을 그대로 둡니다. 이번에 읽은 표에서 기록 칸만 지난 것이면 흐리게 보입니다. */}
       {row.lastUpdate !== null && (

@@ -144,7 +144,7 @@ pub(crate) fn write_private(path: &Path, text: &str, what: &str) -> anyhow::Resu
 }
 
 // 없는 폴더와 없는 윗 폴더를 모두 700으로 만듭니다. 이미 있는 폴더는 그대로 둡니다.
-// 에이전트 명령(agent init, agent wake, 에이전트 상태 파일)과 올리기의 시도 기록이 데이터 폴더를 만들 때 이 함수를 부릅니다.
+// 에이전트 명령(agent wake, 에이전트 상태 파일)과 올리기의 시도 기록이 데이터 폴더를 만들 때 이 함수를 부릅니다.
 pub(crate) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new()
         .recursive(true)

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
+use crate::agent::did;
 use crate::collect::base::{
     BaseRead, BaseUnreadable, has_folder, project_remotes, read_copy, resolve_base,
 };
@@ -56,9 +57,10 @@ use crate::reach::{
 };
 use crate::repo_ref::same_repository;
 use crate::report::{
-    BaseCommit, DeploySection, DeployState, DeviceSection, DeviceState, OtherCopy, ProgramProblem,
-    ProjectResult, Report, ReportFile, ShellPath, SkipReason, build_reports, drop_device,
-    drop_item, drop_project, is_deploy, keep_devices, merge_reports, read_report, write_report,
+    BaseCommit, BotRecord, DeploySection, DeployState, DeviceSection, DeviceState, OtherCopy,
+    ProgramProblem, ProjectResult, Report, ReportFile, ShellPath, SkipReason, bot_log,
+    build_reports, drop_device, drop_item, drop_project, is_deploy, keep_devices, merge_reports,
+    read_report, write_report,
 };
 use crate::rules::deploy::{TokenFolder, carried_deploy_findings, deploy_findings};
 use crate::rules::framework::{framework_ecosystem, framework_findings};
@@ -78,6 +80,9 @@ const DEFAULT_DEADLINE: Duration = Duration::from_secs(10 * 60);
 
 // 사람 없이 도는 점검의 조회 시한입니다.
 pub const UNATTENDED_DEADLINE: Duration = Duration::from_secs(180);
+
+// 봇이 한 일의 기록 파일을 읽을 수 없을 때 한 번 남기는 경고입니다.
+const BOT_LOG_UNREAD: &str = "경고: 봇이 한 일의 기록을 읽지 못했습니다";
 
 // 장비 점검을 켰는데 이 장비를 등록하지 않았을 때 한 번 남기는 경고입니다. 이 장비를 자동으로 등록하지 않습니다.
 // undecided는 장비가 정해지지 않은 항목(item_device가 None)의 수입니다. 그런 항목이 있으면 몇 개를 점검하지 않는지 알리고,
@@ -869,6 +874,8 @@ fn gather(
     );
     // 2-1) 조립: 떠 있는 것을 물어 읽은 장비마다 읽은 답을 보고서의 칸으로 옮겨 구역의 deploy에 넣습니다.
     assemble_devices(cfg, &projects, previous, &mut tried, now, warnings);
+    // 2-2) 봇이 한 일: 이 설치의 기록 파일을 이번에 읽은 버전과 견줘 구역의 bot_log에 넣습니다. 규칙(4)의 실패한 올리기가 봅니다.
+    fill_bot_logs(env.data_dir, previous, &mut tried, now, warnings);
     // 3) 조회와 플러그인 점검: 읽은 장비마다 그 장비의 프로그램 항목으로 만든 읽는 곳 표로 최신 버전을 묻습니다.
     // 비공개 이름 패턴과 홈의 `.npmrc`는 이 장비 것만 봅니다(다른 장비의 홈은 읽지 않습니다). lock 파일의 패키지와 같은 기준입니다.
     let private_patterns = private_patterns(cfg, home);
@@ -939,11 +946,12 @@ fn gather(
             &lookups.program_vulns,
             now,
         ));
-        // 실패한 올리기의 결과는 상태를 채운 뒤에 만들어 상태를 바꾸지 않습니다. 기록을 이번에 읽은 장비만 냅니다.
+        // 실패한 올리기의 결과는 상태를 채운 뒤에 만들어 상태를 바꾸지 않습니다. 장비의 기록은 이번에 읽은 장비만, 봇이 한 일은 줄을 읽은 장비면 봅니다.
         extra_findings.extend(update_failed_findings(
             &t.section.programs,
             previous.programs_before(t.entry.scope, &t.entry.name),
             t.section.update_log.as_ref(),
+            t.section.bot_log.as_deref().unwrap_or_default(),
             &host,
             now,
         ));
@@ -1026,6 +1034,35 @@ fn assemble_devices(
         t.token_folders = assembled.token_folders;
         t.unread_folders = assembled.unread_folders;
         t.withheld_projects = assembled.withheld_projects;
+    }
+}
+
+// 2-2) 봇이 한 일: 이 설치의 기록 파일(agent-did.json)을 한 번 읽어, 읽으려 해 본 장비마다 그 장비의 것을 구역의 bot_log에 넣습니다.
+// 읽은 장비는 이번 줄과 견준 표시, 닿지 못했거나 읽지 못한 장비는 지난 보고서의 표시를 잇습니다. 하나도 없으면 칸을 비웁니다.
+// 파일을 읽을 수 없으면 기록이 없는 것으로 보지 않습니다: 지난 칸을 그대로 두고 경고 한 줄을 남깁니다. 파일은 고치지 않습니다.
+// 회사 서버의 것도 여기서는 채웁니다. 합칠 때 keep_devices가 그 칸과 그것으로 낸 결과를 함께 버립니다.
+fn fill_bot_logs(
+    data_dir: &Path,
+    previous: &PreviousReports,
+    tried: &mut [TriedDevice<'_>],
+    now: DateTime<Utc>,
+    warnings: &mut Vec<String>,
+) {
+    if tried.is_empty() {
+        return;
+    }
+    let did = did::read(data_dir).ok();
+    if did.is_none() {
+        warnings.push(BOT_LOG_UNREAD.to_string());
+    }
+    for t in tried {
+        let last = previous.bot_log_before(t.entry.scope, &t.entry.name);
+        let rows = (t.section.state == DeviceState::Read).then_some(t.section.programs.as_slice());
+        let log = match &did {
+            Some(did) => bot_log(did, &t.entry.name, rows, last, now),
+            None => last.to_vec(),
+        };
+        t.section.bot_log = (!log.is_empty()).then_some(log);
     }
 }
 
@@ -1127,6 +1164,21 @@ impl PreviousReports {
             .iter()
             .find(|section| section.name == name)
             .map_or(&[], |section| section.programs.as_slice())
+    }
+
+    // 그 장비의 구분인 보고서에서 그 이름의 구역이 가진 봇이 한 일입니다.
+    // 읽지 못한 보고서(Err), 없는 보고서, 그 이름의 구역이나 칸이 없는 보고서는 빈 목록입니다.
+    fn bot_log_before(&self, scope: Scope, name: &str) -> &[BotRecord] {
+        let previous = self.of(scope);
+        let Ok(Some(report)) = previous else {
+            return &[];
+        };
+        report
+            .devices
+            .iter()
+            .find(|section| section.name == name)
+            .and_then(|section| section.bot_log.as_deref())
+            .unwrap_or_default()
     }
 
     // 그 장비의 구분인 보고서에서 그 서버의 떠 있는 것 결과(프로그램 메뉴, host가 name, 이름이 deploy.)입니다.
@@ -2397,6 +2449,7 @@ fn lookup_failure_findings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::did::{Did, DidResult};
     use crate::collect::device::{AheadOf, ProgramEnded, ProgramStatus, Updatable};
     use crate::config::{DeviceEntry, ItemConfig, KeptDevice, item_ref};
     use crate::copy::status::{Line, Status};
@@ -2408,8 +2461,9 @@ mod tests {
     use crate::reach::uplog::{LogEnd, LogLine};
     use crate::reach::{Limiter, ProgramRead};
     use crate::report::{
-        ContainerHealth, DeviceReason, Install, InstallKind, LinkedBy, NoUpdateReason,
-        ProgramProblem, ReportFile, ShellPath, UpdateLogState, UpdateResult, project_of,
+        BotMark, BotResult, ContainerHealth, DeviceReason, Install, InstallKind, LinkedBy,
+        NoUpdateReason, ProgramProblem, ReportFile, ShellPath, UpdateLogState, UpdateResult,
+        project_of,
     };
     use crate::testutil::{commit_file, git_cmd, snapshot};
     use chrono::TimeZone;
@@ -4955,6 +5009,7 @@ mod tests {
                 ],
                 deploy: None,
                 update_log: None,
+                bot_log: None,
             }
         );
         assert_eq!(codes, BTreeMap::from([("demo-c".to_string(), 3)]));
@@ -5161,6 +5216,7 @@ mod tests {
                     programs: Vec::new(),
                     deploy: None,
                     update_log: None,
+                    bot_log: None,
                 }
             );
             assert!(codes.is_empty(), "{name}: {codes:?}");
@@ -6691,6 +6747,185 @@ mod tests {
             "{:#?}",
             second.personal.findings
         );
+    }
+
+    // demo-mini의 claude를 2.1.98로 깔았다고(또는 못 깔았다고) 봇이 적은 기록입니다.
+    fn bot_said(result: DidResult, at: DateTime<Utc>) -> Did {
+        Did {
+            device: "demo-mini".into(),
+            name: "claude".into(),
+            from: Some("2.1.97".into()),
+            to: "2.1.98".into(),
+            result,
+            at,
+            early: false,
+        }
+    }
+
+    // claude를 등록한 demo-mini가 있는 설정입니다.
+    fn with_claude_on_mini() -> Fixture {
+        let mut fx = fixture();
+        with_three_devices(&mut fx);
+        fx.cfg.items.push(program_on("demo-mini", "claude"));
+        fx
+    }
+
+    fn bot_marks(report: &Report) -> Vec<BotMark> {
+        section_named(report, "demo-mini")
+            .bot_log
+            .iter()
+            .flatten()
+            .map(|record| record.mark)
+            .collect()
+    }
+
+    // 묻는 이름마다 version을 답하고, 물은 장비의 올리기 기록은 없다고(Absent) 답합니다.
+    fn read_without_log(asks: &DeviceAsks, version: &str) -> DeviceRead {
+        let mut read = read_versions(asks, version);
+        if let DeviceRead::Read(answer) = &mut read {
+            answer.uplog = asks.uplog.then(|| LogRead {
+                end: LogEnd::Absent,
+                clock: None,
+                lines: vec![],
+            });
+        }
+        read
+    }
+
+    const BOT_FAILED_ID: &str = "program.update-failed:demo-mini/claude";
+
+    // 봇이 적은 것을 읽은 버전과 견줘 보고서에 싣고, 깔리지 않았으면 결과를 낸다. 버전이 오르면 사라진다.
+    #[test]
+    fn the_check_compares_what_the_bot_said() {
+        let fx = with_claude_on_mini();
+        let wait = Duration::ZERO;
+        let hour = chrono::Duration::hours(1);
+        did::add(&fx.data, wait, bot_said(DidResult::Ok, now() - hour)).unwrap();
+        // 다른 장비의 기록은 그 장비의 구역에만 간다
+        let elsewhere = Did {
+            device: "demo-server".into(),
+            ..bot_said(DidResult::Skipped, now() - hour)
+        };
+        did::add(&fx.data, wait, elsewhere).unwrap();
+        let reading = |version: &'static str| {
+            move |_: &Target, asks: &DeviceAsks, _: &Edge| read_without_log(asks, version)
+        };
+        let check = |at, reader: &DeviceReader| {
+            let out = run_reading(&fx, &CheckOptions::new(), at, reader).unwrap();
+            assert!(
+                !out.warnings.iter().any(|w| w.contains("봇이 한 일")),
+                "{:?}",
+                out.warnings
+            );
+            out
+        };
+        // 깔았다고 적었는데 낮다
+        let first = check(now(), &reading("2.1.97"));
+        assert_eq!(
+            section_named(&first.personal, "demo-mini").bot_log,
+            Some(vec![BotRecord {
+                at: now() - hour,
+                name: "claude".into(),
+                from: Some("2.1.97".into()),
+                to: "2.1.98".into(),
+                result: BotResult::Ok,
+                mark: BotMark::Mismatch,
+            }])
+        );
+        assert_eq!(
+            section_named(&first.personal, "demo-mac").bot_log,
+            None,
+            "기록이 없는 장비에는 칸이 없다"
+        );
+        // 회사 서버의 것은 싣지 않는다
+        assert_eq!(section_named(&first.local, "demo-server").bot_log, None);
+        let failed = findings_named(&first.personal, BOT_FAILED_ID);
+        assert_eq!(failed.len(), 1, "{:#?}", first.personal.findings);
+        assert_eq!(
+            failed[0].evidence,
+            [
+                "claude 2.1.97 → 2.1.98",
+                "봇은 깔았다고 적었지만 읽은 버전은 2.1.97입니다"
+            ]
+        );
+        // 닿지 못하면 지난 표시와 결과를 잇고, 그 사이에 적은 것은 아직 모름이다
+        did::add(&fx.data, wait, bot_said(DidResult::Failed, now())).unwrap();
+        let written = std::fs::read(fx.data.join(did::FILE)).unwrap();
+        let unreachable = |target: &Target, asks: &DeviceAsks, _: &Edge| match target {
+            Target::Ssh { alias } if alias == "demo-mini" => DeviceRead::Unreachable {
+                reason: DeviceReason::Timeout,
+                detail: None,
+            },
+            _ => read_without_log(asks, "2.1.97"),
+        };
+        let second = check(now() + hour, &unreachable);
+        assert_eq!(
+            bot_marks(&second.personal),
+            [BotMark::Pending, BotMark::Mismatch]
+        );
+        assert_eq!(findings_named(&second.personal, BOT_FAILED_ID).len(), 1);
+        // 이 장비만 읽은 점검은 지난 칸을 그대로 둔다
+        let offline = CheckOptions {
+            offline: true,
+            ..CheckOptions::new()
+        };
+        let third = run_reading(&fx, &offline, now() + hour * 2, &reading("2.1.97")).unwrap();
+        assert_eq!(bot_marks(&third.personal), bot_marks(&second.personal));
+        // 버전이 오르면 확인되고 결과가 사라진다
+        let fourth = check(now() + hour * 3, &reading("2.1.98"));
+        assert_eq!(
+            bot_marks(&fourth.personal),
+            [BotMark::Confirmed, BotMark::Confirmed]
+        );
+        assert!(findings_named(&fourth.personal, BOT_FAILED_ID).is_empty());
+        // 점검은 봇의 기록 파일을 고치지 않는다
+        assert_eq!(std::fs::read(fx.data.join(did::FILE)).unwrap(), written);
+    }
+
+    // 기록 파일이 깨졌거나 다른 판의 것이면 "없음"이 아니다: 지난 칸과 결과가 남고 경고가 한 줄 있고 파일은 그대로다.
+    #[test]
+    fn an_unreadable_did_file_keeps_the_last_log_and_warns() {
+        let fx = with_claude_on_mini();
+        let hour = chrono::Duration::hours(1);
+        did::add(
+            &fx.data,
+            Duration::ZERO,
+            bot_said(DidResult::Failed, now() - hour),
+        )
+        .unwrap();
+        let low = |_: &Target, asks: &DeviceAsks, _: &Edge| read_without_log(asks, "2.1.97");
+        let first = run_reading(&fx, &CheckOptions::new(), now(), &low).unwrap();
+        assert_eq!(bot_marks(&first.personal), [BotMark::Failed]);
+        let before = section_named(&first.personal, "demo-mini").bot_log.clone();
+        let file = fx.data.join(did::FILE);
+        for (n, broken) in ["{", r#"{"schema":2,"did":[]}"#].into_iter().enumerate() {
+            std::fs::write(&file, broken).unwrap();
+            let at = now() + hour * (n as i32 + 1);
+            let out = run_reading(&fx, &CheckOptions::new(), at, &low).unwrap();
+            assert_eq!(section_named(&out.personal, "demo-mini").bot_log, before);
+            assert_eq!(
+                findings_named(&out.personal, BOT_FAILED_ID).len(),
+                1,
+                "{broken}"
+            );
+            let told: Vec<&String> = out
+                .warnings
+                .iter()
+                .filter(|w| w.contains("봇이 한 일"))
+                .collect();
+            assert_eq!(
+                told,
+                ["경고: 봇이 한 일의 기록을 읽지 못했습니다"],
+                "{broken}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), broken);
+        }
+        // 파일이 없는 것은 기록이 없는 것이다: 경고가 없고 칸도 없다
+        std::fs::remove_file(&file).unwrap();
+        let out = run_reading(&fx, &CheckOptions::new(), now() + hour * 5, &low).unwrap();
+        assert_eq!(section_named(&out.personal, "demo-mini").bot_log, None);
+        assert!(!out.warnings.iter().any(|w| w.contains("봇이 한 일")));
+        assert!(!file.exists());
     }
 
     // 이번에 버전을 읽지 못한 줄은 합친 보고서가 보일 지난 버전으로 견준다. 지난 버전이 찍은 버전에 닿았으면 실패 결과를 내지 않고,

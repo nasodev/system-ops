@@ -86,9 +86,10 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             name,
             allowed,
             device,
+            to,
             dry_run,
             offline,
-        } => return cmd_update(allowed, kind, name, device, dry_run, offline),
+        } => return cmd_update(allowed, kind, name, device, to, dry_run, offline),
         Commands::Agent(cmd) => return Ok(agent::run(cmd)),
         Commands::Check {
             projects,
@@ -147,11 +148,15 @@ fn cmd_update(
     kind: Option<cli::ItemKindArg>,
     name: Option<String>,
     device: Option<String>,
+    to: Option<String>,
     dry_run: bool,
     offline: bool,
 ) -> anyhow::Result<i32> {
     use std::io::IsTerminal;
     use tokio::signal::unix::{SignalKind, signal};
+
+    use agent::orders;
+    use flock::SHORT_WAIT;
     use update::{Request, StartError};
 
     if update::offline_from(offline, |key| std::env::var_os(key)) {
@@ -164,14 +169,26 @@ fn cmd_update(
         agent::quiet::install();
         agent::quiet::trip();
     }
-    // --allowed 없이 종류와 이름이 함께 오면 직접 시킨 꼴, --allowed만 오면 --allowed입니다.
+    // 처리 봇에게 넘긴 것을 닫을 때 짝을 찾는 (장비, 이름, 버전)입니다. 버전을 적은 진짜 실행에만 있습니다.
+    // 장비는 올릴 대상을 찾을 때와 같게 다듬습니다(빈 글은 적지 않은 것).
+    let handed = match (kind, &name, &to) {
+        (Some(cli::ItemKindArg::Program), Some(name), Some(to)) if !dry_run => {
+            Some((manage::filled(device.as_deref()), name.clone(), to.clone()))
+        }
+        _ => None,
+    };
+    // --allowed 없이 종류와 이름이 함께 오면 직접 시킨 꼴(--to가 있으면 그 버전만), --allowed만 오면 --allowed입니다.
     // clap이 두 꼴 가운데 꼭 하나만 받으므로 다른 짝은 오지 않습니다. 오면 무엇도 올리지 않고 멈춥니다.
-    let (req, direct) = match (allowed, kind, name) {
-        (false, Some(kind), Some(name)) => (
+    let (req, direct) = match (allowed, kind, name, to) {
+        (false, Some(kind), Some(name), None) => (
             Request::direct(device, kind.into(), name, tty, dry_run),
             true,
         ),
-        (true, None, None) => (Request::allowed(device, tty, dry_run), false),
+        (false, Some(kind), Some(name), Some(to)) => (
+            Request::named(device, kind.into(), name, to, tty, dry_run),
+            true,
+        ),
+        (true, None, None, None) => (Request::allowed(device, tty, dry_run), false),
         _ => unreachable!("clap이 두 꼴 가운데 꼭 하나만 받습니다"),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -205,8 +222,17 @@ fn cmd_update(
             }
             Ok(started) => {
                 let this = started.this_device().map(str::to_string);
-                if started_tx.send(Ok(this)).is_ok() {
-                    let _ = finished_tx.send(started.finish());
+                if started_tx.send(Ok(this.clone())).is_ok() {
+                    // 보내기 전에 시작을 적어, 도중에 끊겨도 처리 봇이 같은 것을 다시 받지 않게 합니다. 짝이 없으면 아무것도 쓰지 않습니다.
+                    let ticket = handed.and_then(|(device, name, to)| {
+                        let device = device.or(this)?;
+                        orders::begin(&data_dir, SHORT_WAIT, &device, &name, &to, Utc::now())
+                    });
+                    let finished = started.finish();
+                    if let Some(ticket) = &ticket {
+                        orders::close(&data_dir, SHORT_WAIT, ticket, orders::end_of(&finished));
+                    }
+                    let _ = finished_tx.send(finished);
                 }
             }
         }
@@ -741,7 +767,9 @@ fn cmd_item(cmd: ItemCmd) -> anyhow::Result<()> {
         ItemCmd::Add(add) => {
             // 프로그램의 --update allow는 켜는 걸음(값을 찍고 y나 --yes를 받음)을 거칩니다. notify는 지금처럼 더합니다
             // (새 항목은 알리기만입니다). 값은 --update allow가 있을 때만 Some이고, 그 안은 --yes가 있었는지입니다.
+            // never는 묻지 않고(--yes가 함께 와도 같음) 한 번의 저장으로 손대지 않음인 항목을 더합니다.
             let mut turn_on_yes = None;
+            let mut never = false;
             let req = match add {
                 ItemAddCmd::Tool {
                     path,
@@ -768,8 +796,10 @@ fn cmd_item(cmd: ItemCmd) -> anyhow::Result<()> {
                     update,
                     yes,
                 } => {
-                    if let Some(UpdateArg::Allow) = update {
-                        turn_on_yes = Some(yes);
+                    match update {
+                        Some(UpdateArg::Allow) => turn_on_yes = Some(yes),
+                        Some(UpdateArg::Never) => never = true,
+                        Some(UpdateArg::Notify) | None => {}
                     }
                     AddItem {
                         kind: ItemKind::Program,
@@ -806,6 +836,7 @@ fn cmd_item(cmd: ItemCmd) -> anyhow::Result<()> {
                     let mut term = terminal(yes, &mut err, &mut answer);
                     turn_on::add(&cfg_path, &home, &current_dir()?, req, &mut term)?
                 }
+                None if never => manage::add_item_never(&cfg_path, &home, &current_dir()?, req)?,
                 None => manage::add_item_noted(&cfg_path, &home, &current_dir()?, req)?,
             };
             for notice in notices {
@@ -843,9 +874,10 @@ fn cmd_item(cmd: ItemCmd) -> anyhow::Result<()> {
                 } else {
                     source.map(Some)
                 },
-                // --update notify는 키를 지웁니다. allow는 켜는 걸음이 찍은 값과 함께 넣습니다.
+                // --update notify는 키를 지우고 never는 그 값을 적습니다. allow는 켜는 걸음이 찍은 값과 함께 넣습니다.
                 update: match update {
                     Some(UpdateArg::Notify) => Some(SetOpinion::Notify),
+                    Some(UpdateArg::Never) => Some(SetOpinion::Never),
                     Some(UpdateArg::Allow) | None => None,
                 },
             };
@@ -989,12 +1021,24 @@ fn item_unfit(cfg: &Config, item: &ItemConfig) -> Option<update::line::Skip> {
     update::target::refuse_device(cfg, device)
 }
 
+// 의견이 알리기만인 프로그램의 의견 칸입니다. 봇이 까는 장비면 `의견 봇에게 맡김`이고, 장비 탓에 올리지 않거나
+// (update::target::refuse_device) 장비를 정할 수 없으면 `의견 알리기만`입니다.
+fn notify_text(cfg: &Config, item: &ItemConfig) -> &'static str {
+    let device = cfg
+        .item_device(item)
+        .and_then(|name| cfg.devices.iter().find(|device| device.name == name));
+    match device {
+        Some(device) if update::target::refuse_device(cfg, device).is_none() => "의견 봇에게 맡김",
+        Some(_) | None => "의견 알리기만",
+    }
+}
+
 // 등록한 항목을 한 줄씩 보여 줍니다: 장비(정해지지 않았으면 "—"), 종류, 이름, 구분(프로그램에는 구분이 없어 언제나 "—"),
-// 도구는 폴더·(origin이 아니면) 원격 이름·딸린 스킬 수, 프로그램은 (적었으면) 명령과 읽는 곳, 그리고 의견(`의견 올려도 됨`이나 `의견 알리기만`,
-// 올려도 됨인데 장비 탓에 올리지 않으면 `의견 올려도 됨 (올리지 않음: <까닭>)`).
+// 도구는 폴더·(origin이 아니면) 원격 이름·딸린 스킬 수, 프로그램은 (적었으면) 명령과 읽는 곳, 그리고 의견(`의견 올려도 됨`,
+// 올려도 됨인데 장비 탓에 올리지 않으면 `의견 올려도 됨 (올리지 않음: <까닭>)`, 알리기만이면 notify_text, `의견 손대지 않음`).
 // 글 줄은 이 장비의 항목이 먼저이고, --device를 주면 그 장비의 항목만 보입니다.
 // JSON은 설정 순서의 [{device?, kind, name, scope?, path?, remote?, command?, source?, update?, unfit?, skills}]이고, 프로그램 줄에는 scope가 없고
-// update("allow"나 "notify")가 있으며, 올려도 됨인데 장비 탓에 올리지 않는 줄에만 unfit("company-server", "company-alias", "no-alias")이 있습니다.
+// update("allow", "notify", "never")가 있으며, 올려도 됨인데 장비 탓에 올리지 않는 줄에만 unfit("company-server", "company-alias", "no-alias")이 있습니다.
 fn item_list(
     cfg: &Config,
     home: &std::path::Path,
@@ -1086,7 +1130,8 @@ fn item_list(
                     update::line::device_skip_text(&skip).unwrap_or_default()
                 ),
                 (Opinion::Allow, None) => "의견 올려도 됨".to_string(),
-                (Opinion::Notify, _) => "의견 알리기만".to_string(),
+                (Opinion::Notify, _) => notify_text(cfg, item).to_string(),
+                (Opinion::Never, _) => "의견 손대지 않음".to_string(),
             });
         }
         print_row(&cells);

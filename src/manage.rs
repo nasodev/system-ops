@@ -173,11 +173,12 @@ pub struct EditItem {
 }
 
 // 의견을 고치는 요청입니다. 올려도 됨은 켜는 걸음이 찍고 받아 낸 값(Confirmed)과 함께만 줄 수 있고, 설정 저장의 잠금
-// 안에서 다시 지은 값이 그 값과 같을 때만 저장합니다. 알리기만은 견주지 않고 저장합니다(키를 지웁니다).
+// 안에서 다시 지은 값이 그 값과 같을 때만 저장합니다. 알리기만과 손대지 않음은 견주지 않고 저장합니다(알리기만은 키를 지웁니다).
 #[derive(Clone)]
 pub enum SetOpinion {
     Notify,
     Allow(Confirmed),
+    Never,
 }
 
 // 켜는 걸음의 차례 1이 지은 것입니다. 찍을 값과, 그 항목이 이미 올려도 됨이었는지입니다.
@@ -1417,7 +1418,8 @@ pub fn remove_handoff(cfg_path: &Path, raw: &str) -> anyhow::Result<()> {
 // ---- 장비 항목 ----
 
 // 앞뒤 공백을 뗀 글입니다. 빈 글은 적지 않은 것(None)으로 봅니다.
-fn filled(text: Option<&str>) -> Option<String> {
+// 버전을 적은 올리기가 넘긴 것의 짝을 찾는 곳(main.rs)도 장비를 target_device와 같게 읽으려고 부릅니다.
+pub fn filled(text: Option<&str>) -> Option<String> {
     text.map(str::trim)
         .filter(|t| !t.is_empty())
         .map(str::to_string)
@@ -1704,6 +1706,35 @@ pub fn add_item_noted(
     cwd: &Path,
     req: AddItem,
 ) -> anyhow::Result<(ItemConfig, Vec<String>)> {
+    let opinion = if req.allow.is_some() {
+        Opinion::Allow
+    } else {
+        Opinion::Notify
+    };
+    add_item_as(cfg_path, home, cwd, req, opinion)
+}
+
+// add_item_noted와 같되 의견이 손대지 않음인 프로그램 항목을 더합니다. 확인을 묻지 않습니다.
+// 더한 뒤에 고치지 않고 한 번에 저장합니다. 둘째 저장이 실패해 손대지 않음이 빠진 항목이 남는 일이 없게 하기 위해서입니다.
+pub fn add_item_never(
+    cfg_path: &Path,
+    home: &Path,
+    cwd: &Path,
+    req: AddItem,
+) -> anyhow::Result<(ItemConfig, Vec<String>)> {
+    // 올려도 됨의 찍은 값이 함께 와도 손대지 않음입니다.
+    let req = AddItem { allow: None, ..req };
+    add_item_as(cfg_path, home, cwd, req, Opinion::Never)
+}
+
+// add_item_noted와 add_item_never의 몸입니다. opinion이 새 항목의 의견입니다.
+fn add_item_as(
+    cfg_path: &Path,
+    home: &Path,
+    cwd: &Path,
+    req: AddItem,
+    opinion: Opinion,
+) -> anyhow::Result<(ItemConfig, Vec<String>)> {
     refuse_foreign_fields(
         req.kind,
         [
@@ -1712,7 +1743,7 @@ pub fn add_item_noted(
             req.remote.is_some(),
             req.command.is_some(),
             req.source.is_some(),
-            req.allow.is_some(),
+            opinion != Opinion::Notify,
         ],
     )?;
     with_save_lock(cfg_path, |held| {
@@ -1721,7 +1752,7 @@ pub fn add_item_noted(
             item,
             device,
             local,
-        } = build_added(&mut cfg, home, cwd, &req, req.allow.is_some())?;
+        } = build_added(&mut cfg, home, cwd, &req, opinion)?;
         // 올려도 됨으로 더하는 것은 이 잠금 안에서 다시 지은 값이 찍은 값과 같을 때뿐입니다. 새 항목이라 덧붙는 줄은 없습니다.
         if let Some(confirmed) = &req.allow
             && let Some(reason) = still_printed(&cfg, &item, confirmed.printed())
@@ -1752,13 +1783,13 @@ struct Added {
 }
 
 // 등록할 항목을 지어 설정(cfg)의 항목 끝에 넣고 설정 검사까지 합니다. 파일은 건드리지 않습니다.
-// allow면 그 항목의 의견이 올려도 됨입니다. 종류에 맞지 않는 칸은 부르는 쪽이 먼저 거절합니다(refuse_foreign_fields).
+// opinion이 그 항목의 의견입니다. 종류에 맞지 않는 칸은 부르는 쪽이 먼저 거절합니다(refuse_foreign_fields).
 fn build_added(
     cfg: &mut Config,
     home: &Path,
     cwd: &Path,
     req: &AddItem,
-    allow: bool,
+    opinion: Opinion,
 ) -> anyhow::Result<Added> {
     let kind = req.kind;
     let Some(device) = target_device(cfg, req.device.as_deref())? else {
@@ -1813,9 +1844,11 @@ fn build_added(
                 .unwrap_or_else(|| default_scope(cfg, &item, home, cwd)),
         );
     }
-    if allow {
-        item.update = Some("allow".to_string());
-    }
+    item.update = match opinion {
+        Opinion::Allow => Some("allow".to_string()),
+        Opinion::Never => Some("never".to_string()),
+        Opinion::Notify => None,
+    };
     refuse_personal_company(cfg, &item)?;
     cfg.items.push(item.clone());
     cfg.validate()?;
@@ -1867,7 +1900,7 @@ pub fn preview_add_item(
         ],
     )?;
     let mut cfg = Config::load(cfg_path)?;
-    let Added { item, .. } = build_added(&mut cfg, home, cwd, req, true)?;
+    let Added { item, .. } = build_added(&mut cfg, home, cwd, req, Opinion::Allow)?;
     printed_for(&cfg, &item).map_err(|reason| not_saved(reason, false))
 }
 
@@ -1980,7 +2013,7 @@ struct Edited {
 }
 
 // 가리킨 항목(item)을 그 요청으로 고쳐 설정(cfg)에 넣고 설정 검사까지 합니다. 파일과 보고서는 건드리지 않습니다.
-// 의견은 allow면 올려도 됨, 요청이 알리기만이면 키를 지우고, 아니면 그대로 둡니다. allow면 요청에 의견이 없어도
+// 의견은 allow면 올려도 됨, 요청이 알리기만이면 키를 지우고, 손대지 않음이면 그 값을 적고, 아니면 그대로 둡니다. allow면 요청에 의견이 없어도
 // 의견을 적은 것으로 보아 프로그램이 아닌 종류는 거절합니다.
 fn build_edited(
     cfg: &mut Config,
@@ -2048,8 +2081,12 @@ fn build_edited(
     }
     if allow {
         item.update = Some("allow".to_string());
-    } else if let Some(SetOpinion::Notify) = req.update {
-        item.update = None;
+    } else {
+        match &req.update {
+            Some(SetOpinion::Notify) => item.update = None,
+            Some(SetOpinion::Never) => item.update = Some("never".to_string()),
+            Some(SetOpinion::Allow(_)) | None => {}
+        }
     }
     refuse_personal_company(cfg, &item)?;
     cfg.items[index] = item.clone();
@@ -5131,7 +5168,7 @@ name = "node"
             (bound_text(0).as_str(), bound_text(2).as_str()),
             (
                 "이 장비 표시를 이 기계에 묶었습니다",
-                "이 장비 표시를 이 기계에 묶었습니다 올려도 됨 2개를 알리기만으로 되돌렸습니다"
+                "이 장비 표시를 이 기계에 묶었습니다 올려도 됨 2개를 껐습니다"
             )
         );
         // 셋째 값이 0이라 명령은 되돌린 수의 줄을 따로 찍지 않는다.
@@ -10694,6 +10731,87 @@ path = "~/tools/demo-d"
             ),
             (1, Some("demo-t"))
         );
+    }
+
+    // demo-mini의 demo-cli를 설정에서 다시 읽는다.
+    fn mini_cli(e: &Env) -> ItemConfig {
+        Config::load(&e.cfg)
+            .unwrap()
+            .find_item_on(Some("demo-mini"), ItemKind::Program, "demo-cli")
+            .unwrap()
+            .clone()
+    }
+
+    // 손대지 않음으로 고치는 것은 찍은 값 없이 저장되고, 바탕이 바뀌어도 꺼지지 않으며 돌린 수에도 들지 않는다.
+    #[test]
+    fn an_edit_to_never_needs_no_question_and_stays_when_the_basis_changes() {
+        let e = allow_env();
+        hand_allow_all(&e);
+        let never = || EditItem {
+            update: Some(SetOpinion::Never),
+            ..keep_item()
+        };
+        assert_eq!(item_count(&e, "demo-cli", never), 0);
+        let stays = |what: &str| {
+            let item = mini_cli(&e);
+            assert_eq!(
+                (item.update.as_deref(), item.opinion()),
+                (Some("never"), Opinion::Never),
+                "{what}"
+            );
+        };
+        stays("고친 뒤");
+        let command = || EditItem {
+            command: Some(Some("demo2".into())),
+            ..keep_item()
+        };
+        assert_eq!(item_count(&e, "demo-cli", command), 0);
+        assert_eq!(mini_cli(&e).command.as_deref(), Some("demo2"));
+        stays("명령 낱말");
+        let alias = || EditDevice {
+            ssh: Some(Some("demo-other-alias".into())),
+            ..keep_device()
+        };
+        assert_eq!(dev_count(&e, "demo-mini", alias), 0);
+        stays("ssh 별칭");
+        // 알리기만으로 고치면 키가 빠진다.
+        let notify = || EditItem {
+            update: Some(SetOpinion::Notify),
+            ..keep_item()
+        };
+        item_count(&e, "demo-cli", notify);
+        assert_eq!(mini_cli(&e).update, None);
+    }
+
+    // 설정 파일을 쓰는 것이 꼭 한 번이므로, 더한 뒤에 고치는 둘째 저장이 없다.
+    #[test]
+    fn adding_a_never_item_saves_once() {
+        let e = this_env();
+        crate::config::testing::WRITES.set(0);
+        let (item, notices) = add_item_never(&e.cfg, &e.home, &e.home, prog("demo-cli")).unwrap();
+        assert_eq!(crate::config::testing::WRITES.get(), 1);
+        assert_eq!(
+            (item.update.as_deref(), item.opinion(), notices.len()),
+            (Some("never"), Opinion::Never, 0)
+        );
+        let saved = Config::load(&e.cfg).unwrap();
+        assert_eq!(
+            saved.find_item_on(Some("demo-mac"), ItemKind::Program, "demo-cli"),
+            Some(&item)
+        );
+        // 저장하지 못하면 항목도 남지 않는다. 프로그램이 아닌 종류도 거절한다.
+        let before = e.text();
+        crate::save_lock::testing::set_wait(&e.cfg, std::time::Duration::ZERO);
+        let held = crate::save_lock::testing::hold(&e.cfg);
+        add_item_never(&e.cfg, &e.home, &e.home, prog("demo-tool")).unwrap_err();
+        drop(held);
+        let skill = new_item(ItemKind::Skill, "demo-skill");
+        let err = add_item_never(&e.cfg, &e.home, &e.home, skill).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!("{}에는 의견을(를) 쓸 수 없습니다", ItemKind::Skill.ko())
+        );
+        assert_eq!(e.text(), before);
     }
 
     // ---- 저절로 알리기만으로 돌아가는 규칙 ----

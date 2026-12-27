@@ -348,7 +348,7 @@ pub fn revert_all(cfg: &mut Config) -> usize {
 pub fn reverted_line(count: usize) -> Option<String> {
     (count > 0).then(|| {
         format!(
-            "올려도 됨이던 의견 {count}개가 알리기만으로 돌아갔습니다. 다시 켜려면 system-ops item edit program <이름> --device <장비> --update allow를 쓰세요"
+            "올려도 됨이던 의견 {count}개가 꺼졌습니다. 다시 켜려면 system-ops item edit program <이름> --device <장비> --update allow를 쓰세요"
         )
     })
 }
@@ -840,7 +840,7 @@ mod tests {
     #[test]
     fn the_reverted_line_counts_and_names_the_command() {
         assert_eq!(reverted_line(0), None);
-        let two = "올려도 됨이던 의견 2개가 알리기만으로 돌아갔습니다. 다시 켜려면 system-ops item edit program <이름> --device <장비> --update allow를 쓰세요";
+        let two = "올려도 됨이던 의견 2개가 꺼졌습니다. 다시 켜려면 system-ops item edit program <이름> --device <장비> --update allow를 쓰세요";
         assert_eq!(reverted_line(2).as_deref(), Some(two));
     }
 }

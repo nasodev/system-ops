@@ -1,5 +1,7 @@
 // 알림마다 새 것인지 정하고, 알린 키의 표에서 이어서 안 보인 키를 잊는 일과 주간 요약의 차례입니다.
-// 이미 알린 취약점 알림도 긴급은 다음 날짜부터, 높음은 사흘 뒤 날짜부터 다시 새 것입니다. 취약점 조회(OSV)의 실패도 다음 날짜부터 다시 새 것입니다.
+// 이미 알린 취약점 알림도 긴급은 다음 날짜부터, 높음은 사흘 뒤 날짜부터 다시 새 것입니다.
+// 취약점 조회(OSV)와 최신을 읽는 조회(npm, GitHub, endoflife)의 실패도 다음 날짜부터 다시 새 것입니다.
+// 봇이 깔 수 있는 프로그램의 새 버전 알림은 버전이 바뀔 때마다 새 것입니다(봇 판단 설계 4.5절).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,7 +9,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::agent::model::{Kind, Notice};
 use crate::agent::state::ToldEntry;
-use crate::lookup::OSV;
+use crate::lookup::{ENDOFLIFE, GITHUB, NPM, OSV};
 use crate::model::Severity;
 
 // 알린 키가 세는 실행에서 이만큼 이어서 안 보이면 표에서 지웁니다.
@@ -16,9 +18,13 @@ pub const FORGET_AFTER: u8 = 3;
 // 주간 요약의 간격입니다.
 pub const WEEK: chrono::Duration = chrono::Duration::days(7);
 
-// 이미 알린 취약점 알림이 다시 새 것이 되는 간격입니다(긴급, 높음). 긴급의 것은 OSV 조회의 실패에도 씁니다.
+// 이미 알린 취약점 알림이 다시 새 것이 되는 간격입니다(긴급, 높음). 긴급의 것은 DAILY_LOOKUPS의 실패에도 씁니다.
 const AGAIN_URGENT: chrono::Duration = chrono::Duration::days(1);
 const AGAIN_HIGH: chrono::Duration = chrono::Duration::days(3);
+
+// 실패가 이어지는 동안 날마다 다시 알리는 조회입니다. OSV가 막히면 새 취약점을, 나머지 셋이 막히면 새 버전(급한 고침 판 포함)을
+// 통째로 놓칠 수 있습니다. 낡은 최신을 그대로 쓰므로 그 항목은 목록에도 실리지 않을 수 있습니다.
+const DAILY_LOOKUPS: [&str; 4] = [OSV, NPM, GITHUB, ENDOFLIFE];
 
 // 이번 실행이 무엇을 했는지입니다. good_check는 점검이 잘 끝남, planned는 고르기를 함입니다.
 #[derive(Clone, Copy, Debug)]
@@ -29,7 +35,8 @@ pub struct RunFacts {
 
 // 표에 없는 키의 알림이 새 것입니다. 표에 있는 키가 이번에 보이면 그 줄의 missed를 0으로 하고,
 // 보이지 않으면 이 실행이 그 키를 세는 실행일 때만 missed를 1 올려 FORGET_AFTER에 닿으면 지웁니다. 표에 줄을 넣지 않습니다.
-// 표에 있는 키라도 취약점의 긴급·높음과 OSV 조회의 실패는 마지막으로 알린 날짜에서 간격이 지났으면 다시 새 것입니다. first와 last는 바꾸지 않습니다.
+// 표에 있는 키라도 취약점의 긴급·높음과 DAILY_LOOKUPS의 실패는 마지막으로 알린 날짜에서 간격이 지났으면 다시 새 것입니다. first와 last는 바꾸지 않습니다.
+// 봇이 깔 수 있는 항목의 새 버전 알림은 알린 버전과 다르면 다시 새 것입니다(is_new_version).
 pub fn settle_fresh(
     told: &mut BTreeMap<String, ToldEntry>,
     notices: &mut [Notice],
@@ -42,8 +49,9 @@ pub fn settle_fresh(
     for notice in notices.iter_mut() {
         match told.get_mut(&notice.key) {
             Some(entry) => {
-                notice.fresh = again_after(notice)
-                    .is_some_and(|gap| reached(entry.last_said(), gap, now, day));
+                notice.fresh = is_new_version(notice, entry)
+                    || again_after(notice)
+                        .is_some_and(|gap| reached(entry.last_said(), gap, now, day));
                 entry.missed = 0;
             }
             None => notice.fresh = true,
@@ -59,11 +67,29 @@ pub fn settle_fresh(
     });
 }
 
+// 봇이 깔 수 있는 항목의 새 버전 알림이 알린 것과 다른 버전을 말하는가입니다. 알리기만 하는 항목은 버전이 바뀌어도 새 것이 아닙니다.
+// 버전을 적지 않던 옛 줄은 새 것으로 보지 않고 이번 버전만 채웁니다(판을 바꾼 날 모두 새 것이 되지 않게). 언제 알렸는지는 비워 둡니다.
+fn is_new_version(notice: &Notice, entry: &mut ToldEntry) -> bool {
+    if notice.kind != Kind::Newer
+        || notice.hands.as_str() != "install"
+        || notice.latest.as_str().is_empty()
+    {
+        return false;
+    }
+    match &entry.version {
+        Some(told) if !told.as_str().is_empty() => *told != notice.latest,
+        _ => {
+            entry.version = Some(notice.latest.clone());
+            false
+        }
+    }
+}
+
 // 이미 알린 알림이 다시 새 것이 되는 간격입니다. 없으면 주간 요약 때만 다시 실립니다.
 // 실패한 올리기의 알림도 높음이라 종류를 먼저 봅니다.
-// OSV 조회의 실패는 이어지는 동안 새 취약점을 통째로 놓칠 수 있어 등급과 상관없이 긴급과 같은 간격입니다. 다른 조회의 실패는 다시 오지 않습니다.
+// DAILY_LOOKUPS의 실패는 등급과 상관없이 긴급과 같은 간격입니다. 다른 조회의 실패는 다시 오지 않습니다.
 fn again_after(notice: &Notice) -> Option<chrono::Duration> {
-    if notice.kind == Kind::Lookup && notice.word.as_str() == OSV {
+    if notice.kind == Kind::Lookup && DAILY_LOOKUPS.contains(&notice.word.as_str()) {
         return Some(AGAIN_URGENT);
     }
     if notice.kind != Kind::Vuln {
@@ -140,6 +166,8 @@ mod tests {
             latest: Ver::of(None),
             since: "2026-12-21T07:03:10Z".parse().unwrap(),
             count: None,
+            hands: Word::none(),
+            why: Word::none(),
         }
     }
     fn told(keys: &[&str]) -> BTreeMap<String, ToldEntry> {
@@ -151,6 +179,8 @@ mod tests {
                         first: "2026-12-20T07:00:00Z".parse().unwrap(),
                         missed: 0,
                         last: None,
+                        version: None,
+                        version_at: None,
                     },
                 )
             })
@@ -390,6 +420,8 @@ mod tests {
             first: local(first),
             missed: 0,
             last: last.map(local),
+            version: None,
+            version_at: None,
         };
         let mut table = BTreeMap::from([(key.clone(), entry.clone())]);
         let mut notices = [said];
@@ -447,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_osv_lookup_is_new_again_from_the_next_local_date() {
+    fn a_failed_vuln_or_latest_lookup_is_new_again_from_the_next_local_date() {
         for (now, want) in [
             ("2026-12-21T07:03:10+09:00", false), // 알린 그때
             ("2026-12-21T23:59:50+09:00", false), // 같은 날짜의 끝
@@ -455,22 +487,26 @@ mod tests {
             ("2026-12-22T07:00:05+09:00", true),  // 다음 날 아침. 24시간에서 3분 5초 모자람
             ("2026-12-24T07:00:05+09:00", true),  // 알리지 못한 채 사흘이 지나도 새 것
         ] {
-            assert_eq!(lookup_again("osv", "lookup:osv", now), want, "{now}");
+            for word in ["osv", "npm", "github", "endoflife"] {
+                let key = format!("lookup:{word}");
+                assert_eq!(lookup_again(word, &key, now), want, "{word} {now}");
+            }
         }
     }
 
     #[test]
-    fn the_other_failed_lookups_do_not_come_again() {
+    fn only_the_vuln_and_latest_lookups_come_again() {
         let month = "2027-01-20T07:00:05+09:00";
         let again: Vec<&str> = LOOKUPS
             .into_iter()
             .filter(|(_, word, key)| lookup_again(word, key, month))
             .map(|(_, word, _)| word)
             .collect();
-        assert_eq!((again, LOOKUPS.len()), (vec!["osv"], 7)); // 나머지 여섯은 한 달이 지나도 새 것이 아님
+        let want = vec!["npm", "github", "endoflife", "osv"];
+        assert_eq!((again, LOOKUPS.len()), (want, 7)); // 나머지 셋(github-token, kev, epss)은 한 달이 지나도 새 것이 아님
     }
 
-    // 낱말이 없는 조회 실패는 등급이 긴급이어도 다시 오지 않습니다(osv의 것은 위의 시험).
+    // 낱말이 없는 조회 실패는 등급이 긴급이어도 다시 오지 않습니다(다시 오는 조회는 위의 시험).
     #[test]
     fn only_urgent_and_high_vulns_come_again() {
         let month = "2027-01-20T07:00:05+09:00";
@@ -488,5 +524,57 @@ mod tests {
             );
         }
         assert!(again(Kind::Vuln, Some(Severity::High), SAID, None, month)); // 거울
+    }
+
+    #[test]
+    fn a_changed_version_is_fresh_only_for_what_the_bot_installs() {
+        let key = "newer:demo-mini/demo-cli:behind";
+        let some = |version: &str| Some(Ver::of(Some(version)));
+        // (종류, 봇이 할 일, 이번 버전, 적힌 버전) → (새 것인가, 돌린 뒤 적힌 버전)
+        let run = |kind, hands: &'static str, latest: &str, version: Option<Ver>| {
+            let version_at = version.is_some().then(|| local(BEFORE));
+            let entry = ToldEntry {
+                version,
+                version_at,
+                ..told(&[key])[key].clone()
+            };
+            let mut table = BTreeMap::from([(key.to_string(), entry)]);
+            let mut notices = [Notice {
+                kind,
+                hands: Word::fixed(hands),
+                latest: Ver::of(Some(latest)),
+                ..notice(key, false)
+            }];
+            let none = BTreeSet::new();
+            settle_fresh(&mut table, &mut notices, &GOOD, &none, local(SAID), &kst);
+            // 알린 때는 여기서 옮기지 않습니다. 옛 줄을 채워도 언제 알렸는지는 모릅니다.
+            assert_eq!(table[key].version_at, version_at);
+            (notices[0].fresh, table[key].version.clone())
+        };
+        let newer = |hands, latest, version| run(Kind::Newer, hands, latest, version);
+        // 버전이 다르면 새 것이고, 알릴 때까지 적힌 버전은 그대로다
+        assert_eq!(
+            newer("install", "1.3.1", some("1.3.0")),
+            (true, some("1.3.0"))
+        );
+        assert_eq!(
+            newer("install", "1.3.0", some("1.3.0")),
+            (false, some("1.3.0"))
+        );
+        // 버전이 없는 옛 줄은 채우기만 한다
+        assert_eq!(newer("install", "1.3.0", None), (false, some("1.3.0")));
+        // 버전을 읽지 못했으면 지금 규칙이고 적힌 것을 지우지 않는다
+        assert_eq!(newer("install", "", some("1.3.0")), (false, some("1.3.0")));
+        assert_eq!(newer("install", "", None), (false, None));
+        // 알리기만 하는 항목, 봇이 할 일이 없는 옛 줄, 다른 종류는 지금 규칙이다
+        assert_eq!(
+            newer("notify", "1.3.1", some("1.3.0")),
+            (false, some("1.3.0"))
+        );
+        assert_eq!(newer("notify", "1.3.0", None), (false, None));
+        assert_eq!(newer("", "1.3.1", some("1.3.0")), (false, some("1.3.0")));
+        for kind in [Kind::Ended, Kind::Failed, Kind::Unfit] {
+            assert_eq!(run(kind, "install", "1.3.1", None), (false, None));
+        }
     }
 }

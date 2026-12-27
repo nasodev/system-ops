@@ -3,7 +3,7 @@
 #   맥 실행 파일의 check → 컨테이너를 ssh로 다른 장비로 읽음(.bashrc의 PATH, perl 감춤, 멈춤, 호스트 키, ssh 죽임, docker가 없는 서버의 떠 있는 것, 가짜 docker와 저장소를 둔 서버의 떠 있는 것, 회사 서버와 ssh 별칭이 같은 개인 서버에는 떠 있는 것을 묻지 않음)
 #   맥 실행 파일의 update → 컨테이너의 가짜 Claude 설치 프로그램을 올림(dry-run, 3일, 기록과 잠금, 실패, 잠금에 막힘, 회사 서버, 다음 점검의 기록과 실패 결과, 취약점 조회(osv)가 닫힌 포트라 실패한 것이 두 보고서에 보임. 나온 날은 맥 쪽의 가짜 조회 fake-dates.pl)
 #   맥 실행 파일의 ui → 화면 서버의 POST /api/update(알리기만은 접속 없이 거절, 올려도 됨은 올림, 기록의 길 s, 다음 점검의 길 screen)
-#   맥 실행 파일의 agent → 이 장비를 이 맥에 묶고 깨움(0) → 목록(--json. 취약점 조회 실패의 알림도) → 올리기(--allowed) → 알렸음 → 다시 깨움(10). 릴리스 실행 파일에 시험이 쓰는 환경 변수 이름이 없음
+#   맥 실행 파일의 agent → 이 장비를 이 맥에 묶고 깨움(0) → 목록(--json. 취약점 조회 실패의 알림도) → 올리기(--allowed) → 알렸음 → 다시 깨움(10). 릴리스 실행 파일에 시험이 쓰는 환경 변수 이름이 없음. 끝에서는 봇 둘의 길: 목록(ssh 별칭이 없음) → 넘기기(order) → 받기(orders) → 버전을 적은 올리기(--to) → 받을 것 없음(10), 조회 봇의 훅(guard)의 허용과 거절, 봇이 한 일(did)이 다음 점검의 보고서에 보임(29단계)
 #   맥 실행 파일의 project sync → 컨테이너의 맨몸 저장소를 그 프로젝트만 읽는 임시 열쇠와 임시 홈의 known_hosts 로 받아 와 깨끗한 복사본으로 점검(받아 옴 → 원격에 커밋을 더해 다시 받아 옴 → 바뀐 것 없음 → 열쇠를 빼면 받아 오지 못함과 project.sync-failed)
 #   맥 실행 파일의 설정 폴더에 지어낸 GitHub 토큰 파일을 둠 → github_api 가 가짜 조회(api.github.com 이 아닌 주소)라 토큰을 싣지 않고 물음(요청은 받음, Authorization 머리 없음, 데이터 폴더와 남긴 출력에 토큰 없음)
 #   맥 실행 파일의 update → 3일 대기의 보안 예외: 취약점 조회(osv)가 닫혀 있어도 올리고 줄의 꼬리로 알림(13·14·17·18·21단계), 가짜 조회가 악성이라고 답한 버전은 깔리지 않음(26단계), 조회 주소가 기본값이 아니면 급한 취약점이 있어도 예외가 열리지 않고 깔린 버전은 묻지도 않음(27단계), 자기 조각이 있는 npm 전역 꾸러미도 그때는 평소대로 올리고 조각의 문서를 묻지 않음(28단계)
@@ -613,7 +613,8 @@ cp "$tmp/ssh-admin.conf" "$tmp/ssh-update.conf"
 sed 's/^Host sysops-e2e$/Host sysops-e2e-corp/' "$tmp/ssh-admin.conf" >> "$tmp/ssh-update.conf"
 [ "$(grep -cx 'Host sysops-e2e-corp' "$tmp/ssh-update.conf" || true)" = 1 ] || fail "올리기 걸음들의 ssh 설정에 별칭 sysops-e2e-corp 의 블록이 하나가 아닙니다: $(cat "$tmp/ssh-update.conf")"
 
-# 맥의 system-ops를 올리기 걸음들의 ssh 설정으로 한 번 돌립니다(인자는 그대로 넘김). 13~17단계와 19단계의 update, 21단계의 device·item·agent·update 명령, 22~24단계의 identity·project 명령, 26~28단계의 update 가 이것으로 돕니다(받아 오는 ssh 는 이 ssh 설정을 읽지 않습니다).
+# 맥의 system-ops를 올리기 걸음들의 ssh 설정으로 한 번 돌립니다(인자는 그대로 넘김). 13~17단계와 19단계의 update, 21단계의 device·item·agent·update 명령, 22~24단계의 identity·project 명령, 26~28단계의 update, 29단계의 agent·update 명령이 이것으로 돕니다(받아 오는 ssh 는 이 ssh 설정을 읽지 않습니다).
+# 표준 입력은 그대로 물려줍니다. 줄 것이 있으면 <<< 로만 줍니다(파이프 뒤에 두면 서브셸에서 돌아 up_rc 가 사라집니다).
 # 출력은 $tmp/up.out·.err에 남기고 들여 보이며, 종료 코드는 up_rc에 둡니다. 모두 이어 붙인 것은 $tmp/up.all 입니다(25단계가 봅니다).
 mac_update() {
   local start=$SECONDS
@@ -908,6 +909,9 @@ mac_update device edit demo-server --ssh sysops-e2e
 [ "$up_rc" -eq 0 ] || fail "demo-server 의 ssh 별칭을 sysops-e2e 로 되돌리지 못했습니다"
 # 준비 2: 18단계가 올린 가짜 Claude 를 2.1.97 로 되돌립니다(16단계와 같은 꼴. ~/fq-fail 은 두지 않습니다).
 admin 'ln -sf "$HOME/.local/share/claude/versions/2.1.97" "$HOME/.local/bin/claude" && rm "$HOME/.local/share/claude/versions/2.1.98"' || fail "가짜 Claude 를 2.1.97 로 되돌리지 못했습니다"
+# 가짜 서버의 올리기 기록도 지웁니다. 버전만 되돌리면 2.1.98 을 올렸다는 18단계의 기록과 읽은 버전 2.1.97 이 어긋나 실패한 시도로 읽히고, agent wake 는 같은 버전으로 다시 깨우지 않습니다.
+# 기록 파일이 없으면 기록 없음으로 읽힙니다. 이 뒤에는 이 파일의 줄을 세거나 앞의 기록에 기대는 걸음이 없고, 아래의 update --allowed 가 파일을 새로 만듭니다.
+admin 'rm "$HOME/.local/state/system-ops/updates.log"' || fail "가짜 서버의 updates.log 를 지우지 못했습니다"
 
 # 이 장비 demo-mac 을 등록하며 표시를 이 맥에 묶습니다. 릴리스 실행 파일이라 이 맥의 고유 값을 절대 경로의 프로그램으로 읽습니다.
 # 고유 값은 어디에도 적히지 않고, 해시만 임시 설정 폴더의 this-device.bound 에 남았다가 정리(trap)가 임시 폴더와 함께 지웁니다.
@@ -927,7 +931,7 @@ mac_update item edit program claude --device demo-server --update allow --yes
 # 상태 파일(agent.json)이 없으니 첫 깨움은 주간 요약입니다. 올려도 됨인 demo-server 의 claude 는 5일 된 2.1.98 이 올릴 것입니다.
 mac_update agent wake
 [ "$up_rc" -eq 0 ] || fail "agent wake 가 깨움(0)이 아니라 종료 코드 $up_rc 로 끝났습니다"
-[ "$(grep -c '' "$tmp/up.out")" = 1 ] && grep -Eqx '깨움: 올릴 것 1, 새 알림 [0-9]+, 주간 요약' "$tmp/up.out" || fail "agent wake 의 표준 출력이 깨움: 올릴 것 1, 새 알림 N, 주간 요약 한 줄이 아닙니다"
+[ "$(grep -c '' "$tmp/up.out")" = 1 ] && grep -Eqx '깨움: 올릴 것 1, 새 알림 [0-9]+, 주간 요약' "$tmp/up.out" || fail "agent wake 의 표준 출력이 깨움: 올릴 것 1, 새 알림 N, 주간 요약 한 줄이 아닙니다 / 지금 목록: $(env -i "${mac_env[@]}" "$mac_bin" agent list --json 2>&1 || true)"
 [ ! -s "$tmp/up.err" ] || fail "깨운 agent wake 가 표준 오류에 찍었습니다"
 ok "agent wake가 깨움(0)"
 
@@ -936,6 +940,9 @@ mac_update agent list --json
 [ "$(grep -c '' "$tmp/up.out")" = 1 ] || fail "agent list --json 이 한 줄이 아닙니다"
 grep -qF '"upgrades":[{"device":"demo-server","item":"claude","from":"2.1.97","to":"2.1.98"}]' "$tmp/up.out" || fail "agent list --json 의 upgrades 가 demo-server claude 2.1.97 → 2.1.98 하나가 아닙니다"
 cp "$tmp/up.out" "$tmp/list.json"
+# 맞는 까닭으로 깨웠는지 봅니다. 무늬는 demo-server 의 claude 줄 하나 안에서만 봅니다(줄의 끝인 짝 없는 }를 넘지 않습니다).
+ready='"device":"demo-server","item":"claude",([^{}]|\{[^{}]*\})*"hands":"install",([^{}]|\{[^{}]*\})*"settled":\{"version":"2\.1\.98"[^{}]*\},([^{}]|\{[^{}]*\})*"last":null'
+grep -Eq "$ready" "$tmp/list.json" || fail "demo-server claude의 줄이 깔 수 있음, 3일이 지난 2.1.98, 지난 시도 없음이 아닙니다: $(cat "$tmp/list.json")"
 ok "agent list --json에 올릴 것"
 # 깨운 점검도 취약점을 묻지 못했으므로 목록에 조회 실패의 알림(kind lookup, word osv)이 있습니다. 아는 취약점이 없으니 vuln 알림은 없습니다.
 osv_notice='"kind":"lookup"[^}]*"word":"osv"'
@@ -1115,7 +1122,7 @@ left_nowhere "$github_token" "GitHub 토큰의 글자가 남았습니다"
 ok "데이터 폴더와 남긴 출력에 GitHub 토큰의 글자가 없음"
 
 # ---------- 26·27단계의 준비 (확인 없음) ----------
-# 여기부터 설정의 osv 도 가짜 조회입니다. 앞의 걸음들은 osv 가 닫힌 포트인 것에 기대므로(14·21단계의 조회 실패, 올린 줄의 꼬리) 두 걸음과 28단계를 끝에 둡니다. kev 는 닫힌 채입니다.
+# 여기부터 설정의 osv 도 가짜 조회입니다. 앞의 걸음들은 osv 가 닫힌 포트인 것에 기대므로(14·21단계의 조회 실패, 올린 줄의 꼬리) 두 걸음과 28·29단계를 끝에 둡니다. kev 는 닫힌 채입니다.
 # 번호와 권고는 모두 지어낸 것입니다. 상세의 칸은 src/lookup/osv.rs 시험의 demo_detail 이 짓는 꼴입니다.
 sed "s|^osv = .*|osv = \"http://127.0.0.1:$dates_port\"|" "$mac/config/config.toml" > "$tmp/config.toml.new"
 mv "$tmp/config.toml.new" "$mac/config/config.toml"
@@ -1246,5 +1253,78 @@ if grep -qF -- '--min-release-age-exclude' <<< "$args"; then fail "예외가 아
 ok "가짜 npm 이 받은 install 은 @demo/tool@3.1.1 하나이고 나이 검사에서 빼는 인자가 없음"
 if grep -qxF 'authorization yes' "$tmp/dates/requests.log"; then fail "가짜 조회가 Authorization 머리를 받았습니다"; fi
 ok "npm 문서를 묻는 요청에도 Authorization 머리가 없음"
+
+# ---------- 29. 봇 둘 ----------
+step "29. 조회 봇이 넘긴 것만 처리 봇이 받아 깔고, 봇이 한 일이 다음 점검까지 이어진다"
+# 28단계가 남긴 자리입니다: demo-tool 은 3.1.1 이고 고친 버전 3.1.2 는 하루 된 버전, claude 는 2.1.98 이고 고친 버전 2.1.99 도 하루 된 버전입니다. kev 는 닫힌 채입니다.
+# (가) 목록. 깨움의 코드는 앞 단계들의 알림에 달려 있어 0·10·11 을 가리지 않고, 돌지 못함(1)만 아니면 됩니다. 28단계가 더한 demo-tool 은 이 깨움의 점검이 처음 읽습니다.
+# 목록은 만든 지 한 시간이 지나면 넘길 수 없으므로 (가)와 (나) 사이에 오래 걸리는 것을 두지 않습니다.
+asked_before="$(grep -c '^authorization ' "$tmp/dates/requests.log" || true)"
+mac_update agent wake
+[ "$up_rc" -ne 1 ] || fail "agent wake 가 돌지 못하고 종료 코드 1 로 끝났습니다: $(cat "$tmp/up.err")"
+asked_after="$(grep -c '^authorization ' "$tmp/dates/requests.log" || true)"
+[ "$asked_after" -gt "$asked_before" ] || fail "agent wake 가 가짜 조회에 아무것도 묻지 않았습니다 ($asked_before → $asked_after)"
+if grep -qxF 'authorization yes' "$tmp/dates/requests.log"; then fail "가짜 조회가 Authorization 머리를 받았습니다"; fi
+mac_update agent list --json
+[ "$up_rc" -eq 0 ] || fail "agent list --json 이 종료 코드 $up_rc 로 끝났습니다"
+[ "$(grep -c '' "$tmp/up.out")" = 1 ] || fail "agent list --json 이 한 줄이 아닙니다"
+# demo-tool 의 줄 하나를 칸의 차례대로 봅니다(차례는 src/agent/model.rs 의 Item). 3일이 지난 더 높은 버전이 없어 settled 는 null 입니다.
+# exploited 는 kev 를 읽지 못했으므로 null 이어야 합니다. false 이면 모르는 것을 "악용되지 않음"으로 적은 것입니다.
+tool_row='"device":"demo-server","item":"demo-tool","deviceKind":"server","reach":"ssh","hands":"install","install":"npm-global","method":"run","daemon":false,"version":"3\.1\.1","latest":\{"version":"3\.1\.2","ageHours":[0-9][0-9]*,"malicious":"clean"\},"settled":null,"fix":\{"version":"3\.1\.2","ageHours":[0-9][0-9]*,"malicious":"clean"\},"vuln":\{[^{}]*"exploited":null'
+grep -Eq "$tool_row" "$tmp/up.out" || fail "agent list --json 의 demo-tool 줄이 깔 수 있음, 3.1.1, 하루 된 3.1.2(최신이고 고친 버전), 악용 여부는 모름이 아닙니다: $(cat "$tmp/up.out")"
+# 웹을 읽는 봇이 받는 글이라 장비에 들어가는 별칭이 어느 칸에도 없어야 합니다.
+if grep -qF '"ssh":' "$tmp/up.out"; then fail "agent list --json 에 ssh 칸이 있습니다: $(cat "$tmp/up.out")"; fi
+if grep -qF 'sysops-e2e' "$tmp/up.out"; then fail "agent list --json 에 ssh 별칭이 있습니다: $(cat "$tmp/up.out")"; fi
+ok "봇의 목록: demo-tool 의 사실(깔린 3.1.1, 하루 된 3.1.2, 악성 아님, 악용 여부는 모름)이 실리고 ssh 별칭이 없음, 깨움이 묻는 요청에도 Authorization 머리가 없음"
+
+# (나) 넘기기 → 받기 → 버전을 적은 올리기 → 받을 것 없음. 3일이 안 된 2.1.99 라 옵션 없는 올리기로는 깔리지 않던 버전입니다(15·27단계).
+mac_update agent order program claude --device demo-server --to 2.1.99 --why urgent
+[ "$up_rc" -eq 0 ] || fail "agent order 가 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.err")"
+[ "$(cat "$tmp/up.out")" = '넘겼습니다' ] || fail "agent order 의 표준 출력이 넘겼습니다 한 줄이 아닙니다: $(cat "$tmp/up.out")"
+mac_update agent orders --json
+[ "$up_rc" -eq 0 ] || fail "넘긴 것이 있는데 agent orders --json 이 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.err")"
+# 줄 전체를 견줍니다. 처리 봇에게 건너가는 칸은 이것뿐이고, 넘긴 것도 이 하나뿐이어야 합니다.
+handed='\{"schema":1,"orders":\[\{"device":"demo-server","item":"claude","deviceKind":"server","reach":"ssh","ssh":"sysops-e2e","install":"claude-native","method":"run","daemon":false,"version":"2\.1\.98","to":"2\.1\.99","why":"urgent","early":true,"at":"[0-9TZ:-]*"\}\],"cut":0\}'
+[ "$(grep -c '' "$tmp/up.out")" = 1 ] && grep -Eqx "$handed" "$tmp/up.out" || fail "agent orders --json 이 넘긴 claude 2.1.98 → 2.1.99 하나만 실은 한 줄이 아닙니다: $(cat "$tmp/up.out")"
+mac_update update program claude --device demo-server --to 2.1.99
+[ "$up_rc" -eq 0 ] || fail "버전을 적은 올리기가 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.err")"
+# 꼬리의 글은 src/update/line.rs 의 NAMED_TAIL 입니다.
+grep -qxF 'demo-server claude: 2.1.98 → 2.1.99 올림 (버전을 적어 시켜 3일 대기를 적용하지 않음)' "$tmp/up.out" || fail "버전을 적은 올리기의 줄이 꼬리(3일 대기를 적용하지 않음)가 붙은 2.1.98 → 2.1.99 올림이 아닙니다: $(cat "$tmp/up.out")"
+installs="$(admin 'grep -cx "install 2.1.99" "$HOME/fq-claude.args"' || true)"
+[ "$installs" = 1 ] || fail "가짜 Claude 가 받은 install 2.1.99 가 꼭 한 번이 아닙니다 (${installs:-0}번)"
+mac_update agent orders
+[ "$up_rc" -eq 10 ] || fail "넘긴 것을 깐 뒤의 agent orders 가 10 이 아니라 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.out" "$tmp/up.err")"
+[ "$(cat "$tmp/up.out")" = '넘긴 것이 없습니다' ] || fail "agent orders 의 표준 출력이 넘긴 것이 없습니다 한 줄이 아닙니다: $(cat "$tmp/up.out")"
+grep -Eq '"device":"demo-server","name":"claude","to":"2\.1\.99",[^{}]*"end":"ok"' "$mac/data/agent-orders.json" || fail "agent-orders.json 의 claude 2.1.99 줄에 끝(end ok)이 적히지 않았습니다: $(cat "$mac/data/agent-orders.json" 2>&1 || true)"
+ok "넘긴 것을 받아 깔고 닫힘: 넘겼습니다 → 받은 줄 하나(claude 2.1.98 → 2.1.99, 급함) → 3일이 안 된 2.1.99 를 올림(install 은 한 번) → 넘긴 것이 없습니다(10), 넘긴 것의 끝은 ok"
+
+# (다) 조회 봇의 훅. 훅은 링크를 푼 실행 파일의 경로와 견주므로, 지침 글이 찍는 풀어 쓴 경로를 씁니다.
+mac_update agent prompt --role watch
+[ "$up_rc" -eq 0 ] || fail "agent prompt --role watch 가 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.err")"
+bot_exe="$(sed -n 's/^`\([^ ]*\) agent list --json`.*/\1/p' "$tmp/up.out")"
+[ -n "$bot_exe" ] || fail "조회 봇의 지침 글에서 목록을 읽는 명령의 실행 파일 경로를 찾지 못했습니다"
+guard_log="$mac/data/agent-guard.log"
+[ ! -e "$guard_log" ] || fail "훅을 부르기 전인데 agent-guard.log 가 있습니다: $(cat "$guard_log")"
+mac_update agent guard <<< "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"$bot_exe agent list --json\"}}"
+[ "$up_rc" -eq 0 ] || fail "훅이 목록 읽기를 지나가게 하지 않고 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.out")"
+grep -qF '"permissionDecision":"allow"' "$tmp/up.out" || fail "목록 읽기에 대한 훅의 답이 allow 가 아닙니다: $(cat "$tmp/up.out")"
+mac_update agent guard <<< "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"$bot_exe update program claude --device demo-server --to 2.1.99\"}}"
+[ "$up_rc" -eq 2 ] || fail "훅이 올리기를 막는 종료 코드 2 가 아니라 $up_rc 로 끝났습니다: $(cat "$tmp/up.out")"
+grep -qF '"permissionDecision":"deny"' "$tmp/up.out" || fail "올리기에 대한 훅의 답이 deny 가 아닙니다: $(cat "$tmp/up.out")"
+[ "$(grep -c '' "$guard_log" || true)" = 2 ] || fail "agent-guard.log 가 두 줄이 아닙니다: $(cat "$guard_log" 2>&1 || true)"
+sed -n 1p "$guard_log" | grep -Eq '^[^ ]+ allow list Bash ' || fail "agent-guard.log 의 첫 줄이 목록 읽기의 허용이 아닙니다: $(cat "$guard_log")"
+sed -n 2p "$guard_log" | grep -Eq '^[^ ]+ deny command Bash ' || fail "agent-guard.log 의 둘째 줄이 올리기의 거절이 아닙니다: $(cat "$guard_log")"
+ok "조회 봇의 훅: 목록 읽기는 지나가고(0, allow) 올리기는 막힘(2, deny), agent-guard.log 에 두 줄"
+
+# (라) 처리 봇이 자기 명령으로 깐 것. 가짜 꾸러미의 버전 파일만 바꿔 깐 것으로 삼습니다. 봇의 말은 다음 점검이 읽은 버전과 견줘 표시가 붙습니다.
+admin 'printf "%s\n" 3.1.2 > "$HOME/fq-demo-tool.version"' || fail "가짜 꾸러미의 버전을 3.1.2 로 바꾸지 못했습니다"
+mac_update agent did program demo-tool --device demo-server --from 3.1.1 --to 3.1.2 --result ok
+[ "$up_rc" -eq 0 ] || fail "agent did 가 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.err")"
+[ "$(cat "$tmp/up.out")" = '적었습니다' ] || fail "agent did 의 표준 출력이 적었습니다 한 줄이 아닙니다: $(cat "$tmp/up.out")"
+mac_check "$tmp/ssh-update.conf" bot-log
+section_read_ok
+grep -Eq '"name":"demo-tool","status":"[a-z-]+","problem":null,"version":"3\.1\.2"' <<< "$compact" || fail "다음 점검이 demo-tool 3.1.2 를 읽지 못했습니다: $compact"
+grep -Eq '"botLog":\[\{"at":"[^"]+","name":"demo-tool","from":"3\.1\.1","to":"3\.1\.2","result":"ok","mark":"confirmed"\}\]' <<< "$compact" || fail "다음 점검의 보고서에 봇이 한 일(demo-tool 3.1.1 → 3.1.2, ok, confirmed) 하나가 없습니다: $compact"
+ok "봇이 한 일: agent did 로 적은 demo-tool 3.1.1 → 3.1.2 가 다음 점검의 보고서(botLog)에 실리고, 읽은 버전과 맞아 confirmed"
 
 printf '\nE2E 통과 (확인 %s개)\n' "$pass_count"

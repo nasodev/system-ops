@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { KNOWN_SOURCES, itemCandidate, itemView } from "../test/fixtures";
-import type { KnownSourceView } from "../types";
+import type { ItemView, KnownSourceView } from "../types";
 import {
   GROUP_LABEL,
   ITEM_KIND_LABEL,
@@ -331,11 +331,27 @@ describe("candidate groups", () => {
 
 describe("opinion", () => {
   it("의견의 이름표와 돌린 수의 글", () => {
-    expect([opinionLabel("notify"), opinionLabel("allow")]).toEqual(["알리기만", "올려도 됨"]);
+    const label = (overrides: Partial<ItemView>) =>
+      opinionLabel(itemView({ device: "demo-mac", ...overrides }));
+    expect([label({ update: "notify" }), label({ update: "allow" })]).toEqual([
+      "봇에게 맡김",
+      "올려도 됨",
+    ]);
     expect([opinionsRevertedText(0), opinionsRevertedText(undefined)]).toEqual([null, null]);
     expect(opinionsRevertedText(2)).toBe(
-      "올려도 됨이던 의견 2개가 알리기만으로 돌아갔습니다. 다시 켜려면 그 항목에 보이는 명령을 터미널에서 치세요.",
+      "올려도 됨이던 의견 2개가 꺼졌습니다. 다시 켜려면 그 항목에 보이는 명령을 터미널에서 치세요.",
     );
+  });
+
+  it("봇이 깔지 않는 장비와 장비가 없는 항목은 알리기만이고, 손대지 않음은 장비를 보지 않는다", () => {
+    const label = (overrides: Partial<ItemView>) =>
+      opinionLabel(itemView({ device: "demo-mac", ...overrides }));
+    expect(label({ update: "notify", tellOnly: true })).toBe("알리기만");
+    expect(label({ update: "notify", device: null })).toBe("알리기만");
+    for (const place of [{}, { tellOnly: true }, { device: null }]) {
+      expect(label({ update: "never", ...place })).toBe("손대지 않음");
+      expect(label({ update: "allow", ...place })).toBe("올려도 됨");
+    }
   });
 
   it("다른 장비에 모두 등록은 의견을 베끼지 않는다", () => {
