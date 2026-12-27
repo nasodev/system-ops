@@ -12,7 +12,6 @@ use crate::rules::program::ProgramSource;
 use crate::update::choose::FactsAsk;
 use crate::update::dates::DatesProblem;
 use crate::update::exception::Fact;
-use crate::update::pick::WAIT;
 use crate::update::version::{Candidate, Exact3};
 use crate::versions::compare_versions;
 
@@ -30,6 +29,8 @@ pub struct Ask {
     pub key: Option<PackageKey>,
     /// 보고서에 이 항목의 취약점 결과가 있다.
     pub flagged: bool,
+    /// `settled`가 되기까지 나온 때에서 지나야 하는 시간. 0이면 나온 것 모두다.
+    pub wait: chrono::Duration,
 }
 
 /// 버전 하나의 악성 여부: 악성 기록이 없음, 악성으로 알려짐, 읽지 못함(묻지 못한 것도), 물을 길이 없음.
@@ -48,7 +49,7 @@ pub struct Answer {
     pub dates: Option<Vec<Candidate>>,
     /// 깔린 것보다 높은 가장 새 버전. 보고서의 것과 판 목록의 것 가운데 높은 쪽이다.
     pub latest: Option<String>,
-    /// 나온 지 72시간이 지났고 깔린 것보다 높은 가장 높은 버전.
+    /// 나온 지 물음의 기다림(`Ask::wait`)이 지났고 깔린 것보다 높은 가장 높은 버전.
     pub settled: Option<String>,
     /// 버전 칸 셋(`latest`, `settled`, `fix`) 가운데 깔린 것보다 높은 것마다의 악성 여부.
     pub malice: BTreeMap<String, Malice>,
@@ -150,7 +151,7 @@ pub fn gather(
                 .flatten()
                 .filter(|version| is_higher(version, &ask.installed))
                 .reduce(|best, next| if is_higher(&next, &best) { next } else { best });
-            answer.settled = highest(listed, |at| at + WAIT <= now)
+            answer.settled = highest(listed, |at| at + ask.wait <= now)
                 .filter(|version| is_higher(version, &ask.installed));
         }
 
@@ -265,6 +266,7 @@ mod tests {
 
     use super::*;
     use crate::collect::lockfile::Ecosystem;
+    use crate::update::pick::WAIT;
 
     fn now() -> DateTime<Utc> {
         "2026-12-18T03:04:05Z".parse().unwrap()
@@ -298,6 +300,7 @@ mod tests {
             fix: fix.map(str::to_string),
             key: Some(key(name, installed)),
             flagged: false,
+            wait: WAIT,
         }
     }
 
@@ -399,6 +402,22 @@ mod tests {
         assert_eq!((got.at("1.4.1"), got.at("1.4")), (None, None));
         // 깔린 것보다 높은 것 가운데 72시간이 지난 것이 없다
         assert_eq!(one(ask("1.3.0", Some("1.4.0"), None)).settled, None);
+    }
+
+    #[test]
+    fn a_no_wait_ask_settles_on_the_highest_released_version() {
+        let book = Book::new();
+        let waiting = ask("1.2.3", Some("1.4.0"), None);
+        let at_once = Ask {
+            wait: D::zero(),
+            ..waiting.clone()
+        };
+        let got = book.gather(&[at_once, waiting], &|| false);
+        // 5시간 된 1.4.0이다. 앞날로 적힌 1.5.0은 아니다. 악성이라는 답은 그대로 실린다
+        assert_eq!(got[0].settled.as_deref(), Some("1.4.0"));
+        assert_eq!(got[0].malice_of("1.4.0"), Malice::Malicious);
+        // 같은 묶음의 기다리는 항목은 그대로다
+        assert_eq!(got[1].settled.as_deref(), Some("1.3.0"));
     }
 
     // 같은 버전이 두 번 실렸으면 가장 늦은 때로 본다: 나온 때와 settled가 서로 어긋나지 않는다.

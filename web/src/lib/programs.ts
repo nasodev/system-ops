@@ -222,12 +222,16 @@ export const UPDATE_RESULT_LABEL: Record<UpdateResult, string> = {
   unknown: "알 수 없음",
 };
 
+// 봇이 새 버전을 72시간 기다리지 않는 항목의 글입니다. 의견 뒤에 붙고, 넘긴 까닭의 `3일이 지남`을 대신합니다.
+export const NO_WAIT_LABEL = "기다리지 않음";
+
 // 업데이트 방식 칸의 첫 줄입니다. item은 그 장비의 같은 이름 프로그램 항목이고, 없으면 null입니다.
-// 글은 opinionLabel의 것이고, 올려도 됨인데 줄의 updatable.ok가 거짓이면 까닭을 붙입니다.
+// 글은 opinionLabel의 것이고, 기다리지 않음을 켠 항목이면 그 글을, 올려도 됨인데 줄의 updatable.ok가 거짓이면 까닭을 이어 붙입니다.
 // 칸이 없는 줄(읽지 못해 지난 값으로 채운 줄)은 까닭 없이 올려도 됨입니다.
 export function opinionLine(item: ItemView | undefined, program: ProgramVersion): string | null {
   if (!item) return null;
-  const label = opinionLabel(item);
+  const opinion = opinionLabel(item);
+  const label = item.noWait === true ? `${opinion} · ${NO_WAIT_LABEL}` : opinion;
   if (item.update !== "allow" || program.updatable?.ok !== false) return label;
   // 낱말로 글을 찾을 때는 제 열쇠만 봅니다. 이 화면이 모르는 낱말(constructor 같은 것도)은 대신하는 글입니다.
   const why = program.updatable.why;
@@ -253,10 +257,12 @@ const ORDER_WHY_LABEL: Record<OrderWhy, string> = {
 };
 
 // 처리 봇에게 넘겨 기다리는 것의 줄입니다. 그 항목에 넘긴 것이 없으면 null이고, 이 화면이 모르는 까닭 낱말은 그 마디를 뺍니다.
+// 기다리지 않음을 켠 항목은 3일이 지나지 않았을 수 있어 `3일이 지남` 자리에 그 글을 적습니다.
 export function orderLine(item: ItemView | undefined): string | null {
   const order = item?.order;
   if (!order) return null;
-  const why = Object.hasOwn(ORDER_WHY_LABEL, order.why) ? ORDER_WHY_LABEL[order.why] : null;
+  const label = Object.hasOwn(ORDER_WHY_LABEL, order.why) ? ORDER_WHY_LABEL[order.why] : null;
+  const why = item.noWait === true && order.why === "settled" ? NO_WAIT_LABEL : label;
   const parts = [`처리 봇에게 넘김: ${order.to}`, why, updateTime(order.at)];
   return parts.filter((part) => part !== null).join(" · ");
 }

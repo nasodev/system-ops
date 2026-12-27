@@ -366,8 +366,15 @@ fn item_text(item: &Item) -> String {
         item.item.as_str(),
         item.version.as_str()
     );
-    if let Some(settled) = &item.settled {
-        line.push_str(&format!(" (3일이 지난 것 {})", settled.version.as_str()));
+    match &item.settled {
+        Some(settled) if item.no_wait() => {
+            line.push_str(&format!(" (기다리지 않음 {})", settled.version.as_str()));
+        }
+        Some(settled) => {
+            line.push_str(&format!(" (3일이 지난 것 {})", settled.version.as_str()));
+        }
+        None if item.no_wait() => line.push_str(" (기다리지 않음)"),
+        None => {}
     }
     if item.hands.as_str() == "notify" {
         line.push_str(" (알리기만)");
@@ -511,6 +518,7 @@ mod tests {
             })),
             last: None,
             opinion: Word::fixed("notify"),
+            wait_hours: None,
             told: None,
             order: None,
         }
@@ -631,6 +639,42 @@ mod tests {
         let fine = whole + chrono::Duration::milliseconds(987);
         let printed = json_line(&with_items(vec![handed(fine)])).text;
         assert!(printed.contains(&with_order), "{printed}");
+    }
+
+    #[test]
+    fn a_no_wait_item_prints_its_wait_in_both_forms() {
+        let on = Item {
+            wait_hours: Some(0),
+            ..demo_item()
+        };
+        let line = ITEM.replace(
+            r#""opinion":"notify","#,
+            r#""opinion":"notify","waitHours":0,"#,
+        );
+        assert_ne!(line, ITEM);
+        let printed = json_line(&with_items(vec![on.clone()])).text;
+        assert!(printed.contains(&line), "{printed}");
+        assert_eq!(serde_json::from_str::<Item>(&line).unwrap(), on);
+        assert_eq!(
+            item_text(&on),
+            "  demo-home demo-cli: 1.2.3 → 1.3.0 (기다리지 않음)"
+        );
+        let ready = Item {
+            settled: Some(cell("1.3.0", 5)),
+            ..on
+        };
+        assert_eq!(
+            item_text(&ready),
+            "  demo-home demo-cli: 1.2.3 → 1.3.0 (기다리지 않음 1.3.0)"
+        );
+        let told = Item {
+            hands: Word::fixed("notify"),
+            ..ready
+        };
+        assert_eq!(
+            item_text(&told),
+            "  demo-home demo-cli: 1.2.3 → 1.3.0 (기다리지 않음 1.3.0) (알리기만)"
+        );
     }
 
     // 없는 칸(order, why)은 칸째 빠지고, 낱말뿐인 취약점은 낱말로, 때는 초까지의 UTC로 나간다. 저장했다 읽어도 같다.

@@ -8,6 +8,13 @@ use crate::agent::model::Kind;
 // newer의 major는 앞머리만 다릅니다.
 fn by_hands(kind: Kind, word: &str, hands: &str, why: &str) -> Option<&'static str> {
     Some(match (kind, word, hands, why) {
+        // 기다리지 않는 프로그램입니다. 아래의 "3일이 지난 버전"이 맞지 않아 먼저 봅니다.
+        (Kind::Newer, "behind", "install", "no-wait") => {
+            "깔린 버전이 뒤처졌고, 기다리지 않는 프로그램이라 새 버전이 나오면 봇이 바로 올립니다"
+        }
+        (Kind::Newer, "major", "install", "no-wait") => {
+            "깔린 버전이 메이저 버전까지 뒤처졌고, 기다리지 않는 프로그램이라 새 버전이 나오면 봇이 바로 올립니다"
+        }
         (Kind::Newer, "behind", "install", _) => {
             "깔린 버전이 뒤처졌고, 봇이 급하다고 보면 바로, 아니면 나온 지 3일이 지난 버전을 올립니다"
         }
@@ -255,9 +262,10 @@ mod tests {
     ];
 
     // 알림의 (hands, why)가 가질 수 있는 갈래 모두입니다. 맨 앞은 두 칸이 없는 옛 줄입니다.
-    const WHO: [(&str, &str); 5] = [
+    const WHO: [(&str, &str); 6] = [
         ("", ""),
         ("install", ""),
+        ("install", "no-wait"),
         ("notify", "held"),
         ("notify", "company-server"),
         ("notify", "no-alias"),
@@ -265,9 +273,11 @@ mod tests {
 
     // 설계 4.5절의 표에서 온 글입니다(newer의 major는 앞머리만 다름). 긴 글과 명령 이름이 든 글이 있어 규칙을 따로 봅니다.
     // 맨 끝의 orders-waiting은 누가 까는지와 상관없지만, 봐야 할 것 둘(처리 봇, 장비)을 다 적어 61자라 여기에 둡니다.
-    const BY_HANDS: [&str; 12] = [
+    const BY_HANDS: [&str; 14] = [
         "깔린 버전이 뒤처졌고, 봇이 급하다고 보면 바로, 아니면 나온 지 3일이 지난 버전을 올립니다",
         "깔린 버전이 메이저 버전까지 뒤처졌고, 봇이 급하다고 보면 바로, 아니면 나온 지 3일이 지난 버전을 올립니다",
+        "깔린 버전이 뒤처졌고, 기다리지 않는 프로그램이라 새 버전이 나오면 봇이 바로 올립니다",
+        "깔린 버전이 메이저 버전까지 뒤처졌고, 기다리지 않는 프로그램이라 새 버전이 나오면 봇이 바로 올립니다",
         "깔린 버전이 뒤처졌고, 의견이 손대지 않음이라 올리지 않습니다",
         "깔린 버전이 메이저 버전까지 뒤처졌고, 의견이 손대지 않음이라 올리지 않습니다",
         "깔린 버전이 뒤처졌고, 회사 서버의 프로그램이라 봇이 올리지 않습니다",
@@ -294,6 +304,13 @@ mod tests {
                 "install",
                 "",
                 "깔린 버전이 뒤처졌고, 봇이 급하다고 보면 바로, 아니면 나온 지 3일이 지난 버전을 올립니다",
+            ),
+            (
+                Kind::Newer,
+                "behind",
+                "install",
+                "no-wait",
+                "깔린 버전이 뒤처졌고, 기다리지 않는 프로그램이라 새 버전이 나오면 봇이 바로 올립니다",
             ),
             (
                 Kind::Newer,
@@ -468,7 +485,7 @@ mod tests {
     #[test]
     fn every_text_keeps_the_rules() {
         // 목록에 글을 더해 규칙을 비켜 가지 않게 길이를 견줍니다.
-        assert_eq!(BY_HANDS.len(), 12);
+        assert_eq!(BY_HANDS.len(), 14);
         for text in BY_HANDS {
             assert!(!text.contains(['.', '`']), "{text}");
         }

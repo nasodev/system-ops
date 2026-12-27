@@ -264,6 +264,7 @@ pub struct Notice {
     pub since: DateTime<Utc>,
     pub count: Option<u32>,
     // 프로그램의 알림에만 있습니다: 봇이 할 일(install, notify)과 notify일 때의 까닭(held, company-server, no-alias).
+    // 기다리지 않는 항목의 새 버전(newer)은 install이어도 까닭이 no-wait입니다.
     // 칸이 없는 옛 줄은 빈 낱말이고, 찍지 않습니다.
     #[serde(default = "Word::none", skip_serializing_if = "Word::is_none")]
     pub hands: Word,
@@ -312,10 +313,20 @@ pub struct Item {
     pub last: Option<Last>,
     // allow, notify, never
     pub opinion: Word,
+    // 봇이 기다리는 시간입니다. 기다리지 않는 항목만 0으로 싣고, 없으면 72시간입니다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_hours: Option<u32>,
     pub told: Option<DateTime<Utc>>,
     // 처리 봇에게 넘겨 기다리는 것이 있을 때만 있습니다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<Handed>,
+}
+
+impl Item {
+    // 봇이 기다리지 않는 항목(wait_hours가 0)인가입니다.
+    pub fn no_wait(&self) -> bool {
+        self.wait_hours == Some(0)
+    }
 }
 
 // 처리 봇에게 넘겨 기다리는 것입니다. why는 settled, urgent입니다.
@@ -365,7 +376,7 @@ pub struct Last {
     pub result: Word,
     pub by: Word,
     pub at: DateTime<Utc>,
-    // 그 버전이 나온 지 72시간이 되기 전의 시도인가.
+    // 그 버전이 나온 지 72시간이 되기 전의 시도인가. 기다리지 않는 항목에서는 늘 거짓입니다.
     pub early: bool,
 }
 

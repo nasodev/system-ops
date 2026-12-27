@@ -65,7 +65,7 @@ const UNREAD: &str = "넘긴 것을 읽지 못했습니다";
 // 한 번에 내주는 수입니다. 나머지는 수만 적습니다.
 const MAX_GIVEN: usize = 50;
 
-// 넘긴 까닭의 낱말입니다: 나온 지 72시간이 지남, 급함. Unknown은 이 실행 파일이 모르는 낱말을 읽었을 때만 나옵니다.
+// 넘긴 까닭의 낱말입니다: 나온 지 72시간이 지남(기다리지 않는 항목은 나온 것이면 됨), 급함. Unknown은 이 실행 파일이 모르는 낱말을 읽었을 때만 나옵니다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Why {
@@ -346,6 +346,9 @@ struct Given {
     to: Ver,
     // settled, urgent
     why: Word,
+    // 지금의 설정에서 기다리지 않는 항목만 0입니다. 없으면 72시간입니다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    wait_hours: Option<u32>,
     early: Option<bool>,
     at: DateTime<Utc>,
 }
@@ -399,6 +402,8 @@ fn text_line(row: &Given) -> String {
     };
     let why = if row.why.as_str() == Why::Urgent.word() {
         "급함"
+    } else if row.wait_hours == Some(0) {
+        "기다리지 않음"
     } else {
         "3일이 지남"
     };
@@ -437,6 +442,7 @@ fn waiting_rows(env: &did::Env) -> Result<Vec<Given>, Unreadable> {
 fn given(cfg: &Config, look: Look, items: &[Item]) -> Option<Given> {
     let order = look.order;
     let (entry, item) = registered(cfg, &order.device, &order.name)?;
+    let wait_hours = item.skips_wait().then_some(0);
     let (device, item) = (Name::of(&entry.name), Name::of(&item.name));
     if items
         .iter()
@@ -476,6 +482,7 @@ fn given(cfg: &Config, look: Look, items: &[Item]) -> Option<Given> {
             .unwrap_or_else(|| Ver::of(None)),
         to: order.to,
         why: Word::fixed(order.why.word()),
+        wait_hours,
         early: order.early,
         at: secs(order.at),
     })
@@ -615,7 +622,10 @@ fn checked(asked: &Asked, env: &did::Env, cfg: &Config) -> Result<Order, &'stati
         return Err(MALICIOUS);
     }
     let early = is_early(row, &to);
-    if asked.why == Why::Settled && early == Some(true) {
+    // 기다리지 않음은 셋이 모두 맞아야 듣습니다: 목록의 줄이 켬이고, 지금의 설정도 켬이고, 그 버전의 악성 여부가 읽지 못한 것(unread)이
+    // 아닙니다. 끈 것은 바로 듣고, 켠 것은 다음 목록부터 듣습니다. clean과 unasked(물을 곳이 없음)는 듣고, unread면 72시간의 규칙으로 돌아갑니다.
+    let no_wait = row.no_wait() && item.skips_wait() && !is_unread(row, &to);
+    if asked.why == Why::Settled && early == Some(true) && !no_wait {
         return Err(TOO_EARLY);
     }
     Ok(Order {
@@ -683,11 +693,12 @@ fn registered<'a>(
 }
 
 // 나온 지 72시간이 지나지 않은 버전인가를 목록의 줄로 정합니다. 줄에 없는 버전이거나 나이를 모르면 None입니다.
+// 기다리지 않는 줄의 settled는 72시간이 지났다는 뜻이 아니라, 그 버전도 나이로 셉니다.
 fn is_early(row: &Item, to: &Ver) -> Option<bool> {
-    if row.settled.as_ref().is_some_and(|cell| is_at(cell, to)) {
+    if !row.no_wait() && row.settled.as_ref().is_some_and(|cell| is_at(cell, to)) {
         return Some(false);
     }
-    [&row.latest, &row.fix]
+    [&row.latest, &row.fix, &row.settled]
         .into_iter()
         .flatten()
         .filter(|cell| is_at(cell, to))
@@ -701,6 +712,14 @@ fn is_malicious(row: &Item, to: &Ver) -> bool {
         .into_iter()
         .flatten()
         .any(|cell| is_at(cell, to) && cell.malicious.as_str() == "malicious")
+}
+
+// 그 버전의 악성 여부를 물었지만 읽지 못했는가입니다. 물을 곳이 없는 것(unasked)과 줄에 없는 버전은 거짓입니다.
+fn is_unread(row: &Item, to: &Ver) -> bool {
+    [&row.latest, &row.settled, &row.fix]
+        .into_iter()
+        .flatten()
+        .any(|cell| is_at(cell, to) && cell.malicious.as_str() == "unread")
 }
 
 fn is_at(cell: &Cell, version: &Ver) -> bool {
@@ -968,6 +987,22 @@ mod tests {
             };
             write_report(self.path(), &report).unwrap();
         }
+    }
+
+    impl Rig {
+        // demo-mini의 demo-tool을 설정과 목록 모두에서 켭니다. 나와 있는 가장 높은 1.3.0(5시간)이 settled입니다.
+        fn no_wait() -> Rig {
+            let mut rig = Rig::new();
+            rig.cfg.items[1].no_wait = true;
+            rig.row(unwaited);
+            rig
+        }
+    }
+
+    // 기다리지 않는 항목의 줄로 바꿉니다.
+    fn unwaited(row: &mut Item) {
+        row.wait_hours = Some(0);
+        row.settled = row.latest.clone();
     }
 
     // demo-mini의 demo-tool을 그 버전으로 급히 넘기는 말입니다.
@@ -1328,6 +1363,123 @@ mod tests {
                 assert_eq!(early(&rig, to), Some(want), "{to} {age}");
             }
         }
+    }
+
+    const TOO_FRESH: &str = "나온 지 72시간이 안 된 버전입니다";
+
+    #[test]
+    fn a_no_wait_item_hands_over_a_fresh_version_as_settled() {
+        let rig = Rig::no_wait();
+        rig.hands_over(&settled("1.3.0"));
+        let kept = rig.orders().pop().unwrap();
+        // 72시간이 안 됐다는 사실은 그대로 적는다
+        assert_eq!((kept.why, kept.early), (Why::Settled, Some(true)));
+        // 급한 것도 같다
+        rig.hands_over(&urgent("1.2.4"));
+        assert_eq!(rig.orders().pop().unwrap().early, Some(true));
+    }
+
+    #[test]
+    fn no_wait_must_be_on_in_the_list_and_in_the_config_of_now() {
+        // 목록을 만든 뒤에 껐다
+        let mut off = Rig::no_wait();
+        off.cfg.items[1].no_wait = false;
+        off.refuses(&settled("1.3.0"), TOO_FRESH);
+        // 목록을 만든 뒤에 켰다
+        let mut late = Rig::new();
+        late.cfg.items[1].no_wait = true;
+        late.refuses(&settled("1.3.0"), TOO_FRESH);
+    }
+
+    #[test]
+    fn no_wait_does_not_open_a_closed_item() {
+        let mut rig = Rig::new();
+        for item in &mut rig.cfg.items {
+            item.no_wait = true;
+        }
+        // 목록의 줄이 install이라고 해도 지금의 설정이 이긴다
+        rig.list(|list| {
+            list.items = ["demo-mini", "demo-work", "demo-twin", "demo-far"]
+                .map(row)
+                .into();
+            list.items[0].item = Name::of("demo-held");
+            list.items.iter_mut().for_each(unwaited);
+        });
+        for (device, name) in [
+            ("demo-mini", "demo-held"),
+            ("demo-work", "demo-tool"),
+            ("demo-twin", "demo-tool"),
+            ("demo-far", "demo-tool"),
+        ] {
+            let asked = Asked {
+                why: Why::Settled,
+                to: "1.3.0".into(),
+                ..on(device, name)
+            };
+            rig.refuses(&asked, "봇이 까는 항목이 아닙니다");
+        }
+    }
+
+    #[test]
+    fn a_malicious_version_is_refused_even_when_no_wait_settles_it() {
+        let rig = Rig::no_wait();
+        rig.row(|row| {
+            row.latest = cell("1.3.0", Some(5), "malicious");
+            unwaited(row);
+        });
+        for asked in [settled("1.3.0"), urgent("1.3.0")] {
+            rig.refuses(&asked, MALICIOUS);
+        }
+    }
+
+    #[test]
+    fn an_unread_malicious_check_brings_the_wait_back_for_a_no_wait_item() {
+        // 1.3.0이 나온 지 age시간이고 그 악성 여부가 word인 줄이다
+        let aged = |age, word: &str| {
+            let rig = Rig::no_wait();
+            rig.row(|row| {
+                row.latest = cell("1.3.0", Some(age), word);
+                unwaited(row);
+            });
+            rig
+        };
+        // 읽지 못했으면 72시간의 규칙으로 돌아간다. 급한 것은 전과 같다
+        let fresh = aged(5, "unread");
+        fresh.refuses(&settled("1.3.0"), TOO_FRESH);
+        fresh.hands_over(&urgent("1.3.0"));
+        // 72시간이 지난 버전은 읽지 못했어도 거절하지 않는다: 기다림만 돌아온다
+        aged(100, "unread").hands_over(&settled("1.3.0"));
+        // 물을 곳이 없는 것(unasked)은 읽지 못한 것이 아니라 기다리지 않는다
+        aged(5, "unasked").hands_over(&settled("1.3.0"));
+    }
+
+    #[test]
+    fn a_given_no_wait_order_says_so_in_both_forms() {
+        let mut rig = Rig::no_wait();
+        rig.hands_over(&settled("1.3.0"));
+        let (_, json, _) = rig.take(true);
+        assert!(
+            json.contains(r#""why":"settled","waitHours":0,"early":true,"#),
+            "{json}"
+        );
+        assert_eq!(
+            rig.take(false).1,
+            "demo-mini demo-tool: 1.2.3 → 1.3.0 (기다리지 않음)\n"
+        );
+        // 넘긴 뒤에 꺼도 넘긴 것은 남고, 칸과 글은 지금의 설정을 따른다
+        rig.cfg.items[1].no_wait = false;
+        assert!(!rig.take(true).1.contains("waitHours"));
+        assert_eq!(
+            rig.take(false).1,
+            "demo-mini demo-tool: 1.2.3 → 1.3.0 (3일이 지남)\n"
+        );
+        // 급해서 넘긴 것은 급함이다
+        let rig = Rig::no_wait();
+        rig.hands_over(&urgent("1.3.0"));
+        assert_eq!(
+            rig.take(false).1,
+            "demo-mini demo-tool: 1.2.3 → 1.3.0 (급함)\n"
+        );
     }
 
     #[test]

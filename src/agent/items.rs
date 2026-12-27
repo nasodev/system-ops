@@ -131,6 +131,8 @@ fn draft(
     }
     let asked = vuln_key(row, sources, private).is_some();
     let hands = hands(cfg, device, item);
+    // 봇의 길의 기다림은 여기서만 정합니다.
+    let no_wait = item.skips_wait();
     let way = cfg.way_to(device);
     Some(Draft {
         item: Item {
@@ -162,6 +164,7 @@ fn draft(
                 Opinion::Notify => "notify",
                 Opinion::Never => "never",
             }),
+            wait_hours: no_wait.then_some(0),
             told: None,
             order: None,
         },
@@ -179,6 +182,11 @@ fn draft(
                 private,
             ),
             flagged: asked && found.is_some(),
+            wait: if no_wait {
+                chrono::Duration::zero()
+            } else {
+                WAIT
+            },
         },
         device: device.name.clone(),
         name: item.name.clone(),
@@ -256,7 +264,7 @@ fn install_word(kind: InstallKind) -> &'static str {
 }
 
 // 초안에 답을 입혀 줄로 마칩니다. answers는 초안과 같은 차례이고, 모자라는 답은 아무것도 읽지 못한 것으로 봅니다(줄은 남습니다).
-// 버전 칸 셋이 모두 빈 줄은 버립니다. 나온 때를 물을 길이 없는 항목은 처음 본 때의 표(seen)로 72시간을 셉니다.
+// 버전 칸 셋이 모두 빈 줄은 버립니다. 나온 때를 물을 길이 없는 항목은 처음 본 때의 표(seen)로 그 항목의 기다림(ask.wait)을 셉니다.
 pub fn settle(
     drafts: Vec<Draft>,
     answers: &[Answer],
@@ -337,7 +345,7 @@ fn forget_unused(seen: &mut SeenTable, cfg: &Config) {
     seen.retain(|id, _| used.contains(id));
 }
 
-// 그 항목의 처음 본 때를 고쳐 적고, 본 지 72시간이 지난 가장 높은 버전을 돌려줍니다.
+// 그 항목의 처음 본 때를 고쳐 적고, 본 지 그 항목의 기다림(ask.wait)이 지난 가장 높은 버전을 돌려줍니다.
 // 버전의 꼴에 걸린 최신은 적지 않습니다: 바깥의 글을 상태 파일에 남기지 않고, 무엇인지 모르는 버전을 깔라고 하지 않습니다.
 fn waited(seen: &mut SeenTable, id: String, ask: &Ask, now: DateTime<Utc>) -> Option<String> {
     let mut rows = seen.remove(&id).unwrap_or_default();
@@ -362,13 +370,13 @@ fn waited(seen: &mut SeenTable, id: String, ask: &Ask, now: DateTime<Utc>) -> Op
             at: now,
         });
     }
-    let is_old = |row: &SeenVersion| row.at + WAIT <= now;
+    let is_old = |row: &SeenVersion| row.at + ask.wait <= now;
     let best = rows
         .iter()
         .filter(|row| is_old(row))
         .max_by(|a, b| compare_versions(&a.version, &b.version).unwrap_or(Ordering::Equal))
         .map(|row| row.version.clone());
-    // 72시간이 안 된 것은 모두, 지난 것은 가장 높은 하나만 남깁니다.
+    // 기다림이 지나지 않은 것은 모두, 지난 것은 가장 높은 하나만 남깁니다.
     rows.retain(|row| !is_old(row) || Some(&row.version) == best.as_ref());
     if !rows.is_empty() {
         seen.insert(id, rows);
@@ -388,12 +396,13 @@ pub struct Tries<'a> {
 }
 
 // 그 항목의 가장 늦은 시도입니다. 같은 때면 봇의 기록, 장비의 기록, 시도의 차례입니다. now보다 뒤인 것은 쓰지 않습니다.
-// installed는 이번에 읽은 버전, dates는 그 항목의 판 목록(읽었을 때)입니다.
+// installed는 이번에 읽은 버전, dates는 그 항목의 판 목록(읽었을 때), wait는 그 항목의 기다림입니다. 기다림이 0이면 이른 시도(early)가 없습니다.
 pub fn last_of(
     name: &str,
     installed: &str,
     tries: &Tries,
     dates: Option<&[Candidate]>,
+    wait: chrono::Duration,
     now: DateTime<Utc>,
 ) -> Option<Last> {
     let last = |to: &str, result: &'static str, by: &'static str, at, early| Last {
@@ -410,7 +419,7 @@ pub fn last_of(
         Some(Ordering::Equal | Ordering::Greater) => "ok",
         None => "unknown",
     };
-    // 그 버전이 나온 지 72시간이 되기 전인가. 나온 때를 모르면 아님입니다. 같은 버전이 여러 번 실렸으면 가장 늦은 때로 셉니다.
+    // 그 버전이 나온 지 wait가 되기 전인가. 나온 때를 모르면 아님입니다. 같은 버전이 여러 번 실렸으면 가장 늦은 때로 셉니다.
     let early = |to: &str, at: DateTime<Utc>| {
         Exact3::parse(to).is_some_and(|version| {
             dates
@@ -419,7 +428,7 @@ pub fn last_of(
                 .filter(|candidate| candidate.version == version)
                 .map(|candidate| candidate.at)
                 .max()
-                .is_some_and(|released| at < released + WAIT)
+                .is_some_and(|released| at < released + wait)
         })
     };
     let did = tries
@@ -434,7 +443,9 @@ pub fn last_of(
                 DidResult::Skipped => "skipped",
                 DidResult::Unknown => "unknown",
             };
-            last(&did.to, result, "bot", did.at, did.early)
+            // 나온 날을 읽지 못한 날의 봇의 기록은 늘 early가 참이라, 기다리지 않는 항목에서는 듣지 않습니다.
+            let early = did.early && wait > chrono::Duration::zero();
+            last(&did.to, result, "bot", did.at, early)
         });
     // 기록의 이름은 바꿔 적은 글입니다. 기록은 새 것부터라, 때가 같으면 앞의 것을 고르게 거꾸로 봅니다.
     let shown = shown_name(name);
@@ -509,8 +520,9 @@ fn is_newer_key_of(key: &str, item: &Item) -> bool {
         .any(|(at, _)| Name::of(&id[..at]) == item.device && Name::of(&id[at + 1..]) == item.item)
 }
 
-// 봇을 깨울 만큼 때가 된 줄인가입니다: 봇이 깔 수 있고, 72시간이 지난 버전이 있고, 그 버전을 이미 해 보고 깔지 못한 것이 아닙니다.
-// 72시간 앞에 해 본 것(early)은 세지 않아 한 번 더 합니다. 안 되는 항목 하나가 날마다 봇을 깨우지 않게 합니다.
+// 봇을 깨울 만큼 때가 된 줄인가입니다: 봇이 깔 수 있고, 기다림이 지난 버전(settled)이 있고, 그 버전을 이미 해 보고 깔지 못한 것이 아닙니다.
+// 72시간 앞에 해 본 것(early)은 세지 않아 한 번 더 합니다. 기다리지 않는 항목은 early가 늘 거짓이라(last_of) 한 번으로 끝입니다.
+// 안 되는 항목 하나가 날마다 봇을 깨우지 않게 합니다.
 // 그 버전이나 더 높은 버전을 이미 넘겨 기다리는 줄도 아닙니다.
 // 조회 봇이 넘길 수 없는 줄도 아닙니다: 그 버전이 악성, 깔린 버전이 악성, 장비나 항목의 이름이 훅의 규칙(plain_name) 밖.
 pub fn settled_ready(item: &Item) -> bool {
@@ -817,6 +829,7 @@ mod tests {
                 fix: Some("1.2.4".into()),
                 key: draft.ask.key.clone(),
                 flagged: true,
+                wait: WAIT,
             }
         );
         let key = draft.ask.key.clone().unwrap();
@@ -1442,6 +1455,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_draft_carries_the_wait_of_its_item() {
+        let on = ItemConfig {
+            no_wait: true,
+            ..tool(MINI)
+        };
+        for (item, wait, hours) in [(tool(MINI), WAIT, None), (on, D::zero(), Some(0))] {
+            let cfg = conf(vec![item]);
+            let rows = vec![row("demo-tool", "1.2.3", Some("1.3.0"))];
+            let draft = drafted(&cfg, vec![sect(MINI, rows)], vec![]).remove(0);
+            assert_eq!((draft.ask.wait, draft.item.wait_hours), (wait, hours));
+            assert_eq!(draft.item.no_wait(), hours.is_some());
+        }
+    }
+
+    #[test]
+    fn a_waiting_item_carries_no_wait_hours() {
+        let text = serde_json::to_string(&waited_item()).unwrap();
+        assert!(!text.contains("waitHours"), "{text}");
+        // 칸이 없는 옛 목록은 기다리는 줄로 읽힌다
+        assert!(!serde_json::from_str::<Item>(&text).unwrap().no_wait());
+    }
+
     // demo-mini의 node(지원 기간 정보로 읽음)로 하루치를 마칩니다.
     fn day(
         seen: &mut SeenTable,
@@ -1449,7 +1485,21 @@ mod tests {
         latest: &str,
         now: DateTime<Utc>,
     ) -> Option<Item> {
-        let cfg = conf(vec![prog(MINI, "node", "")]);
+        day_with(false, seen, installed, latest, now)
+    }
+
+    // 기다리지 않음을 켰거나 켜지 않은 node의 하루치입니다.
+    fn day_with(
+        no_wait: bool,
+        seen: &mut SeenTable,
+        installed: &str,
+        latest: &str,
+        now: DateTime<Utc>,
+    ) -> Option<Item> {
+        let cfg = conf(vec![ItemConfig {
+            no_wait,
+            ..prog(MINI, "node", "")
+        }]);
         let row = ProgramVersion {
             version: Some(installed.into()),
             ..runtime(Some(latest))
@@ -1502,6 +1552,23 @@ mod tests {
             None
         );
         assert_eq!(kept(&seen), [("22.9.0", first)]);
+    }
+
+    #[test]
+    fn a_first_seen_version_settles_at_once_without_a_wait_and_keeps_its_time() {
+        let mut seen = SeenTable::new();
+        let first = now();
+        let item = day_with(true, &mut seen, "22.1.0", "22.9.0", first).unwrap();
+        assert_eq!(item.settled, cell("22.9.0", None, "unasked"));
+        assert_eq!(kept(&seen), [("22.9.0", first)]);
+        // 끄면 처음 본 때부터 72시간이다
+        let mut off = |hours: i64| {
+            let at = first + D::hours(hours);
+            let item = day_with(false, &mut seen, "22.1.0", "22.9.0", at);
+            item.unwrap().settled
+        };
+        assert_eq!(off(71), None);
+        assert!(off(72).is_some());
     }
 
     #[test]
@@ -1686,7 +1753,7 @@ mod tests {
     // 깔린 버전이 1.2.3인 demo-tool의 지난 시도입니다.
     fn last(did: &[Did], log: Option<&UpdateLog>, attempts: &[Attempt]) -> Option<Last> {
         let tries = Tries { did, log, attempts };
-        last_of("demo-tool", "1.2.3", &tries, None, now())
+        last_of("demo-tool", "1.2.3", &tries, None, WAIT, now())
     }
 
     // (버전, 결과, 누가)입니다.
@@ -1771,7 +1838,7 @@ mod tests {
             log: Some(&log),
             attempts: &[],
         };
-        assert!(last_of(name, "1.2.3", &tries, None, now()).is_some());
+        assert!(last_of(name, "1.2.3", &tries, None, WAIT, now()).is_some());
     }
 
     #[test]
@@ -1789,7 +1856,7 @@ mod tests {
             // 견줄 수 없으면 깐 것으로 싣지 않는다
             ("demo", "unknown"),
         ] {
-            let got = last_of("demo-tool", installed, &tries, None, now()).unwrap();
+            let got = last_of("demo-tool", installed, &tries, None, WAIT, now()).unwrap();
             assert_eq!(got.result.as_str(), want, "{installed}");
         }
         for (result, want) in [
@@ -1820,7 +1887,7 @@ mod tests {
                 log: Some(log),
                 attempts: &[],
             };
-            let got = last_of("demo-tool", installed, &tries, None, now());
+            let got = last_of("demo-tool", installed, &tries, None, WAIT, now());
             assert_eq!(words(got), said("1.3.0", want, "program"), "{installed}");
         }
     }
@@ -1867,6 +1934,19 @@ mod tests {
             ..item.clone()
         };
         assert!(!settled_ready(&unsettled) && !settled_ready(&only_told));
+    }
+
+    #[test]
+    fn a_no_wait_item_that_is_only_told_is_not_ready() {
+        let on = Item {
+            wait_hours: Some(0),
+            ..waited_item()
+        };
+        assert!(settled_ready(&on));
+        assert!(!settled_ready(&Item {
+            hands: Word::fixed("notify"),
+            ..on
+        }));
     }
 
     // 봇은 버전을 짧게 적을 수 있다. 글자가 달라도 같은 버전이면 같은 시도다.
@@ -2104,7 +2184,7 @@ mod tests {
                     log,
                     attempts,
                 };
-                let got = last_of("demo-tool", "1.2.3", &tries, dates, now());
+                let got = last_of("demo-tool", "1.2.3", &tries, dates, WAIT, now());
                 got.unwrap().early
             })
         };
@@ -2125,6 +2205,30 @@ mod tests {
             candidate("1.3.0", D::days(30)),
         ];
         assert_eq!(early(Some(&twice)), [true; 2]);
+    }
+
+    #[test]
+    fn a_try_is_never_early_without_a_wait() {
+        // 1.3.0이 나온 지 11시간, 10시간 전에 해 보고 실패했다. 봇의 기록은 early가 참이다
+        let released = [candidate("1.3.0", D::hours(11))];
+        let log = log(vec![record("1.3.0", UpdateResult::Failed, D::hours(10))]);
+        let by_bot = [Did {
+            early: true,
+            ..did(DidResult::Failed, D::hours(10))
+        }];
+        for (did, log) in [(&[][..], Some(&log)), (&by_bot[..], None)] {
+            let tries = Tries {
+                did,
+                log,
+                attempts: &[],
+            };
+            let early = |wait: D| {
+                let dates = Some(&released[..]);
+                let got = last_of("demo-tool", "1.2.3", &tries, dates, wait, now());
+                got.unwrap().early
+            };
+            assert_eq!((early(WAIT), early(D::zero())), (true, false));
+        }
     }
 
     #[test]

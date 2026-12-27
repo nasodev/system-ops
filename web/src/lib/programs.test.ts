@@ -554,6 +554,23 @@ describe("update column", () => {
     );
   });
 
+  it("opinionLine and orderLine say 기다리지 않음 only for an item that turned it on", () => {
+    const ok = program({ name: "claude", updatable: { ok: true } });
+    const brew = program({ name: "claude", updatable: { ok: false, why: "method" } });
+    const on = itemView({ name: "claude", device: "demo-mini", noWait: true });
+    expect(opinionLine(on, ok)).toBe("봇에게 맡김 · 기다리지 않음");
+    expect(opinionLine({ ...on, update: "never" }, ok)).toBe("손대지 않음 · 기다리지 않음");
+    expect(opinionLine({ ...on, update: "allow" }, brew)).toBe(
+      "올려도 됨 · 기다리지 않음 · 이 설치 방법은 system-ops가 올리지 못합니다",
+    );
+    const at = new Date(2027, 0, 5, 7, 10).toISOString();
+    const waiting = (why: OrderWhy) => ({ ...on, order: { to: "1.2.4", why, at } });
+    expect(orderLine(waiting("settled"))).toBe(
+      "처리 봇에게 넘김: 1.2.4 · 기다리지 않음 · 1월 5일 07:10",
+    );
+    expect(orderLine(waiting("urgent"))).toBe("처리 봇에게 넘김: 1.2.4 · 급함 · 1월 5일 07:10");
+  });
+
   it("opinionLine has the seven reason texts and one fallback", () => {
     const texts: [NoUpdateReason, string][] = [
       ["method", "이 설치 방법은 system-ops가 올리지 못합니다"],
