@@ -13,11 +13,11 @@ pub fn quoted(word: &str) -> Option<String> {
     Some(format!("'{}'", word.replace('\'', r"'\''")))
 }
 
-// 프로그램 항목의 의견을 바꾸는 명령입니다. `--yes`는 넣지 않습니다.
+// 프로그램 항목의 업데이트 방식을 바꾸는 명령입니다. `--yes`는 넣지 않습니다.
 pub fn opinion_command(name: &str, device: &str, to: Opinion) -> Option<String> {
     let word = match to {
         Opinion::Allow => "allow",
-        Opinion::Notify => "notify",
+        Opinion::Notify => "auto",
         Opinion::Never => "never",
     };
     Some(format!(
@@ -65,7 +65,7 @@ mod tests {
         );
         assert_eq!(
             notify,
-            "system-ops item edit program 'demo-cli' --device 'demo-mini' --update notify"
+            "system-ops item edit program 'demo-cli' --device 'demo-mini' --update auto"
         );
         assert_eq!(
             opinion_command("demo-cli", "demo-mini", Opinion::Never).as_deref(),

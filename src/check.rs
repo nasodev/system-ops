@@ -6345,7 +6345,7 @@ mod tests {
         );
     }
 
-    // 장비의 시계가 clock일 때 그 시각 600초 전에 claude를 2.1.97에서 2.1.98로 올린(의견대로) 시작 줄과 끝 줄입니다.
+    // 장비의 시계가 clock일 때 그 시각 600초 전에 claude를 2.1.97에서 2.1.98로 올린(`--allowed`로) 시작 줄과 끝 줄입니다.
     // 올리는 글이 쓰는 꼴 그대로입니다. 끝 줄의 때는 시작 줄의 10초 뒤입니다.
     fn done_lines(clock: u64) -> Vec<LogLine> {
         let hex = |text: &str| -> String { text.bytes().map(|b| format!("{b:02x}")).collect() };

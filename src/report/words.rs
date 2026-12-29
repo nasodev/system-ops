@@ -534,7 +534,7 @@ read_with_catch_all!(UpdateResult, Unknown, {
 pub enum UpdateRoute {
     // 터미널에서 직접 올렸습니다.
     Direct,
-    // 의견(올려도 됨)대로 올렸습니다.
+    // `update --allowed`로 올렸습니다.
     Allowed,
     // 화면에서 올렸습니다.
     Screen,

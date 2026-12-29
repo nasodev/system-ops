@@ -505,7 +505,7 @@ mod tests {
     async fn the_query_is_not_read() {
         let rig = book();
         let state = armed(&rig);
-        // 물음은 이 장비의 올려도 됨인 claude를 가리키지만, 몸은 demo-mini의 알리기만인 gh를 가리킨다.
+        // 물음은 이 장비의 올려도 됨인 claude를 가리키지만, 몸은 demo-mini의 올려도 됨이 아닌 gh를 가리킨다.
         let (status, bytes) = post_at(
             &state,
             "/api/update?device=demo-book&name=claude&dryRun=true",
@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             json_of(&bytes),
-            json!({ "branch": "skipped", "text": "올리지 않음 (의견이 알리기만)" })
+            json!({ "branch": "skipped", "text": "올리지 않음 (올려도 됨이 아님)" })
         );
         assert!(untouched(&rig));
     }
@@ -910,7 +910,7 @@ mod tests {
                 "demo-mini",
                 "program",
                 "gh",
-                "올리지 않음 (의견이 알리기만)",
+                "올리지 않음 (올려도 됨이 아님)",
             ),
             ("demo-legacy", "program", "node", "올리지 않음 (회사 서버)"),
             (
@@ -945,8 +945,8 @@ mod tests {
         rig.remote("demo-mini-alias").claude("2.1.97");
         let state = armed(&rig);
         let body = body_for("demo-mini", "program", "claude");
-        let notify = json!({ "branch": "skipped", "text": "올리지 않음 (의견이 알리기만)" });
-        // ssh 별칭을 고치면 그 장비의 의견이 알리기만으로 돌아간다.
+        let notify = json!({ "branch": "skipped", "text": "올리지 않음 (올려도 됨이 아님)" });
+        // ssh 별칭을 고치면 그 장비의 올려도 됨이 꺼진다.
         let (status, saved) = call(
             &state,
             Method::PUT,
@@ -958,7 +958,7 @@ mod tests {
         let (status, bytes) = post(&state, &body).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json_of(&bytes), notify);
-        // 의견을 다시 켜고 구분을 고쳐도 같다.
+        // 올려도 됨을 다시 켜고 구분을 고쳐도 같다.
         rig.edit(|c| {
             let at = item_at(c, "demo-mini", "claude");
             c.items[at].update = Some("allow".to_string());

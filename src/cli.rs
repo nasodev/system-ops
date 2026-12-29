@@ -36,6 +36,9 @@ pub enum Commands {
         /// 네트워크를 쓰지 않습니다 (캐시만 쓰고, git ls-remote도 다른 장비 읽기도 하지 않습니다)
         #[arg(long)]
         offline: bool,
+        /// 사람 없이 돌립니다: 깨끗한 복사본을 맞추고 점검합니다. 경고와 자세한 오류 글은 데이터 폴더의 unattended.log에만 남깁니다
+        #[arg(long, conflicts_with_all = ["projects", "json", "offline"])]
+        unattended: bool,
     },
     /// 저장된 보고서를 출력합니다
     Report {
@@ -57,14 +60,14 @@ pub enum Commands {
     /// 점검할 장비 항목(프로그램, 도구, Claude 플러그인, 마켓플레이스, 스킬)을 등록하고 고칩니다 (추천과 찾을 폴더도 여기서)
     #[command(subcommand)]
     Item(ItemCmd),
-    /// 등록한 프로그램을 올립니다: update <종류> <이름>은 그 항목 하나, update --allowed는 의견이 올려도 됨인 프로그램 모두
+    /// 등록한 프로그램을 올립니다: update <종류> <이름>은 그 항목 하나, update --allowed는 올려도 됨인 프로그램 모두
     // 두 꼴(<종류> <이름>, --allowed) 가운데 꼭 하나만 씁니다. 어기면 clap의 인자 오류(종료 코드 2)입니다.
     #[command(group(clap::ArgGroup::new("form").required(true).args(["kind", "allowed"])))]
     Update {
         #[arg(requires = "name")]
         kind: Option<ItemKindArg>,
         name: Option<String>,
-        /// 의견이 올려도 됨(allow)인 프로그램 항목을 모두 올립니다
+        /// 올려도 됨(allow)인 프로그램 항목을 모두 올립니다
         #[arg(long, conflicts_with_all = ["kind", "name"])]
         allowed: bool,
         /// 장비 이름. 없으면 직접 시킨 꼴은 이 장비, --allowed는 이 장비와 읽을 수 있는 다른 장비 모두. 읽을 수 없는 장비의 올려도 됨 항목은 접속하지 않고 올리지 않음 줄로 알립니다
@@ -88,6 +91,9 @@ pub enum Commands {
     /// 정해진 시각에 도는 에이전트가 쓰는 명령입니다
     #[command(subcommand)]
     Agent(AgentCmd),
+    /// 날마다 정해진 시각의 점검을 예약합니다 (macOS만)
+    #[command(subcommand)]
+    Schedule(ScheduleCmd),
     /// 개인 계정 목록을 관리합니다 (원격 주소의 주인이 여기 있어야 개인으로 등록됩니다)
     #[command(subcommand)]
     Identity(IdentityCmd),
@@ -315,7 +321,7 @@ pub enum ItemCmd {
         /// 프로그램의 최신을 읽는 곳을 지웁니다 (이름으로 정해진 곳에서 읽고, 그런 곳이 없으면 깔린 버전만 보입니다)
         #[arg(long)]
         no_source: bool,
-        /// 프로그램의 의견을 정합니다: allow(올려도 됨)나 notify(봇에게 맡김). allow는 무엇에 주는지 찍고 y나 --yes를 받아야 저장합니다. never(손대지 않음)는 묻지 않고 저장하고, 어떤 꼴의 update도 그 항목을 올리지 않습니다
+        /// 프로그램의 업데이트 방식을 정합니다: auto(봇이 올립니다)나 never(알리기만 하고, 어떤 꼴의 update도 올리지 않게 잠급니다)는 묻지 않고 저장합니다. allow(봇에 더해 update --allowed와 화면의 단추도 올립니다)는 무엇에 주는지 찍고 y나 --yes를 받아야 저장합니다
         #[arg(long, value_enum)]
         update: Option<UpdateArg>,
         /// 봇이 새 버전을 72시간 기다리지 않고 바로 올리게 합니다. 무엇을 뜻하는지 찍고 y나 --yes를 받아야 저장합니다. 사람이 치는 update와 update --allowed는 그대로 기다립니다
@@ -377,7 +383,7 @@ pub enum ItemAddCmd {
         /// 항목이 있는 장비입니다 (적지 않으면 이 장비)
         #[arg(long)]
         device: Option<String>,
-        /// 의견을 정합니다: allow(올려도 됨)나 notify(봇에게 맡김). allow는 무엇에 주는지 찍고 y나 --yes를 받아야 저장합니다. never(손대지 않음)는 묻지 않고 저장하고, 어떤 꼴의 update도 그 항목을 올리지 않습니다
+        /// 업데이트 방식을 정합니다: auto(봇이 올립니다)나 never(알리기만 하고, 어떤 꼴의 update도 올리지 않게 잠급니다)는 묻지 않고 저장합니다. allow(봇에 더해 update --allowed와 화면의 단추도 올립니다)는 무엇에 주는지 찍고 y나 --yes를 받아야 저장합니다. 적지 않으면 자동 업데이트이고, 언어 런타임은 안내만입니다
         #[arg(long, value_enum)]
         update: Option<UpdateArg>,
         /// 봇이 새 버전을 72시간 기다리지 않고 바로 올리게 합니다. 무엇을 뜻하는지 찍고 y나 --yes를 받아야 저장합니다. 사람이 치는 update와 update --allowed는 그대로 기다립니다
@@ -538,6 +544,22 @@ pub enum AgentCmd {
     },
 }
 
+#[derive(Subcommand, Debug)]
+pub enum ScheduleCmd {
+    /// 날마다 그 시각에 check --unattended를 돌리도록 launchd에 등록합니다 (이미 켜져 있으면 새 시각으로 바꿉니다)
+    On {
+        /// 이 장비의 지역 시각 (00:00부터 23:59까지)
+        #[arg(long, value_name = "HH:MM", default_value = "06:00")]
+        at: crate::schedule::At,
+    },
+    /// 예약한 점검을 지금 한 번 돌리라고 launchd에게 시키고 바로 끝납니다
+    Run,
+    /// 켜져 있는지, 시각, 예약이 띄운 마지막 실행의 때와 끝을 봅니다
+    Status,
+    /// 예약을 지웁니다
+    Off,
+}
+
 // ValueEnum: 명령줄 값("personal" 등)을 enum으로 바꿔 줍니다.
 // 설정 파일용 타입과 따로 두어, 명령줄 쪽 이름이 설정 형식에 묶이지 않게 합니다.
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -577,13 +599,19 @@ impl From<ItemKindArg> for ItemKind {
     }
 }
 
-// 프로그램 항목의 의견입니다. allow는 올려도 됨, notify는 봇에게 맡김, never는 손대지 않음입니다.
+// 프로그램 항목의 업데이트 방식입니다. auto는 자동 업데이트, never는 안내만(잠금), allow는 자동 업데이트에 더해 올려도 됨입니다.
+// notify는 더 받지 않는 옛 낱말입니다. auto를 가리키는 오류(NOTIFY_GONE)로 끝내려고 읽기만 하고 도움말에는 내지 않습니다.
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum UpdateArg {
-    Allow,
-    Notify,
+    Auto,
     Never,
+    Allow,
+    #[value(hide = true)]
+    Notify,
 }
+
+// `--update notify`의 오류 글입니다. (cmd_item)
+pub const NOTIFY_GONE: &str = "--update notify는 더 받지 않습니다. 봇이 올리게 하려면 --update auto, 알리기만 하려면 --update never를 쓰세요";
 
 // 에이전트가 자기 명령으로 한 일의 끝입니다.
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -703,29 +731,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn update_never_parses_on_add_and_edit() {
+    fn update_auto_and_never_parse_on_add_and_edit() {
         let parse =
             |args: &[&str]| Cli::try_parse_from([&["system-ops", "item"][..], args].concat());
-        for (yes, tail) in [
-            (false, &["--update", "never"][..]),
-            (true, &["--update", "never", "--yes"]),
-        ] {
+        // 더하기와 고치기에서 읽힌 (--update의 값, --yes)입니다.
+        let both = |tail: &[&str]| {
             let add = parse(&[&["add", "program", "demo-cli"], tail].concat()).unwrap();
-            let Commands::Item(ItemCmd::Add(ItemAddCmd::Program {
-                update, yes: got, ..
-            })) = add.command
+            let Commands::Item(ItemCmd::Add(ItemAddCmd::Program { update, yes, .. })) = add.command
             else {
                 panic!("add")
             };
-            assert!(matches!(update, Some(UpdateArg::Never)) && got == yes);
+            let added = (update, yes);
             let edit = parse(&[&["edit", "program", "demo-cli"], tail].concat()).unwrap();
-            let Commands::Item(ItemCmd::Edit {
-                update, yes: got, ..
-            }) = edit.command
-            else {
+            let Commands::Item(ItemCmd::Edit { update, yes, .. }) = edit.command else {
                 panic!("edit")
             };
-            assert!(matches!(update, Some(UpdateArg::Never)) && got == yes);
+            [added, (update, yes)]
+        };
+        for (yes, more) in [(false, &[][..]), (true, &["--yes"])] {
+            for (update, got) in both(&[&["--update", "auto"], more].concat()) {
+                assert!(matches!(update, Some(UpdateArg::Auto)) && got == yes);
+            }
+            for (update, got) in both(&[&["--update", "never"], more].concat()) {
+                assert!(matches!(update, Some(UpdateArg::Never)) && got == yes);
+            }
+            // notify도 읽히기는 한다. 거절은 명령(cmd_item)이 NOTIFY_GONE으로 한다.
+            for (update, got) in both(&[&["--update", "notify"], more].concat()) {
+                assert!(matches!(update, Some(UpdateArg::Notify)) && got == yes);
+            }
         }
     }
 

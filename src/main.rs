@@ -16,6 +16,7 @@ mod guide;
 mod lookup;
 mod machine;
 mod manage;
+mod mode;
 mod model;
 mod net;
 mod opinion;
@@ -30,6 +31,7 @@ mod repo_ref;
 mod report;
 mod rules;
 mod save_lock;
+mod schedule;
 mod suggest;
 mod survey;
 #[cfg(test)]
@@ -48,11 +50,12 @@ use clap::Parser;
 use check::{CheckOptions, run_check_with};
 use cli::{
     Cli, Commands, DeviceCmd, HandoffCmd, IdentityCmd, ItemAddCmd, ItemCmd, ItemRootCmd,
-    ProjectCmd, RootCmd, UpdateArg,
+    NOTIFY_GONE, ProjectCmd, RootCmd, UpdateArg,
 };
 use config::{Config, ConfigStop, ItemConfig, ItemKind, Opinion, ProjectConfig, Way};
 use manage::{
-    AddDevice, AddItem, AddProject, EditDevice, EditItem, EditProject, ItemRef, SetOpinion, SetWait,
+    AddDevice, AddItem, AddProject, EditDevice, EditItem, EditProject, ItemRef, NewMode,
+    SetOpinion, SetWait,
 };
 use report::{Report, ReportFile};
 use survey::{CandidateGroup, SurveyEnv};
@@ -60,7 +63,7 @@ use survey::{CandidateGroup, SurveyEnv};
 fn main() {
     // 오류는 `오류: …`(원인까지 한 줄로 이어서)를 stderr에 쓰고 종료 코드 1로 끝냅니다.
     // 멈춘 설정(ConfigStop)의 글만은 사용자가 할 일을 적은 여러 줄이고, 붙여 넣을 경로의 홈을 `~`로 줄여 씁니다.
-    // 오류 없이 끝난 명령이 0이 아닌 종료 코드를 돌려주면(update, agent, project sync) 그 코드로 끝냅니다.
+    // 오류 없이 끝난 명령이 0이 아닌 종료 코드를 돌려주면(update, agent, schedule, project sync, check --unattended) 그 코드로 끝냅니다.
     match run(Cli::parse()) {
         Ok(0) => {}
         Ok(code) => std::process::exit(code),
@@ -69,7 +72,7 @@ fn main() {
                 Some(stop) => eprintln!("오류: {}", stop.message(&paths::home_dir())),
                 None => eprintln!("오류: {e:#}"),
             }
-            // 켜는 걸음이 저장하지 않고 끝났는데 그 항목이 이미 올려도 됨이었으면, 의견이 꺼졌다고 여기지 않게 한 줄을 더 찍습니다.
+            // 켜는 걸음이 저장하지 않고 끝났는데 그 항목이 이미 올려도 됨이었으면, 올려도 됨이 꺼졌다고 여기지 않게 한 줄을 더 찍습니다.
             if opinion::still_allowed(&e) {
                 eprintln!("{}", opinion::STILL_ALLOWED_LINE);
             }
@@ -78,7 +81,7 @@ fn main() {
     }
 }
 
-// 명령을 돌리고 종료 코드를 돌려줍니다. update, agent, project sync 밖의 명령은 성공이면 0입니다.
+// 명령을 돌리고 종료 코드를 돌려줍니다. update, agent, schedule, project sync, check --unattended 밖의 명령은 성공이면 0입니다.
 fn run(cli: Cli) -> anyhow::Result<i32> {
     match cli.command {
         Commands::Update {
@@ -91,10 +94,15 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             offline,
         } => return cmd_update(allowed, kind, name, device, to, dry_run, offline),
         Commands::Agent(cmd) => return Ok(agent::run(cmd)),
+        Commands::Schedule(cmd) => return Ok(schedule::run(cmd)),
+        Commands::Check {
+            unattended: true, ..
+        } => return Ok(agent::check_alone()),
         Commands::Check {
             projects,
             json,
             offline,
+            ..
         } => {
             // 환경변수 SYSTEM_OPS_OFFLINE=1도 --offline과 같습니다. (테스트와 무인 실행용) 읽는 법은 update와 한 함수입니다.
             let offline = update::offline_from(offline, |key| std::env::var_os(key));
@@ -633,7 +641,7 @@ fn project_suggest(cfg: &Config, json: bool, hidden: bool) -> anyhow::Result<()>
 // 장비 명령입니다. 목록은 설정 검사에 걸려도 보여 줍니다. (고치는 도구가 멈추지 않게)
 // 더하기·고치기·이 장비로 정하기는 이 장비를 바꿀 수 있어서, 처음에 안내를 찍지 않습니다.
 // 성공하면 명령이 끝났을 때의 이 장비로 정한 안내를 한 번 찍고, 거절되면(바뀐 것 없음) 그냥 읽은 안내를 찍습니다.
-// 알리기만으로 돌린 의견이 있으면 안내 줄들 뒤에 그 수의 줄을 찍습니다(opinion::reverted_line).
+// 꺼진 올려도 됨이 있으면 안내 줄들 뒤에 그 수의 줄을 찍습니다(opinion::reverted_line).
 fn cmd_device(cmd: DeviceCmd) -> anyhow::Result<()> {
     let (cfg_path, data_dir) = (paths::config_file(), paths::data_dir());
     let changed = match cmd {
@@ -759,16 +767,23 @@ fn device_list(cfg: &Config, json: bool) -> anyhow::Result<()> {
 
 // 장비 항목 명령입니다. 목록과 추천은 설정 검사에 걸려도 보여 줍니다. (고치는 도구가 멈추지 않게)
 fn cmd_item(cmd: ItemCmd) -> anyhow::Result<()> {
+    // 옛 낱말 --update notify는 더하기든 고치기든, 종류와 상관없이 설정을 읽기 전에 끝납니다.
+    if let ItemCmd::Add(ItemAddCmd::Program { update, .. }) | ItemCmd::Edit { update, .. } = &cmd
+        && matches!(update, Some(UpdateArg::Notify))
+    {
+        bail!(NOTIFY_GONE);
+    }
     let cfg = read_config()?;
     let (cfg_path, home) = (paths::config_file(), paths::home_dir());
     match cmd {
         ItemCmd::List { json, device } => item_list(&cfg, &home, device.as_deref(), json),
         ItemCmd::Suggest { json, hidden } => item_suggest(&cfg, &home, json, hidden),
         ItemCmd::Add(add) => {
-            // 프로그램의 --update allow는 켜는 걸음(값을 찍고 y나 --yes를 받음)을 거칩니다. notify는 지금처럼 더합니다
-            // (새 항목은 알리기만입니다). never는 묻지 않고(--yes가 함께 와도 같음) 한 번의 저장으로 손대지 않음인 항목을 더합니다.
-            // --no-wait는 의견과 상관없이 먼저 묻고, 받은 값을 요청에 넣어 그 한 번의 저장에 함께 적습니다.
-            let mut opinion = Opinion::Notify;
+            // 프로그램의 --update allow는 켜는 걸음(값을 찍고 y나 --yes를 받음)을 거칩니다. auto와 never는 묻지 않고(--yes가 함께
+            // 와도 같음) 한 번의 저장으로 더합니다. auto는 런타임 꼴에만 값을 적고, never는 안내만으로 잠급니다.
+            // 적지 않으면 칸 없이 더합니다.
+            // --no-wait는 업데이트 방식과 상관없이 먼저 묻고, 받은 값을 요청에 넣어 그 한 번의 저장에 함께 적습니다.
+            let mut mode = NewMode::Unset;
             let (mut asks_no_wait, mut said_yes) = (false, false);
             let mut req = match add {
                 ItemAddCmd::Tool {
@@ -798,10 +813,12 @@ fn cmd_item(cmd: ItemCmd) -> anyhow::Result<()> {
                     no_wait,
                     yes,
                 } => {
-                    opinion = match update {
-                        Some(UpdateArg::Allow) => Opinion::Allow,
-                        Some(UpdateArg::Never) => Opinion::Never,
-                        Some(UpdateArg::Notify) | None => Opinion::Notify,
+                    mode = match update {
+                        Some(UpdateArg::Auto) => NewMode::Auto,
+                        Some(UpdateArg::Never) => NewMode::Never,
+                        Some(UpdateArg::Allow) => NewMode::Allow,
+                        // Notify는 위에서 이미 끝났습니다.
+                        Some(UpdateArg::Notify) | None => NewMode::Unset,
                     };
                     (asks_no_wait, said_yes) = (no_wait, yes);
                     AddItem {
@@ -838,14 +855,15 @@ fn cmd_item(cmd: ItemCmd) -> anyhow::Result<()> {
             let (mut err, mut answer) = (std::io::stderr(), std::io::stdin().lock());
             let mut term = terminal(said_yes, &mut err, &mut answer);
             if asks_no_wait {
-                let look = manage::look_no_wait_add(&cfg_path, &home, &cwd, &req, opinion)?;
+                let look = manage::look_no_wait_add(&cfg_path, &home, &cwd, &req, mode)?;
                 req.no_wait = Some(turn_on::agree_no_wait(&look, &mut term)?);
             }
             // 알림(ssh 별칭이 없는 장비에 등록함 같은 것)은 저장한 뒤에 한 줄씩 stderr에 찍습니다.
-            let (_, notices) = match opinion {
-                Opinion::Allow => turn_on::add(&cfg_path, &home, &cwd, req, &mut term)?,
-                Opinion::Never => manage::add_item_never(&cfg_path, &home, &cwd, req)?,
-                Opinion::Notify => manage::add_item_noted(&cfg_path, &home, &cwd, req)?,
+            let (_, notices) = match mode {
+                NewMode::Unset => manage::add_item_noted(&cfg_path, &home, &cwd, req)?,
+                NewMode::Auto => manage::add_item_auto(&cfg_path, &home, &cwd, req)?,
+                NewMode::Allow => turn_on::add(&cfg_path, &home, &cwd, req, &mut term)?,
+                NewMode::Never => manage::add_item_never(&cfg_path, &home, &cwd, req)?,
             };
             for notice in notices {
                 eprintln!("{notice}");
@@ -884,11 +902,12 @@ fn cmd_item(cmd: ItemCmd) -> anyhow::Result<()> {
                 } else {
                     source.map(Some)
                 },
-                // --update notify는 키를 지우고 never는 그 값을 적습니다. allow는 켜는 걸음이 찍은 값과 함께 넣습니다.
+                // --update auto는 런타임 꼴에 "auto"를 적고 그 밖에는 키를 지웁니다. never는 그 값을 적습니다. allow는 켜는
+                // 걸음이 찍은 값과 함께 넣습니다. Notify는 위에서 이미 끝났습니다.
                 update: match update {
-                    Some(UpdateArg::Notify) => Some(SetOpinion::Notify),
+                    Some(UpdateArg::Auto) => Some(SetOpinion::Notify),
                     Some(UpdateArg::Never) => Some(SetOpinion::Never),
-                    Some(UpdateArg::Allow) | None => None,
+                    Some(UpdateArg::Allow | UpdateArg::Notify) | None => None,
                 },
                 // --wait는 묻지 않고 끕니다. --no-wait는 아래에서 받은 값과 함께 넣습니다.
                 no_wait: wait.then_some(SetWait::Wait),
@@ -911,13 +930,21 @@ fn cmd_item(cmd: ItemCmd) -> anyhow::Result<()> {
                 let agreed = turn_on::agree_no_wait(&look, &mut term)?;
                 req.no_wait = Some(SetWait::NoWait(agreed));
             }
-            let (_, reverted) = if allow {
-                turn_on::edit(&cfg_path, &data_dir, &home, &cwd, item, req, &mut term)?
+            // 올려도 됨으로 켜는 고치기는 업데이트 방식을 적은 것이라, 런타임 기본에서 벗어났다고 알릴 것이 없습니다.
+            let (reverted, left_runtime) = if allow {
+                let (_, reverted) =
+                    turn_on::edit(&cfg_path, &data_dir, &home, &cwd, item, req, &mut term)?;
+                (reverted, false)
             } else {
-                manage::edit_item(&cfg_path, &data_dir, &home, &cwd, item, req)?
+                let (_, reverted, left_runtime) =
+                    manage::edit_item_telling(&cfg_path, &data_dir, &home, &cwd, item, req)?;
+                (reverted, left_runtime)
             };
             if let Some(line) = opinion::reverted_line(reverted) {
                 eprintln!("{line}");
+            }
+            if left_runtime {
+                eprintln!("{}", manage::LEFT_RUNTIME_LINE);
             }
             Ok(())
         }
@@ -1023,20 +1050,23 @@ struct ItemRow<'a> {
     command: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'a str>,
-    // 프로그램의 의견입니다. 프로그램 줄에만 있습니다.
+    // 프로그램에 적힌 업데이트 방식의 값입니다. 프로그램 줄에만 있습니다.
     #[serde(skip_serializing_if = "Option::is_none")]
     update: Option<Opinion>,
+    // 보이는 업데이트 방식의 글입니다(mode::mode_text). 프로그램 줄에만 있고, 화면 서버의 ItemView.updateText와 같습니다.
+    #[serde(rename = "updateText", skip_serializing_if = "Option::is_none")]
+    update_text: Option<String>,
     // 봇이 72시간을 기다리지 않는 프로그램이면 true입니다(ItemConfig::skips_wait). 그런 프로그램 줄에만 있습니다.
     #[serde(rename = "noWait", skip_serializing_if = "Option::is_none")]
     no_wait: Option<bool>,
-    // 의견이 올려도 됨인데 장비 탓에 올리지 않는 까닭입니다(item_unfit). 그런 프로그램 줄에만 있습니다.
+    // 올려도 됨인데 장비 탓에 올리지 않는 까닭입니다(item_unfit). 그런 프로그램 줄에만 있습니다.
     #[serde(skip_serializing_if = "Option::is_none")]
     unfit: Option<report::NoUpdateReason>,
     skills: u32,
 }
 
-// 의견이 올려도 됨인 프로그램 항목을 그 장비 탓에 올리지 않으면 그 까닭입니다(update::target::refuse_device).
-// 알리기만인 항목, 장비를 정할 수 없거나 등록하지 않은 장비의 항목은 None입니다. 설정만 보고 장비에 닿지 않습니다.
+// 올려도 됨인 프로그램 항목을 그 장비 탓에 올리지 않으면 그 까닭입니다(update::target::refuse_device).
+// 올려도 됨이 아닌 항목, 장비를 정할 수 없거나 등록하지 않은 장비의 항목은 None입니다. 설정만 보고 장비에 닿지 않습니다.
 fn item_unfit(cfg: &Config, item: &ItemConfig) -> Option<update::line::Skip> {
     if item.kind != ItemKind::Program || item.opinion() != Opinion::Allow {
         return None;
@@ -1046,24 +1076,12 @@ fn item_unfit(cfg: &Config, item: &ItemConfig) -> Option<update::line::Skip> {
     update::target::refuse_device(cfg, device)
 }
 
-// 의견이 알리기만인 프로그램의 의견 칸입니다. 봇이 까는 장비면 `의견 봇에게 맡김`이고, 장비 탓에 올리지 않거나
-// (update::target::refuse_device) 장비를 정할 수 없으면 `의견 알리기만`입니다.
-fn notify_text(cfg: &Config, item: &ItemConfig) -> &'static str {
-    let device = cfg
-        .item_device(item)
-        .and_then(|name| cfg.devices.iter().find(|device| device.name == name));
-    match device {
-        Some(device) if update::target::refuse_device(cfg, device).is_none() => "의견 봇에게 맡김",
-        Some(_) | None => "의견 알리기만",
-    }
-}
-
 // 등록한 항목을 한 줄씩 보여 줍니다: 장비(정해지지 않았으면 "—"), 종류, 이름, 구분(프로그램에는 구분이 없어 언제나 "—"),
-// 도구는 폴더·(origin이 아니면) 원격 이름·딸린 스킬 수, 프로그램은 (적었으면) 명령과 읽는 곳, 그리고 의견(`의견 올려도 됨`,
-// 올려도 됨인데 장비 탓에 올리지 않으면 `의견 올려도 됨 (올리지 않음: <까닭>)`, 알리기만이면 notify_text, `의견 손대지 않음`). 기다리지 않음을 켠 프로그램에는 그 뒤에 `기다리지 않음` 칸이 하나 더 있습니다.
+// 도구는 폴더·(origin이 아니면) 원격 이름·딸린 스킬 수, 프로그램은 (적었으면) 명령과 읽는 곳, 그리고 업데이트 방식의 글
+// (mode::mode_text. `자동 업데이트`나 `안내만 (<까닭>)` 꼴이고 칸 이름은 붙이지 않습니다). 기다리지 않음을 켠 프로그램에는 그 뒤에 `기다리지 않음` 칸이 하나 더 있습니다.
 // 글 줄은 이 장비의 항목이 먼저이고, --device를 주면 그 장비의 항목만 보입니다.
-// JSON은 설정 순서의 [{device?, kind, name, scope?, path?, remote?, command?, source?, update?, noWait?, unfit?, skills}]이고, 프로그램 줄에는 scope가 없고
-// update("allow", "notify", "never")가 있으며, 기다리지 않음을 켠 줄에만 noWait(true)가, 올려도 됨인데 장비 탓에 올리지 않는 줄에만 unfit("company-server", "company-alias", "no-alias")이 있습니다.
+// JSON은 설정 순서의 [{device?, kind, name, scope?, path?, remote?, command?, source?, update?, updateText?, noWait?, unfit?, skills}]이고, 프로그램 줄에는 scope가 없고
+// update("allow", "notify", "never")와 updateText(글 줄에 보이는 것과 같은 글)가 있으며, 기다리지 않음을 켠 줄에만 noWait(true)가, 올려도 됨인데 장비 탓에 올리지 않는 줄에만 unfit("company-server", "company-alias", "no-alias")이 있습니다.
 fn item_list(
     cfg: &Config,
     home: &std::path::Path,
@@ -1114,6 +1132,7 @@ fn item_list(
                 command: item.command.as_deref(),
                 source: item.source.as_deref(),
                 update: (item.kind == ItemKind::Program).then(|| item.opinion()),
+                update_text: mode::mode_text(cfg, item),
                 no_wait: item.skips_wait().then_some(true),
                 unfit: item_unfit(cfg, item)
                     .as_ref()
@@ -1149,16 +1168,8 @@ fn item_list(
         if let Some(source) = &item.source {
             cells.push(source.clone());
         }
-        if item.kind == ItemKind::Program {
-            cells.push(match (item.opinion(), item_unfit(cfg, item)) {
-                (Opinion::Allow, Some(skip)) => format!(
-                    "의견 올려도 됨 (올리지 않음: {})",
-                    update::line::device_skip_text(&skip).unwrap_or_default()
-                ),
-                (Opinion::Allow, None) => "의견 올려도 됨".to_string(),
-                (Opinion::Notify, _) => notify_text(cfg, item).to_string(),
-                (Opinion::Never, _) => "의견 손대지 않음".to_string(),
-            });
+        if let Some(text) = mode::mode_text(cfg, item) {
+            cells.push(text);
         }
         if item.skips_wait() {
             cells.push("기다리지 않음".to_string());

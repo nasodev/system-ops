@@ -1,7 +1,8 @@
 // 항목 하나를 봇이 깔 수 있는지, 알리기만 하는지를 정하는 한 곳입니다(봇 판단 설계 4.7절의 "hands를 정하는 차례").
-// 봇은 이 답을 읽기만 합니다. 취약점, 장비의 종류, 런타임인지는 보지 않습니다.
+// 봇은 이 답을 읽기만 합니다. 취약점과 장비의 종류는 보지 않습니다. 업데이트 방식과 런타임 꼴은 mode가 정합니다.
 
-use crate::config::{Config, DeviceEntry, ItemConfig, Opinion};
+use crate::config::{Config, DeviceEntry, ItemConfig};
+use crate::mode::{Mode, mode_of};
 use crate::update::line::Skip;
 use crate::update::target::refuse_device;
 
@@ -12,15 +13,18 @@ pub struct Hands {
     pub why: Option<&'static str>,
 }
 
-// 위에서부터 처음 걸린 것입니다: 손대지 않음 → 회사 서버(별칭이 같은 장비도) → ssh 별칭 없음 → 깔 수 있음.
+// 위에서부터 처음 걸린 것입니다: 안내만으로 잠금 → 적지 않은 런타임 → 회사 서버(별칭이 같은 장비도) → ssh 별칭 없음 → 깔 수 있음.
+// 적지 않은 런타임은 봇의 길에서만 막고, 사용자가 치는 올리기는 이 답을 보지 않습니다.
 // 장비의 거절은 system-ops의 올리는 명령과 같은 함수에 묻습니다.
 pub fn hands(cfg: &Config, device: &DeviceEntry, item: &ItemConfig) -> Hands {
     let told = |why| Hands {
         hands: "notify",
         why: Some(why),
     };
-    if item.opinion() == Opinion::Never {
-        return told("held");
+    match mode_of(item) {
+        Some(Mode::Locked) => return told("held"),
+        Some(Mode::RuntimeDefault) => return told("runtime"),
+        Some(Mode::Auto | Mode::AutoAllowed) | None => {}
     }
     match refuse_device(cfg, device) {
         None => Hands {
@@ -66,17 +70,18 @@ mod tests {
         }
     }
 
-    // 그 장비의 그 의견의 항목에 대한 답입니다.
+    // 그 장비의 그 이름과 업데이트 방식의 항목에 대한 답입니다.
     fn of(
         cfg: &Config,
         device: &str,
+        name: &str,
         opinion: Option<&str>,
     ) -> (&'static str, Option<&'static str>) {
         let entry = cfg.devices.iter().find(|d| d.name == device).unwrap();
         let item = ItemConfig {
             device: Some(device.into()),
             update: opinion.map(String::from),
-            ..ItemConfig::new(ItemKind::Program, "demo-tool")
+            ..ItemConfig::new(ItemKind::Program, name)
         };
         let got = hands(cfg, entry, &item);
         (got.hands, got.why)
@@ -85,10 +90,10 @@ mod tests {
     #[test]
     fn hands_goes_by_the_order_of_the_design() {
         let cfg = conf();
-        // 1. 손대지 않음은 어느 장비든 먼저다
+        // 1. 안내만으로 잠근 것은 어느 장비든 먼저다
         for device in &cfg.devices {
             assert_eq!(
-                of(&cfg, &device.name, Some("never")),
+                of(&cfg, &device.name, "demo-tool", Some("never")),
                 ("notify", Some("held")),
                 "{}",
                 device.name
@@ -106,12 +111,51 @@ mod tests {
                 // 4. 별칭이 없는 다른 장비
                 ("demo-far", ("notify", Some("no-alias"))),
             ] {
-                assert_eq!(of(&cfg, device, opinion), want, "{device} {opinion:?}");
+                assert_eq!(
+                    of(&cfg, device, "demo-tool", opinion),
+                    want,
+                    "{device} {opinion:?}"
+                );
             }
         }
     }
 
-    // 봇이 회사 서버에서 돌아도 그 장비 자신은 알리기만이다.
+    // 적지 않은 런타임은 어느 장비든 안내만이고, 까닭은 장비보다 먼저다. 잠근 것이 그보다 먼저다.
+    #[test]
+    fn a_runtime_is_only_told_unless_something_is_written() {
+        let cfg = conf();
+        for device in &cfg.devices {
+            let name = device.name.as_str();
+            assert_eq!(
+                of(&cfg, name, "node", None),
+                ("notify", Some("runtime")),
+                "{name}"
+            );
+            assert_eq!(
+                of(&cfg, name, "node", Some("never")),
+                ("notify", Some("held")),
+                "{name}"
+            );
+            // 적은 것은 런타임이 아닌 항목과 같은 답이다
+            for opinion in [Some("auto"), Some("allow")] {
+                assert_eq!(
+                    of(&cfg, name, "node", opinion),
+                    of(&cfg, name, "demo-tool", None),
+                    "{name} {opinion:?}"
+                );
+            }
+        }
+        assert_eq!(
+            of(&cfg, "demo-mini", "node", Some("auto")),
+            ("install", None)
+        );
+        assert_eq!(
+            of(&cfg, "demo-work", "node", Some("auto")),
+            ("notify", Some("company-server"))
+        );
+    }
+
+    // 봇이 회사 서버에서 돌아도 그 장비 자신은 안내만이다.
     #[test]
     fn a_company_server_is_only_told_even_when_it_is_this_device() {
         let cfg = Config {
@@ -119,7 +163,7 @@ mod tests {
             ..conf()
         };
         assert_eq!(
-            of(&cfg, "demo-work", Some("allow")),
+            of(&cfg, "demo-work", "demo-tool", Some("allow")),
             ("notify", Some("company-server"))
         );
         // 이 장비를 모르면 별칭이 없는 장비는 길이 없다
@@ -127,6 +171,9 @@ mod tests {
             this_device: None,
             ..conf()
         };
-        assert_eq!(of(&cfg, "demo-book", None), ("notify", Some("no-alias")));
+        assert_eq!(
+            of(&cfg, "demo-book", "demo-tool", None),
+            ("notify", Some("no-alias"))
+        );
     }
 }

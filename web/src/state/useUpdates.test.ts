@@ -159,7 +159,7 @@ describe("useUpdates", () => {
     });
     const branches = [
       { branch: "done", text: "2.1.97 → 2.1.98 올림" },
-      { branch: "skipped", text: "올리지 않음 (의견이 알리기만)" },
+      { branch: "skipped", text: "올리지 않음 (올려도 됨이 아님)" },
       { branch: "blocked", text: "하지 못함 (설정을 다시 읽지 못함)" },
       { branch: "failed", text: "실패 (종료 코드 1)" },
       { branch: "unknown", text: "결과를 모름 (끊김. 장비에서 계속 돌 수 있음)" },

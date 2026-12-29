@@ -117,7 +117,7 @@ export function ItemsSection({
   // 설정을 다시 불러오고, 그에 기대는 추천도 다시 불러옵니다.
   refresh: () => Promise<void>;
   reportError: (e: unknown) => void;
-  // 지우기를 요청합니다. onSending은 지우는 요청을 보내기 직전에 부르는 함수로, 돌아간 의견의 안내 줄을 지웁니다.
+  // 지우기를 요청합니다. onSending은 지우는 요청을 보내기 직전에 부르는 함수로, 꺼진 수의 안내 줄을 지웁니다.
   onDelete: (item: ItemRef, onSending: () => void) => void;
   // 지운 뒤 초점을 받을 제목입니다.
   headingRef: Ref<HTMLHeadingElement>;
@@ -128,7 +128,7 @@ export function ItemsSection({
   const [adding, setAdding] = useState<"tool" | "program" | null>(null);
   // 수정 중인 항목입니다. 대화상자는 설정이 새로 오면 그 항목의 새 값으로 다시 그립니다.
   const [editingRef, setEditingRef] = useState<ItemRef | null>(null);
-  // 항목을 고친 답에서 올려도 됨이 꺼진 의견의 수의 글입니다. 이 구역의 다음 저장이 시작되면 지웁니다.
+  // 항목을 고친 답에서 꺼진 올려도 됨의 수의 글입니다. 이 구역의 다음 저장이 시작되면 지웁니다.
   const [reverted, setReverted] = useState<string | null>(null);
   const clearReverted = () => setReverted(null);
   const editing = editingRef
@@ -295,7 +295,7 @@ function ItemTable({
   );
 }
 
-// 곁들임 칸: 도구는 폴더와 (적었으면) 견주는 원격 이름과 (있으면) 딸린 스킬 수, 프로그램은 (적었으면) 명령과 최신을 읽는 곳, (있으면) 의견과 바꾸는 명령입니다.
+// 곁들임 칸: 도구는 폴더와 (적었으면) 견주는 원격 이름과 (있으면) 딸린 스킬 수, 프로그램은 (적었으면) 명령과 최신을 읽는 곳, (있으면) 업데이트 방식과 바꾸는 명령입니다.
 // 원격 이름을 적지 않은 도구는 origin과 견주므로 원격 이름을 보이지 않습니다.
 function ItemDetails({ item }: { item: ItemView }) {
   if (item.kind === "tool") {
@@ -318,10 +318,10 @@ function ItemDetails({ item }: { item: ItemView }) {
         {item.source && (
           <div className="mt-0.5 text-xs break-all text-muted-foreground">{item.source}</div>
         )}
-        {item.update && (
+        {item.updateText && (
           <>
             <div className="mt-0.5 text-xs">
-              의견 <span>{opinionLabel(item)}</span>
+              업데이트 방식 <span>{opinionLabel(item)}</span>
             </div>
             {item.opinionCommand && (
               <div className="mt-1">

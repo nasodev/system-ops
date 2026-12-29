@@ -62,7 +62,7 @@ pub type SeenTable = BTreeMap<String, Vec<SeenVersion>>;
 
 // 새 버전이 있거나 있을 수 있는 등록 프로그램마다 초안 하나를 짓습니다. 판 목록을 새로 읽을 수 있는 것은 보고서로는 최신이어도
 // 짓고, 답에도 높은 버전이 없으면 settle이 버립니다. 차례는 설정의 장비 차례, 그 안에서 항목의 차례입니다.
-// 이번에 버전을 읽은 줄만 보고, 의견도 수용 목록도 보지 않습니다.
+// 이번에 버전을 읽은 줄만 보고, 업데이트 방식도 수용 목록도 보지 않습니다.
 pub fn drafts(
     cfg: &Config,
     personal: Option<&Report>,
@@ -216,25 +216,16 @@ fn vuln_cell(asked: bool, found: Option<&Finding>, missed: bool) -> Option<VulnC
 
 // system-ops의 올리는 명령이 이 줄에 하는 일입니다: 올릴 수 있음, 안내만 함, 없음.
 fn method_word(row: &ProgramVersion) -> &'static str {
-    let [run, guide, none] = METHOD_WORDS;
     if row.updatable.as_ref().is_some_and(|able| able.ok) {
-        return run;
+        return "run";
     }
     let guided = row
         .install_kind()
         .is_some_and(|kind| install_row(kind).upgrade == Upgrade::Guide);
-    if guided { guide } else { none }
+    if guided { "guide" } else { "none" }
 }
 
-// method 칸에 드는 낱말 모두입니다: 올릴 수 있음, 안내만 함, 없음.
-const METHOD_WORDS: [&str; 3] = ["run", "guide", "none"];
-
-// method 칸에 들 수 있는 낱말인가입니다. 파일에서 읽은 낱말은 꼴만 맞으면 읽히므로, 처리 봇에게 내주기 전에 넘긴 것(orders.rs)이 봅니다.
-pub fn is_method_word(word: &str) -> bool {
-    METHOD_WORDS.contains(&word)
-}
-
-// install 칸에 들 수 있는 낱말인가입니다(위와 같은 쓰임).
+// install 칸에 들 수 있는 낱말인가입니다. 파일에서 읽은 낱말은 꼴만 맞으면 읽히므로, 처리 봇에게 내주기 전에 넘긴 것(orders.rs)이 봅니다.
 pub fn is_install_word(word: &str) -> bool {
     INSTALL_TABLE
         .iter()
@@ -391,7 +382,7 @@ pub struct Tries<'a> {
     pub did: &'a [Did],
     // 장비의 올리기 기록(updates.log)
     pub log: Option<&'a UpdateLog>,
-    // 의견대로의 시도(allowed-attempts.json)
+    // `--allowed`의 시도(allowed-attempts.json)
     pub attempts: &'a [Attempt],
 }
 
@@ -1008,7 +999,7 @@ mod tests {
             [
                 (HOME, "demo-tool", "install", None),
                 (WORK, "demo-tool", "notify", Some("company-server")),
-                (WORK, "node", "notify", Some("company-server")),
+                (WORK, "node", "notify", Some("runtime")),
                 (TWIN, "demo-tool", "notify", Some("company-server")),
             ]
         );
@@ -1048,41 +1039,62 @@ mod tests {
     }
 
     #[test]
-    fn runtimes_on_a_mac_and_a_personal_server_are_install() {
-        let cfg = conf(
-            ["demo-book", MINI, HOME, WORK]
+    fn runtimes_are_only_told_unless_auto_is_written() {
+        let found = |update: Option<&str>| {
+            let cfg = conf(
+                ["demo-book", MINI, HOME, WORK]
+                    .into_iter()
+                    .map(|device| ItemConfig {
+                        update: update.map(String::from),
+                        ..prog(device, "node", "")
+                    })
+                    .collect(),
+            );
+            let sections = ["demo-book", MINI, HOME, WORK]
                 .into_iter()
-                .map(|device| prog(device, "node", ""))
-                .collect(),
-        );
-        let sections = ["demo-book", MINI, HOME, WORK]
-            .into_iter()
-            .map(|device| sect(device, vec![runtime(Some("22.9.0"))]))
-            .collect();
-        let found = drafted(&cfg, sections, vec![]);
-        let shown: Vec<_> = found
-            .iter()
-            .map(|draft| {
-                let item = &draft.item;
-                (
-                    item.device.as_str(),
-                    item.device_kind.as_str(),
-                    item.reach.as_str(),
-                    item.hands.as_str(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            shown,
-            [
-                ("demo-book", "pc", "local", "install"),
-                (MINI, "pc", "ssh", "install"),
-                (HOME, "server", "ssh", "install"),
-                (WORK, "server", "ssh", "notify"),
-            ]
-        );
+                .map(|device| sect(device, vec![runtime(Some("22.9.0"))]))
+                .collect();
+            drafted(&cfg, sections, vec![])
+        };
+        // (update, 장비마다의 hands와 why)
+        for (update, want) in [
+            (None, [("notify", Some("runtime")); 4]),
+            (
+                Some("auto"),
+                [
+                    ("install", None),
+                    ("install", None),
+                    ("install", None),
+                    ("notify", Some("company-server")),
+                ],
+            ),
+        ] {
+            let found = found(update);
+            let shown: Vec<_> = found
+                .iter()
+                .map(|draft| {
+                    let item = &draft.item;
+                    (
+                        item.device.as_str(),
+                        item.device_kind.as_str(),
+                        item.reach.as_str(),
+                        (item.hands.as_str(), item.why.as_ref().map(Word::as_str)),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                shown,
+                [
+                    ("demo-book", "pc", "local", want[0]),
+                    (MINI, "pc", "ssh", want[1]),
+                    (HOME, "server", "ssh", want[2]),
+                    (WORK, "server", "ssh", want[3]),
+                ],
+                "{update:?}"
+            );
+        }
         // 지원 기간 정보로 읽는 런타임은 악성도 취약점도 물을 곳이 없고 나이를 모른다
-        let item = settled(found, &[]).remove(0);
+        let item = settled(found(Some("auto")), &[]).remove(0);
         assert_eq!(item.latest, cell("22.9.0", None, "unasked"));
         assert_eq!(item.vuln, Some(VulnCell::Word(Word::fixed("unasked"))));
         assert_eq!(
@@ -1414,18 +1426,23 @@ mod tests {
         }
     }
 
-    // 두 칸에 들 수 있는 낱말은 표의 설치 방법 모두와 셋이고, 그 밖의 낱말과 빈 글은 아니다.
+    // install 칸에 들 수 있는 낱말은 표의 설치 방법 모두이고, 그 밖의 낱말과 빈 글은 아니다.
     #[test]
-    fn only_the_words_of_the_row_are_known() {
+    fn only_the_words_of_the_table_are_install_words() {
         for row in &INSTALL_TABLE {
             assert!(is_install_word(install_word(row.kind)));
-            assert!(!is_method_word(install_word(row.kind)));
         }
-        for word in ["run", "guide", "none"] {
-            assert!(is_method_word(word) && !is_install_word(word), "{word}");
-        }
-        for word in ["", "run-this-now", "npm-global-x", "npm", "RUN"] {
-            assert!(!is_method_word(word) && !is_install_word(word), "{word}");
+        for word in [
+            "",
+            "run",
+            "guide",
+            "none",
+            "run-this-now",
+            "npm-global-x",
+            "npm",
+            "RUN",
+        ] {
+            assert!(!is_install_word(word), "{word}");
         }
     }
 
@@ -1433,6 +1450,7 @@ mod tests {
     fn the_opinion_is_one_of_three_words() {
         for (update, want, hands, why) in [
             (None, "notify", "install", None),
+            (Some("auto"), "notify", "install", None),
             (Some("allow"), "allow", "install", None),
             (Some("never"), "never", "notify", Some("held")),
         ] {

@@ -2,7 +2,7 @@
 // 오류는 api.rs와 같이 {"error": "한국어 문구"}이고, 글에서는 실제 경로를 가립니다. (registration.rs의 refusal)
 // 설정을 고치는 처리기는 모두 설정 자물쇠 안에서 합니다. 장비를 고치거나 지우거나 이 장비로 정하는 일은 manage가
 // 점검 잠금을 직접 잡고, 점검이 돌고 있으면 CheckError::Busy로 끝나 409가 됩니다.
-// 장비를 더하거나 고친 답(DeviceSaved)에는 그 저장이 알리기만으로 돌린 의견의 수(opinionsReverted)가 실립니다.
+// 장비를 더하거나 고친 답(DeviceSaved)에는 그 저장이 끈 올려도 됨의 수(opinionsReverted)가 실립니다.
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
@@ -81,7 +81,7 @@ impl DeviceView {
 pub struct DeviceSaved {
     #[serde(flatten)]
     pub device: DeviceView,
-    // 이 저장이 알리기만으로 돌린 의견의 수입니다.
+    // 이 저장이 끈 올려도 됨의 수입니다.
     pub opinions_reverted: u32,
 }
 

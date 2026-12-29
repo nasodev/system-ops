@@ -421,7 +421,7 @@ fn allowed_upgrades_allow_items_and_prints_the_count_of_notify() {
     let o = run(&rig, &["update", "--allowed"]);
     assert_eq!(
         out(&o),
-        "이 장비: demo-book\ndemo-book claude: 2.1.97 → 2.1.98 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)\n의견이 알리기만인 프로그램 1개는 올리지 않았습니다\n"
+        "이 장비: demo-book\ndemo-book claude: 2.1.97 → 2.1.98 올림 (취약점 조회를 읽지 못해 악성 여부는 확인하지 못함)\n올려도 됨이 아닌 프로그램 1개는 올리지 않았습니다\n"
     );
     assert_eq!(
         (o.status.code(), route(&rig), rig.ssh_calls()),
@@ -443,7 +443,7 @@ fn allowed_without_any_allow_item_says_so_and_calls_nothing() {
     let o = run(&rig, &["update", "--allowed"]);
     assert_eq!(
         out(&o),
-        "이 장비: demo-book\n올려도 됨인 프로그램이 없습니다\n의견이 알리기만인 프로그램 2개는 올리지 않았습니다\n"
+        "이 장비: demo-book\n올려도 됨인 프로그램이 없습니다\n올려도 됨이 아닌 프로그램 2개는 올리지 않았습니다\n"
     );
     assert!(o.status.code() == Some(0) && rig.args().is_empty() && rig.ssh_calls() == 0);
 }

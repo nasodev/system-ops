@@ -124,10 +124,10 @@ kind = "program"
 name = "demo-cli"
 command = "demo"
 source = "github:demo/demo-cli"
-#   update: (프로그램만) 의견입니다. "allow"면 올려도 됨이라 `system-ops update --allowed`와 화면의 `올리기` 단추가 이 항목을 올리고, 적지 않으면 봇에게 맡김입니다(봇을 쓰면 봇이 급한지와 언제 올릴지를 정해 깝니다). 봇이 손대지 않게 하려면 "never"로 둡니다.
-#   켜는 것은 명령으로 합니다: system-ops item edit program demo-cli --device demo-mac --update allow
+#   update: (프로그램만) 업데이트 방식입니다. 적지 않으면 자동 업데이트입니다(봇을 쓰면 봇이 급한지와 언제 올릴지를 정해 깝니다). 언어 런타임(node, python3 등)과 endoflife 로 읽는 프로그램은 적지 않으면 안내만이고, 봇이 올리게 하려면 "auto"로 둡니다.
+#   "allow"면 올려도 됨이라 `system-ops update --allowed`와 화면의 `올리기` 단추도 이 항목을 올립니다. 켜는 것은 명령으로 합니다: system-ops item edit program demo-cli --device demo-mac --update allow
 #   손으로 적으면 켤 때 터미널에 찍히는 값(장비, 들어가는 길, 명령 낱말, 읽는 곳)을 보고 y를 치는 확인을 건너뜁니다.
-#   "never"면 손대지 않음이라 어떤 꼴의 update도 이 항목을 올리지 않습니다. 켤 때 확인을 묻지 않습니다.
+#   "never"면 안내만으로 잠가 어떤 꼴의 update도 이 항목을 올리지 않습니다. 켤 때 확인을 묻지 않습니다.
 update = "allow"
 
 [[items]]

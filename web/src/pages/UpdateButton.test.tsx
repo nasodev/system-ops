@@ -53,11 +53,11 @@ describe("UpdateButton", () => {
     render(table([programRow(), programRow({ name: "gh", update: null })], updatesOf()));
     expect(button()).toHaveTextContent(/^올리기$/);
     noButton("gh");
-    // 단추는 의견 줄 안에 있습니다. 두 줄 모두 의견이 올려도 됨이라 claude의 줄 안에서 찾습니다.
+    // 단추는 업데이트 방식의 첫 줄 안에 있습니다. 두 줄의 글이 같아 claude의 줄 안에서 찾습니다.
     const claudeRow = within(screen.getByRole("row", { name: /^claude\b/ }));
-    expect(claudeRow.getByText("올려도 됨", { selector: "span" }).parentElement).toContainElement(
-      button(),
-    );
+    expect(
+      claudeRow.getByText("자동 업데이트 (올려도 됨)", { selector: "span" }).parentElement,
+    ).toContainElement(button());
   });
 
   it("shows no button on a dimmed table or after an 올림 result", () => {
@@ -187,7 +187,7 @@ describe("UpdateButton", () => {
 
   it("a result line is a status for 올림 and 올리지 않음 and an alert for the rest", () => {
     const notes: UpdateNote[] = [
-      { text: "올리지 않음 (의견이 알리기만)", role: "status", done: false, tone: "plain" },
+      { text: "올리지 않음 (올려도 됨이 아님)", role: "status", done: false, tone: "plain" },
       { text: "하지 못함 (설정을 다시 읽지 못함)", role: "alert", done: false, tone: "blocked" },
     ];
     for (const note of notes) {
@@ -206,7 +206,7 @@ describe("UpdateButton", () => {
       render(table([programRow()], updatesOf({ notes: new Map([[KEY, note]]) })));
       return screen.getByText(text, { exact: false });
     };
-    const skipped = lineOf("skipped", "올리지 않음 (의견이 알리기만)");
+    const skipped = lineOf("skipped", "올리지 않음 (올려도 됨이 아님)");
     expect(skipped).toHaveAttribute("role", "status");
     expect(skipped).not.toHaveClass("text-sev-high");
     expect(skipped).not.toHaveClass("text-sev-urgent");
@@ -227,7 +227,10 @@ describe("UpdateButton", () => {
     expect(screen.getByText(RUNNING)).toBeInTheDocument();
 
     rerender(
-      table([programRow({ update: null, opinionLine: "알리기만" })], updatesOf({ running: KEY })),
+      table(
+        [programRow({ update: null, opinionLine: "안내만 (ssh 별칭 없음)" })],
+        updatesOf({ running: KEY }),
+      ),
     );
     noButton();
     expect(screen.getByText(RUNNING)).toBeInTheDocument();

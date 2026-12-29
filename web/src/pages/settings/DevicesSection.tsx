@@ -52,7 +52,7 @@ export function DevicesSection({
   hasThisDevice: boolean;
   refresh: () => Promise<void>;
   reportError: (e: unknown) => void;
-  // 지우기를 요청합니다. onSending은 지우는 요청을 보내기 직전에 부르는 함수로, 돌아간 의견의 안내 줄을 지웁니다.
+  // 지우기를 요청합니다. onSending은 지우는 요청을 보내기 직전에 부르는 함수로, 꺼진 수의 안내 줄을 지웁니다.
   onDelete: (name: string, onSending: () => void) => void;
   // 지운 뒤 초점을 받을 제목입니다.
   headingRef: Ref<HTMLHeadingElement>;
@@ -64,7 +64,7 @@ export function DevicesSection({
   // 수정 중인 장비의 이름입니다. 대화상자는 설정이 새로 오면 그 이름의 새 값으로 다시 그립니다.
   const [editingName, setEditingName] = useState<string | null>(null);
   const editing = devices.find((d) => d.name === editingName) ?? null;
-  // 장비를 더하거나 고친 답에서 올려도 됨이 꺼진 의견의 수의 글입니다. 이 구역의 다음 저장이 시작되면 지웁니다.
+  // 장비를 더하거나 고친 답에서 꺼진 올려도 됨의 수의 글입니다. 이 구역의 다음 저장이 시작되면 지웁니다.
   const [reverted, setReverted] = useState<string | null>(null);
   const clearReverted = () => setReverted(null);
   const showReverted = (count: number | undefined) => setReverted(opinionsRevertedText(count));
@@ -219,7 +219,7 @@ function NewDeviceForm({
   reportError: (e: unknown) => void;
   // 보내기를 시작하는 그때 부릅니다. 값 검사에 걸려 보내지 않으면 부르지 않습니다.
   onSaving: () => void;
-  // 등록한 답의 돌린 수(올려도 됨이 꺼진 의견의 수)를 넘깁니다.
+  // 등록한 답의 돌린 수(꺼진 올려도 됨의 수)를 넘깁니다.
   onSaved: (count: number | undefined) => void;
   onDone: () => void;
 }) {

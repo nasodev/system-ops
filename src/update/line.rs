@@ -163,7 +163,7 @@ pub const UNVERIFIED_TAIL: &str = "취약점 조회를 읽지 못해 악성 여�
 pub const NAMED_TAIL: &str = "버전을 적어 시켜 3일 대기를 적용하지 않음";
 
 pub fn notify_count(n: usize) -> Option<String> {
-    (n > 0).then(|| format!("의견이 알리기만인 프로그램 {n}개는 올리지 않았습니다"))
+    (n > 0).then(|| format!("올려도 됨이 아닌 프로그램 {n}개는 올리지 않았습니다"))
 }
 
 /// 설정의 이름을 찍을 때 보이면 안 되는 글자와 0x20이 아닌 공백 글자(U+00A0 등)를 바꿔 적고 200자에서 자른다.
@@ -264,8 +264,8 @@ where
         }
         Skip::Kind => "아직 올리지 못하는 종류".to_string(),
         Skip::Changed => "설정이 바뀜".to_string(),
-        Skip::NotifyOnly => "의견이 알리기만".to_string(),
-        Skip::Never => "의견이 손대지 않음".to_string(),
+        Skip::NotifyOnly => "올려도 됨이 아님".to_string(),
+        Skip::Never => "안내만으로 잠금".to_string(),
         Skip::Resting { .. } => REST_TEXT.to_string(),
         Skip::Malicious => "올릴 버전이 악성으로 알려짐".to_string(),
         Skip::NotListed => "적은 버전이 판 목록에 없음".to_string(),
@@ -522,8 +522,8 @@ mod tests {
             (sk(Skip::NoAlias), "올리지 않음 (ssh 별칭 없음)"),
             (sk(Skip::Kind), "올리지 않음 (아직 올리지 못하는 종류)"),
             (sk(Skip::Changed), "올리지 않음 (설정이 바뀜)"),
-            (sk(Skip::NotifyOnly), "올리지 않음 (의견이 알리기만)"),
-            (sk(Skip::Never), "올리지 않음 (의견이 손대지 않음)"),
+            (sk(Skip::NotifyOnly), "올리지 않음 (올려도 됨이 아님)"),
+            (sk(Skip::Never), "올리지 않음 (안내만으로 잠금)"),
             (
                 sk(Skip::NotListed),
                 "올리지 않음 (적은 버전이 판 목록에 없음)",
@@ -926,7 +926,7 @@ mod tests {
             (notify_count(0), notify_count(3).as_deref()),
             (
                 None,
-                Some("의견이 알리기만인 프로그램 3개는 올리지 않았습니다")
+                Some("올려도 됨이 아닌 프로그램 3개는 올리지 않았습니다")
             )
         );
         assert_eq!(NONE_ALLOWED, "올려도 됨인 프로그램이 없습니다");

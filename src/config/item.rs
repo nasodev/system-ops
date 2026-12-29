@@ -57,16 +57,17 @@ impl ItemKind {
     }
 }
 
-// 프로그램 항목의 의견입니다. (설정 키 update) 올려도 됨(allow)도 손대지 않음(never)도 아니면 알리기만(notify)입니다.
+// 프로그램 항목의 업데이트 방식을 셋으로 나눈 값입니다. (설정 키 update) 올려도 됨("allow")도 잠금("never")도 아니면 Notify입니다.
+// "auto"(런타임 꼴도 봇이 올리게 함)도 여기서는 Notify입니다. 봇이 올리는지의 갈래는 mode::mode_of가 정합니다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
 pub enum Opinion {
-    // 알리기만
+    // 올려도 됨도 잠금도 아님(적지 않음, "auto")
     Notify,
     // 올려도 됨
     Allow,
-    // 손대지 않음. 모든 꼴의 올리기가 거절합니다.
+    // 안내만 (잠금). 모든 꼴의 올리기가 거절합니다.
     Never,
 }
 
@@ -94,11 +95,12 @@ pub struct ItemConfig {
     // 프로그램의 최신을 읽는 곳입니다. (`npm:…`, `github:…`, `endoflife:…`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    // 프로그램의 의견입니다. 프로그램에만 있고 "allow"면 올려도 됨, "never"면 손대지 않음입니다. 없거나 그 밖의 값은 알리기만이고,
+    // 프로그램의 업데이트 방식입니다. 프로그램에만 있고 "allow"면 올려도 됨, "never"면 안내만으로 잠금, "auto"면 런타임 꼴도
+    // 봇이 올리게 함입니다. "auto"는 opinion()으로는 Notify이고, 갈래는 mode::mode_of가 정합니다. 없으면 런타임 꼴인지로 갈립니다.
     // 모르는 값은 설정 검사(validate_items)가 멈춥니다. 읽을 때 "notify"는 없는 것으로 바꿉니다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<String>,
-    // 기다리지 않음입니다. 프로그램에만 있고, 참이면 봇이 새 버전을 72시간 기다리지 않습니다. 의견과는 따로입니다.
+    // 기다리지 않음입니다. 프로그램에만 있고, 참이면 봇이 새 버전을 72시간 기다리지 않습니다. 업데이트 방식과는 따로입니다.
     // 거짓은 파일에 적지 않습니다. 읽는 곳은 skips_wait 하나입니다.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_wait: bool,
@@ -125,7 +127,7 @@ impl ItemConfig {
         self.kind == ItemKind::Program && self.no_wait
     }
 
-    // 이 항목의 의견입니다. 프로그램이고 update가 "allow"일 때만 올려도 됨, "never"일 때만 손대지 않음입니다.
+    // 이 항목의 업데이트 방식을 셋으로 나눈 값입니다. 프로그램이고 update가 "allow"일 때만 올려도 됨, "never"일 때만 잠금입니다.
     pub fn opinion(&self) -> Opinion {
         if self.kind != ItemKind::Program {
             return Opinion::Notify;
@@ -138,9 +140,9 @@ impl ItemConfig {
     }
 
     // 읽을 때 종류에 맞지 않는 칸을 비웁니다.
-    // 프로그램은 구분·폴더·원격이 없고, 도구는 명령·읽는 곳·의견·기다리지 않음이 없고, 나머지는 구분만 남습니다.
-    // 프로그램의 의견 "notify"는 없는 것(알리기만)으로 바꿉니다. 그 밖의 값("allow", "never")은 적힌 그대로 둡니다.
-    // 프로그램의 기다리지 않음은 의견이 무엇이든 적힌 그대로 둡니다.
+    // 프로그램은 구분·폴더·원격이 없고, 도구는 명령·읽는 곳·업데이트 방식·기다리지 않음이 없고, 나머지는 구분만 남습니다.
+    // 프로그램의 update "notify"는 없는 것으로 바꿉니다. 그 밖의 값("allow", "never", "auto")은 적힌 그대로 둡니다.
+    // 프로그램의 기다리지 않음은 업데이트 방식이 무엇이든 적힌 그대로 둡니다.
     pub(super) fn drop_foreign_fields(&mut self) {
         match self.kind {
             ItemKind::Program => {

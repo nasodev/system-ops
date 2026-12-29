@@ -1777,7 +1777,7 @@ mod tests {
                 assert_eq!(whats, [&What::Skip(Skip::Never)], "{device}");
                 assert_eq!(
                     got.lines,
-                    [format!("{device} claude: 올리지 않음 (의견이 손대지 않음)")]
+                    [format!("{device} claude: 올리지 않음 (안내만으로 잠금)")]
                 );
                 assert_eq!(
                     (got.finished.sent, got.asked, got.loads),
@@ -1800,7 +1800,7 @@ mod tests {
         let screen =
             |name: &str| Request::screen("demo-mini".into(), ItemKind::Program, name.to_string());
         let got = run(&rig, screen("gh"));
-        assert_eq!(got.lines, ["demo-mini gh: 올리지 않음 (의견이 알리기만)"]);
+        assert_eq!(got.lines, ["demo-mini gh: 올리지 않음 (올려도 됨이 아님)"]);
         assert!(rig.ssh_calls().is_empty() && got.loads == 1);
         // 올려도 됨이면 간다. 기록의 길은 s다.
         assert_eq!(
@@ -2623,7 +2623,7 @@ mod tests {
             (
                 vec![
                     NONE_ALLOWED.to_string(),
-                    "의견이 알리기만인 프로그램 2개는 올리지 않았습니다".to_string()
+                    "올려도 됨이 아닌 프로그램 2개는 올리지 않았습니다".to_string()
                 ],
                 None,
                 0
@@ -4423,7 +4423,7 @@ mod tests {
         let got = run(&rig, on("demo-book", "claude"));
         assert_eq!(
             got.lines,
-            ["demo-book claude: 올리지 않음 (의견이 손대지 않음)"]
+            ["demo-book claude: 올리지 않음 (안내만으로 잠금)"]
         );
         assert_eq!((rig.args().len(), got.asked), (asked_before, 0));
         assert!(rig.ssh_calls().is_empty() && installs(&rig) == 0);

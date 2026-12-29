@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { KNOWN_SOURCES, itemCandidate, itemView } from "../test/fixtures";
-import type { ItemView, KnownSourceView } from "../types";
+import type { KnownSourceView } from "../types";
 import {
   GROUP_LABEL,
   ITEM_KIND_LABEL,
@@ -330,32 +330,31 @@ describe("candidate groups", () => {
 });
 
 describe("opinion", () => {
-  it("의견의 이름표와 돌린 수의 글", () => {
-    const label = (overrides: Partial<ItemView>) =>
-      opinionLabel(itemView({ device: "demo-mac", ...overrides }));
-    expect([label({ update: "notify" }), label({ update: "allow" })]).toEqual([
-      "봇에게 맡김",
-      "올려도 됨",
-    ]);
+  it("업데이트 방식은 서버가 준 글 그대로이고 화면이 짓지 않는다", () => {
+    // 다른 칸이 무엇이든 글은 updateText다
+    for (const update of ["notify", "allow", "never"] as const) {
+      for (const place of [{}, { tellOnly: true }, { device: null }]) {
+        const item = itemView({
+          name: "node",
+          update,
+          ...place,
+          updateText: "안내만 (런타임 기본)",
+        });
+        expect(opinionLabel(item)).toBe("안내만 (런타임 기본)");
+      }
+    }
+    expect(opinionLabel(itemView({ updateText: undefined }))).toBeNull();
+  });
+
+  it("돌린 수의 글은 켜는 명령을 적는다", () => {
     expect([opinionsRevertedText(0), opinionsRevertedText(undefined)]).toEqual([null, null]);
     expect(opinionsRevertedText(2)).toBe(
-      "올려도 됨이던 의견 2개가 꺼졌습니다. 다시 켜려면 그 항목에 보이는 명령을 터미널에서 치세요.",
+      "올려도 됨 2개가 꺼졌습니다. 다시 켜려면 터미널에서 system-ops item edit program <이름> --device <장비> --update allow를 치세요.",
     );
   });
 
-  it("봇이 깔지 않는 장비와 장비가 없는 항목은 알리기만이고, 손대지 않음은 장비를 보지 않는다", () => {
-    const label = (overrides: Partial<ItemView>) =>
-      opinionLabel(itemView({ device: "demo-mac", ...overrides }));
-    expect(label({ update: "notify", tellOnly: true })).toBe("알리기만");
-    expect(label({ update: "notify", device: null })).toBe("알리기만");
-    for (const place of [{}, { tellOnly: true }, { device: null }]) {
-      expect(label({ update: "never", ...place })).toBe("손대지 않음");
-      expect(label({ update: "allow", ...place })).toBe("올려도 됨");
-    }
-  });
-
-  it("다른 장비에 모두 등록은 의견을 베끼지 않는다", () => {
-    const command = "system-ops item edit program 'demo-cli' --device 'demo-mac' --update notify";
+  it("다른 장비에 모두 등록은 업데이트 방식을 베끼지 않는다", () => {
+    const command = "system-ops item edit program 'demo-cli' --device 'demo-mac' --update auto";
     const item = itemView({ device: "demo-mac", update: "allow", opinionCommand: command });
     expect(copyProgramRequest(item, "demo-mini")).toEqual({
       kind: "program",

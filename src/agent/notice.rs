@@ -305,7 +305,7 @@ impl<'a> Table<'a> {
         }
     }
 
-    // newer: 의견과 상관없이 뒤처짐. 지원이 끝난 줄은 더 새 판이 있어도 ended로만 알립니다. finding은 그 줄의 뒤처짐 결과입니다.
+    // newer: 업데이트 방식과 상관없이 뒤처짐. 지원이 끝난 줄은 더 새 판이 있어도 ended로만 알립니다. finding은 그 줄의 뒤처짐 결과입니다.
     fn newer(
         &mut self,
         inputs: &Inputs,
@@ -420,7 +420,7 @@ impl<'a> Table<'a> {
         if let Some(row) = row {
             let finding = found(format!("program.outdated:{dev}/{name}"));
             self.newer(inputs, &program, row.status, finding);
-            // ended: 의견과 상관없이 지원이 끝남.
+            // ended: 업데이트 방식과 상관없이 지원이 끝남.
             if row.status == ProgramStatus::Eol {
                 let id = format!("program.eol:{dev}/{name}");
                 let key = format!("ended:{dev}/{name}");
@@ -437,7 +437,7 @@ impl<'a> Table<'a> {
             }
         }
 
-        // vuln: 보고서에 취약점 결과가 있음. 줄의 상태와 의견은 보지 않으므로 이어 온 결과와 줄이 없는 결과도 싣습니다.
+        // vuln: 보고서에 취약점 결과가 있음. 줄의 상태와 업데이트 방식은 보지 않으므로 이어 온 결과와 줄이 없는 결과도 싣습니다.
         // latest는 최신이 아니라 고칠 버전입니다. 결과의 글(제목·설명·근거·안내)은 읽지 않습니다.
         let id = format!("program.vuln:{dev}/{name}");
         if let Some(finding) = found(id.clone()) {
@@ -469,7 +469,7 @@ impl<'a> Table<'a> {
             }
         }
 
-        // unfit: 의견이 올려도 됨인데 올리지 못함. 줄의 까닭과 고르기의 줄이 같은 낱말이면 하나입니다.
+        // unfit: 올려도 됨인데 올리지 못함. 줄의 까닭과 고르기의 줄이 같은 낱말이면 하나입니다.
         if allow {
             let from_row = row
                 .and_then(|row| row.updatable.as_ref())
@@ -1485,6 +1485,7 @@ pub(crate) mod tests {
         for n in &built.notices {
             let want = match (n.item_kind, n.item.as_ref().map(|item| item.as_str())) {
                 (Some(ItemKind::Program), Some("codex")) => ("notify", "held"),
+                (Some(ItemKind::Program), Some("node")) => ("notify", "runtime"),
                 (Some(ItemKind::Program), _) => ("install", ""),
                 _ => ("", ""),
             };
@@ -3348,7 +3349,7 @@ pub(crate) mod tests {
             ..row("demo-cli", status)
         }
     }
-    // 그 줄로 지은 표를, 새로 읽은 최신이 fresh인 항목에 맞춘 것입니다. 항목의 hands는 의견으로 정합니다.
+    // 그 줄로 지은 표를, 새로 읽은 최신이 fresh인 항목에 맞춘 것입니다. 항목의 hands는 업데이트 방식으로 정합니다.
     fn followed(
         row: ProgramVersion,
         opinion: Option<&str>,

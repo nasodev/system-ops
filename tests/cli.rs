@@ -1725,7 +1725,7 @@ fn help_lists_only_the_remaining_commands() {
         listed_commands(&e),
         [
             "check", "report", "project", "handoff", "device", "item", "update", "agent",
-            "identity", "ui", "help"
+            "schedule", "identity", "ui", "help"
         ]
     );
 }
@@ -4248,7 +4248,7 @@ fn item_add_list_edit_remove() {
         stdout_lines(&listed),
         [
             "demo-mac\t도구\tdemo-tools\t회사\t~/tools/demo-tools",
-            "demo-mac\t프로그램\tdemo-cli\t—\tgithub:demo/demo-cli\t의견 봇에게 맡김"
+            "demo-mac\t프로그램\tdemo-cli\t—\tgithub:demo/demo-cli\t자동 업데이트"
         ]
     );
 
@@ -4259,7 +4259,7 @@ fn item_add_list_edit_remove() {
             {"device": "demo-mac", "kind": "tool", "name": "demo-tools", "scope": "company",
              "path": "~/tools/demo-tools", "skills": 0},
             {"device": "demo-mac", "kind": "program", "name": "demo-cli",
-             "source": "github:demo/demo-cli", "update": "notify", "skills": 0},
+             "source": "github:demo/demo-cli", "update": "notify", "updateText": "자동 업데이트", "skills": 0},
         ])
     );
 
@@ -4286,7 +4286,7 @@ fn item_add_list_edit_remove() {
             {"device": "demo-mac", "kind": "tool", "name": "demo-tools", "scope": "personal",
              "path": "~/tools/demo-tools", "skills": 0},
             {"device": "demo-mac", "kind": "program", "name": "demo-cli",
-             "command": "demo-cli-bin", "update": "notify", "skills": 0},
+             "command": "demo-cli-bin", "update": "notify", "updateText": "자동 업데이트", "skills": 0},
         ])
     );
     let listed = e.item_cmd().args(["item", "list"]).assert().success();
@@ -4294,7 +4294,7 @@ fn item_add_list_edit_remove() {
         stdout_lines(&listed),
         [
             "demo-mac\t도구\tdemo-tools\t개인\t~/tools/demo-tools",
-            "demo-mac\t프로그램\tdemo-cli\t—\t명령 demo-cli-bin\t의견 봇에게 맡김"
+            "demo-mac\t프로그램\tdemo-cli\t—\t명령 demo-cli-bin\t자동 업데이트"
         ]
     );
     e.item_cmd()
@@ -4344,7 +4344,7 @@ fn item_add_list_edit_remove() {
     assert_eq!(
         json[2],
         serde_json::json!({"device": "demo-mini", "kind": "program", "name": "demo-cli",
-                           "source": "npm:demo-cli", "update": "notify", "skills": 0})
+                           "source": "npm:demo-cli", "update": "notify", "updateText": "안내만 (ssh 별칭 없음)", "skills": 0})
     );
     assert!(json[1].get("source").is_none(), "{json}");
     e.item_cmd()
@@ -4466,7 +4466,7 @@ fn item_list_text_escapes_control_characters() {
         stdout_lines(&listed),
         [
             "—\t도구\tdemo-tools\t회사\t~/tools/demo\\u{1b}[2J\"도구\\x\t원격 up\\tstream",
-            "—\t프로그램\tdemo-cli\t—\t명령 demo\\rcli\\u{9b}2J\t의견 알리기만"
+            "—\t프로그램\tdemo-cli\t—\t명령 demo\\rcli\\u{9b}2J\t안내만 (장비가 정해지지 않음)"
         ]
     );
     let json = e.item_list_json();
@@ -4518,9 +4518,9 @@ fn item_list_puts_the_device_first_and_this_device_on_top() {
     assert_eq!(
         stdout_lines(&listed),
         [
-            "demo-mac\t프로그램\tnode\t—\t의견 봇에게 맡김",
+            "demo-mac\t프로그램\tnode\t—\t안내만 (런타임 기본)",
             "demo-mac\t스킬\tdemo-skill\t회사",
-            "demo-mini\t프로그램\tnode\t—\tendoflife:nodejs\t의견 알리기만"
+            "demo-mini\t프로그램\tnode\t—\tendoflife:nodejs\t안내만 (ssh 별칭 없음)"
         ]
     );
 }
@@ -4549,22 +4549,24 @@ fn item_list_device_option_filters_and_refuses_an_unknown_device() {
     };
     assert_eq!(
         list(&["--device", "demo-mini"]),
-        ["demo-mini\t프로그램\tnode\t—\t의견 알리기만"]
+        ["demo-mini\t프로그램\tnode\t—\t안내만 (ssh 별칭 없음)"]
     );
     assert_eq!(
         list(&["--device", " demo-mac "]),
-        ["demo-mac\t프로그램\tnode\t—\t의견 봇에게 맡김"]
+        ["demo-mac\t프로그램\tnode\t—\t안내만 (런타임 기본)"]
     );
     assert_eq!(
         list(&["--device", ""]),
         [
-            "demo-mac\t프로그램\tnode\t—\t의견 봇에게 맡김",
-            "demo-mini\t프로그램\tnode\t—\t의견 알리기만"
+            "demo-mac\t프로그램\tnode\t—\t안내만 (런타임 기본)",
+            "demo-mini\t프로그램\tnode\t—\t안내만 (ssh 별칭 없음)"
         ]
     );
     assert_eq!(
         list(&["--device", "demo-mini", "--json"]),
-        [r#"[{"device":"demo-mini","kind":"program","name":"node","update":"notify","skills":0}]"#]
+        [
+            r#"[{"device":"demo-mini","kind":"program","name":"node","update":"notify","updateText":"안내만 (ssh 별칭 없음)","skills":0}]"#
+        ]
     );
     e.item_cmd()
         .args(["item", "list", "--device", "demo-server"])
@@ -4589,14 +4591,15 @@ fn item_list_json_keeps_config_order_and_adds_device() {
         .assert()
         .success()
         .stdout(concat!(
-            r#"[{"device":"demo-mini","kind":"program","name":"node","source":"endoflife:nodejs","update":"notify","skills":0},"#,
-            r#"{"device":"demo-mac","kind":"program","name":"node","update":"notify","skills":0}]"#,
+            r#"[{"device":"demo-mini","kind":"program","name":"node","source":"endoflife:nodejs","update":"notify","updateText":"안내만 (ssh 별칭 없음)","skills":0},"#,
+            r#"{"device":"demo-mac","kind":"program","name":"node","update":"notify","updateText":"안내만 (런타임 기본)","skills":0}]"#,
             "\n"
         ));
     std::fs::remove_file(e.path("config/this-device")).unwrap();
     assert_eq!(
         e.item_list_json()[1],
-        serde_json::json!({"kind": "program", "name": "node", "update": "notify", "skills": 0})
+        serde_json::json!({"kind": "program", "name": "node", "update": "notify",
+                           "updateText": "안내만 (장비가 정해지지 않음)", "skills": 0})
     );
 }
 
@@ -4608,8 +4611,8 @@ fn item_list_shows_the_opinion_of_programs() {
     assert_eq!(
         lines,
         [
-            "—\t프로그램\tdemo-on\t—\t의견 올려도 됨",
-            "—\t프로그램\tdemo-off\t—\t의견 알리기만"
+            "—\t프로그램\tdemo-on\t—\t안내만 (장비가 정해지지 않음, 올려도 됨 켜짐)",
+            "—\t프로그램\tdemo-off\t—\t안내만 (장비가 정해지지 않음)"
         ]
     );
     let json = e.item_list_json();
@@ -4619,7 +4622,7 @@ fn item_list_shows_the_opinion_of_programs() {
     );
 }
 
-// --update never는 터미널이 아니어도 묻지 않고 저장하고(--yes가 함께 와도 같음), 목록에 손대지 않음으로 보인다.
+// --update never는 터미널이 아니어도 묻지 않고 저장하고(--yes가 함께 와도 같음), 목록에 안내만 (잠금)으로 보인다.
 #[test]
 fn update_never_saves_without_asking_and_shows_in_the_list() {
     let e = env();
@@ -4642,8 +4645,8 @@ fn update_never_saves_without_asking_and_shows_in_the_list() {
     assert_eq!(
         lines,
         [
-            "demo-mac\t프로그램\tdemo-a\t—\t의견 손대지 않음",
-            "demo-mac\t프로그램\tdemo-b\t—\t의견 손대지 않음"
+            "demo-mac\t프로그램\tdemo-a\t—\t안내만 (잠금)",
+            "demo-mac\t프로그램\tdemo-b\t—\t안내만 (잠금)"
         ]
     );
     let json = e.item_list_json();
@@ -4654,7 +4657,38 @@ fn update_never_saves_without_asking_and_shows_in_the_list() {
     assert!(json[0].get("unfit").is_none(), "{json}");
 }
 
-// 회사 서버, 회사 서버와 별칭이 같은 장비, 별칭이 없는 장비, 보통 장비의 프로그램 항목입니다. 끝의 항목만 의견이 없습니다.
+// 터미널의 고치기는 런타임 기본에서 벗어나는 것을 막지 않고 저장한 뒤 한 줄로 알린다. 그 바뀜이 아닌 고치기는 말이 없다.
+#[test]
+fn item_edit_tells_when_an_item_leaves_the_runtime_default() {
+    const LINE: &str = "언어 런타임이 아니게 되어 업데이트 방식이 안내만 (런타임 기본)에서 자동 업데이트로 바뀌었습니다. 봇이 올리지 않게 하려면 system-ops item edit program <이름> --device <장비> --update never를 쓰세요";
+    let e = env();
+    e.register_this_device("demo-mac", "pc", "personal");
+    e.item_cmd()
+        .args(["item", "add", "program", "docker"])
+        .assert()
+        .success();
+    let listed = || stdout_lines(&e.item_cmd().args(["item", "list"]).assert().success());
+    assert_eq!(
+        listed(),
+        ["demo-mac\t프로그램\tdocker\t—\t안내만 (런타임 기본)"]
+    );
+    let edit = |source: &str| {
+        e.item_cmd()
+            .args(["item", "edit", "program", "docker", "--source", source])
+            .assert()
+            .success()
+            .code(0)
+            .stdout("")
+    };
+    edit("github:demo/docker").stderr(format!("{LINE}\n"));
+    assert_eq!(
+        listed(),
+        ["demo-mac\t프로그램\tdocker\t—\tgithub:demo/docker\t자동 업데이트"]
+    );
+    edit("npm:demo-docker").stderr("");
+}
+
+// 회사 서버, 회사 서버와 별칭이 같은 장비, 별칭이 없는 장비, 보통 장비의 프로그램 항목입니다. 끝의 항목만 업데이트 방식을 적지 않았습니다.
 const UNFIT_CONFIG: &str = r#"config_version = 1
 
 [[devices]]
@@ -4710,7 +4744,7 @@ kind = "program"
 name = "gh"
 "#;
 
-// item list는 설정만 읽고, 올려도 됨인 항목이 장비 탓에 올라가지 않으면 그 까닭을 의견 칸에 붙인다.
+// item list는 설정만 읽고, 올려도 됨인 항목이 장비 탓에 올라가지 않으면 안내만으로 보이며 그 까닭을 함께 적는다.
 #[test]
 fn item_list_says_why_an_allowed_item_will_not_be_updated() {
     let e = env();
@@ -4718,11 +4752,11 @@ fn item_list_says_why_an_allowed_item_will_not_be_updated() {
     e.register_this_device("demo-book", "pc", "personal");
     let lines = stdout_lines(&e.item_cmd().args(["item", "list"]).assert().success());
     let ends = [
-        "\t의견 올려도 됨 (올리지 않음: 회사 서버)",
-        "\t의견 올려도 됨 (올리지 않음: 회사 서버와 같은 ssh 별칭)",
-        "\t의견 올려도 됨 (올리지 않음: ssh 별칭 없음)",
-        "\t의견 올려도 됨",
-        "\t의견 알리기만",
+        "\t안내만 (회사 서버, 올려도 됨 켜짐)",
+        "\t안내만 (회사 서버와 같은 ssh 별칭, 올려도 됨 켜짐)",
+        "\t안내만 (ssh 별칭 없음, 올려도 됨 켜짐)",
+        "\t자동 업데이트 (올려도 됨)",
+        "\t안내만 (회사 서버)",
     ];
     assert_eq!(lines.len(), ends.len(), "{lines:?}");
     for (line, end) in lines.iter().zip(ends) {
@@ -4742,7 +4776,7 @@ fn item_list_says_why_an_allowed_item_will_not_be_updated() {
     );
 }
 
-// 회사 서버와 ssh 별칭이 같은 장비는 봇이 까지 않으므로, 그 장비의 알리기만인 항목은 `의견 알리기만`이다.
+// 회사 서버와 ssh 별칭이 같은 장비는 봇이 까지 않으므로, 그 장비의 항목은 올려도 됨이 아니어도 `안내만`이고 까닭이 붙는다.
 #[test]
 fn item_list_keeps_notify_for_a_device_sharing_a_company_alias() {
     let e = env();
@@ -4755,7 +4789,10 @@ fn item_list_keeps_notify_for_a_device_sharing_a_company_alias() {
         .iter()
         .find(|line| line.starts_with("demo-old\t프로그램\tgh\t"))
         .unwrap();
-    assert!(line.ends_with("\t의견 알리기만"), "{line:?}");
+    assert!(
+        line.ends_with("\t안내만 (회사 서버와 같은 ssh 별칭)"),
+        "{line:?}"
+    );
 }
 
 // ssh 별칭이 없는 다른 장비에 프로그램을 등록하면 저장하고, 아직 읽지 않는다는 알림 한 줄을 stderr에 찍습니다.
@@ -6020,7 +6057,7 @@ fn stage4_config_runs_and_reports_the_move() {
         [
             "demo-mac\t도구\tdemo-tools\t개인\t~/tools/demo-tools",
             "demo-mac\t도구\tdemo-kit\t개인\t~/tools/demo-kit\t원격 upstream",
-            "demo-mac\t프로그램\tdemo-cli\t—\tgithub:demo/demo-cli\t의견 봇에게 맡김",
+            "demo-mac\t프로그램\tdemo-cli\t—\tgithub:demo/demo-cli\t자동 업데이트",
         ]
     );
     let stderr = String::from_utf8(listed.get_output().stderr.clone()).unwrap();
@@ -6345,7 +6382,7 @@ fn a_device_edit_prints_how_many_opinions_went_back() {
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
     assert!(
         err.lines()
-            .any(|line| line.starts_with("올려도 됨이던 의견 2개가 꺼졌습니다.")),
+            .any(|line| line.starts_with("올려도 됨 2개가 꺼졌습니다.")),
         "{err}"
     );
     assert!(!e.config_text().contains("update"), "{}", e.config_text());
@@ -6373,7 +6410,7 @@ fn an_item_edit_prints_how_many_opinions_went_back() {
         .assert()
         .success();
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-    let line = "올려도 됨이던 의견 1개가 꺼졌습니다. 다시 켜려면 system-ops item edit program <이름> --device <장비> --update allow를 쓰세요";
+    let line = "올려도 됨 1개가 꺼졌습니다. 다시 켜려면 system-ops item edit program <이름> --device <장비> --update allow를 쓰세요";
     assert!(err.lines().any(|l| l == line), "{err}");
     let text = e.config_text();
     assert!(!text.contains("update"), "{text}");
@@ -6455,12 +6492,12 @@ fn update_allow_prints_the_values_and_needs_yes_without_a_terminal() {
         e.config_text()
     );
     // 이미 올려도 됨인 항목: 저장하지 않은 끝에 한 줄이 더 붙는다.
-    let still = "이 항목의 의견은 올려도 됨 그대로입니다. 끄려면 --update notify를 쓰세요\n";
+    let still = "이 항목은 올려도 됨 그대로입니다. 끄려면 --update auto를 쓰세요\n";
     edit(&["--update", "allow"])
         .code(1)
         .stderr(format!("{ALLOW_VALUES}{NO_TERMINAL}{still}"));
-    // 끄는 것과 의견을 적지 않은 고치기는 찍지도 묻지도 않는다. --update notify의 --yes는 뜻이 없다.
-    edit(&["--update", "notify", "--yes"]).success().stderr("");
+    // 끄는 것과 업데이트 방식을 적지 않은 고치기는 찍지도 묻지도 않는다. --update auto의 --yes는 뜻이 없다.
+    edit(&["--update", "auto", "--yes"]).success().stderr("");
     assert!(
         !e.config_text().contains("update = \"allow\""),
         "{}",
@@ -6542,8 +6579,8 @@ fn no_wait_asks_saves_and_shows_in_the_list() {
     assert_eq!(
         lines,
         [
-            "demo-mac\t프로그램\tdemo-cli\t—\t의견 봇에게 맡김\t기다리지 않음",
-            "demo-mac\t프로그램\tdemo-b\t—\t의견 봇에게 맡김",
+            "demo-mac\t프로그램\tdemo-cli\t—\t자동 업데이트\t기다리지 않음",
+            "demo-mac\t프로그램\tdemo-b\t—\t자동 업데이트",
         ]
     );
     let json = e.item_list_json();
@@ -6594,7 +6631,7 @@ fn no_wait_on_add_is_saved_once_and_nothing_is_added_when_not_agreed() {
         (1, 1, 1),
         "{text}"
     );
-    // 의견과 함께 주면 한 항목에 둘이 함께 적힌다.
+    // 업데이트 방식과 함께 주면 한 항목에 둘이 함께 적힌다.
     for (opinion, line, told) in [
         (
             "never",
@@ -6632,15 +6669,74 @@ fn item_edit_help_names_programs_and_item_add_help_stays() {
             .join(" ")
     };
     let edit = help(&["item", "edit"]);
-    assert!(
-        edit.contains("프로그램의 의견을 정합니다: allow(올려도 됨)나 notify(봇에게 맡김). allow는 무엇에 주는지 찍고 y나 --yes를 받아야 저장합니다"),
-        "{edit}"
-    );
+    let modes = "업데이트 방식을 정합니다: auto(봇이 올립니다)나 never(알리기만 하고, 어떤 꼴의 update도 올리지 않게 잠급니다)는 묻지 않고 저장합니다. allow(봇에 더해 update --allowed와 화면의 단추도 올립니다)는 무엇에 주는지 찍고 y나 --yes를 받아야 저장합니다";
+    assert!(edit.contains(&format!("프로그램의 {modes}")), "{edit}");
     let add = help(&["item", "add", "program"]);
     assert!(
-        add.contains("의견을 정합니다: allow(올려도 됨)나 notify(봇에게 맡김).")
-            && !add.contains("프로그램의 의견을"),
+        add.contains(&format!(
+            "{modes}. 적지 않으면 자동 업데이트이고, 언어 런타임은 안내만입니다"
+        )) && !add.contains("프로그램의 업데이트 방식을"),
         "{add}"
+    );
+    for text in [&edit, &add] {
+        assert!(!text.contains("notify"), "{text}");
+    }
+}
+
+// --update auto는 묻지 않고, 런타임 꼴에만 값을 적는다. --update notify는 어느 종류에서든 아무것도 쓰지 않고 1로 끝난다.
+#[test]
+fn update_auto_saves_without_asking_and_notify_is_refused() {
+    let e = env();
+    e.register_this_device("demo-mac", "pc", "personal");
+    let quiet = |args: &[&str]| {
+        e.item_cmd()
+            .args(args)
+            .assert()
+            .success()
+            .stdout("")
+            .stderr("");
+    };
+    quiet(&["item", "add", "program", "node", "--update", "auto"]);
+    quiet(&[
+        "item", "add", "program", "demo-cli", "--update", "auto", "--yes",
+    ]);
+    quiet(&["item", "add", "program", "python3"]);
+    let text = e.config_text();
+    assert_eq!(text.matches("update = ").count(), 1, "{text}");
+    assert!(
+        text.contains("name = \"node\"\nupdate = \"auto\""),
+        "{text}"
+    );
+    for args in [
+        &["item", "add", "program", "demo-b", "--update", "notify"][..],
+        &[
+            "item", "edit", "program", "node", "--update", "notify", "--yes",
+        ],
+        &["item", "edit", "skill", "demo-skill", "--update", "notify"],
+    ] {
+        e.item_cmd().args(args).assert().code(1).stdout("").stderr(
+            "오류: --update notify는 더 받지 않습니다. 봇이 올리게 하려면 --update auto, 알리기만 하려면 --update never를 쓰세요\n",
+        );
+    }
+    assert_eq!(e.config_text(), text);
+    let lines = stdout_lines(&e.item_cmd().args(["item", "list"]).assert().success());
+    assert_eq!(
+        lines,
+        [
+            "demo-mac\t프로그램\tnode\t—\t자동 업데이트",
+            "demo-mac\t프로그램\tdemo-cli\t—\t자동 업데이트",
+            "demo-mac\t프로그램\tpython3\t—\t안내만 (런타임 기본)"
+        ]
+    );
+    // JSON의 낱말은 그대로이고, auto를 적은 런타임과 적지 않은 런타임은 updateText로 갈린다
+    let json = e.item_list_json();
+    assert_eq!(
+        [0, 1, 2].map(|at| json[at]["update"].as_str().unwrap()),
+        ["notify"; 3]
+    );
+    assert_eq!(
+        [0, 1, 2].map(|at| json[at]["updateText"].as_str().unwrap()),
+        ["자동 업데이트", "자동 업데이트", "안내만 (런타임 기본)"]
     );
 }
 

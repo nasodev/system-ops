@@ -45,7 +45,7 @@ pub struct Tools<'a> {
     // 된 때를 비운 줄을 상태 파일에 쓰게 합니다. 주소도 비우되, 손질이 복사본을 지우는 때에 설정의 주소와 다른 주소는 복사본이
     // 지워질 때까지 줄에 남깁니다. 손질이 복사본을 지우기 바로 앞과, 받아 온 줄인데 .git이 없어 init을 하기 앞에 부릅니다(결정 35의 ③).
     pub save: &'a dyn Fn(&Line) -> anyhow::Result<()>,
-    // 거짓이면 처음 받기를 하지 않습니다(agent wake). 한 번도 받아 온 적 없는 줄, 손질이 복사본을 지운 때,
+    // 거짓이면 처음 받기를 하지 않습니다(agent wake, check --unattended). 한 번도 받아 온 적 없는 줄, 손질이 복사본을 지운 때,
     // 복사본에 .git이 없는 때에 first-sync로 멈춥니다.
     pub first_sync: bool,
 }

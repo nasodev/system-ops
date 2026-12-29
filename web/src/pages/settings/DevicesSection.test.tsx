@@ -413,10 +413,10 @@ describe("DevicesSection", () => {
     expect(server.queryByText(/^항목 /)).not.toBeInTheDocument();
   });
 
-  it("tells how many opinions went back after a device edit", async () => {
+  it("tells how many 올려도 됨 were turned off after a device edit", async () => {
     const user = userEvent.setup();
     const text =
-      "올려도 됨이던 의견 2개가 꺼졌습니다. 다시 켜려면 그 항목에 보이는 명령을 터미널에서 치세요.";
+      "올려도 됨 2개가 꺼졌습니다. 다시 켜려면 터미널에서 system-ops item edit program <이름> --device <장비> --update allow를 치세요.";
     let count = 2;
     const path = "/api/devices/demo-mini";
     const server = holdReply(
@@ -464,17 +464,20 @@ describe("DevicesSection", () => {
       await waitFor(() => expect(section.queryByLabelText("이름")).not.toBeInTheDocument());
     };
     await register("demo-mini");
-    expect(
-      within(devicesSection()).getByText(/^올려도 됨이던 의견 1개가 꺼졌습니다\./),
-    ).toHaveAttribute("role", "status");
+    expect(within(devicesSection()).getByText(/^올려도 됨 1개가 꺼졌습니다\./)).toHaveAttribute(
+      "role",
+      "status",
+    );
     count = 0;
     await register("demo-other");
-    expect(within(devicesSection()).queryByText(/^올려도 됨이던 의견/)).not.toBeInTheDocument();
+    expect(
+      within(devicesSection()).queryByText(/^올려도 됨 \d+개가 꺼졌습니다/),
+    ).not.toBeInTheDocument();
   });
 
-  it("장비를 지우는 요청을 보낼 때 돌아간 의견의 줄을 지우고, 취소하면 남긴다", async () => {
+  it("장비를 지우는 요청을 보낼 때 꺼진 수의 줄을 지우고, 취소하면 남긴다", async () => {
     const user = userEvent.setup();
-    const line = /^올려도 됨이던 의견 2개가 꺼졌습니다\./;
+    const line = /^올려도 됨 2개가 꺼졌습니다\./;
     const server = holdReply(
       (method, path) => {
         if (method === "PUT" && path === "/api/devices/demo-mini") {

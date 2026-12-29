@@ -28,7 +28,7 @@ export function DeviceEditDialog({
   reportError: (e: unknown) => void;
   // 보내기를 시작하는 그때 부릅니다. 값 검사에 걸리거나 바뀐 것이 없어 보내지 않으면 부르지 않습니다.
   onSaving: () => void;
-  // 저장한 답의 돌린 수(올려도 됨이 꺼진 의견의 수)를 넘깁니다.
+  // 저장한 답의 돌린 수(꺼진 올려도 됨의 수)를 넘깁니다.
   onSaved: (count: number | undefined) => void;
   onClose: () => void;
 }) {

@@ -1,4 +1,4 @@
-// 프로그램 항목의 의견을 켤 때 찍는 값과 그 판단입니다. (설계 6.2의 "켜는 걸음")
+// 프로그램 항목의 올려도 됨을 켤 때 찍는 값과 그 판단입니다. (설계 6.2의 "켜는 걸음")
 
 use crate::config::{
     Config, DeviceEntry, ItemConfig, Opinion, Way, company_server, kind_ko, scope_ko,
@@ -6,9 +6,9 @@ use crate::config::{
 use crate::model::{DeviceKind, Scope};
 use crate::reach::unsafe_to_show;
 
-// 덧붙는 줄입니다. 저장하지 않고 끝났는데 그 항목의 의견이 이미 올려도 됨이었으면 오류 줄 뒤에 찍습니다.
+// 덧붙는 줄입니다. 저장하지 않고 끝났는데 그 항목이 이미 올려도 됨이었으면 오류 줄 뒤에 찍습니다.
 pub const STILL_ALLOWED_LINE: &str =
-    "이 항목의 의견은 올려도 됨 그대로입니다. 끄려면 --update notify를 쓰세요";
+    "이 항목은 올려도 됨 그대로입니다. 끄려면 --update auto를 쓰세요";
 
 // 값 살피기의 첫째 조건입니다. 유니코드 글자 수로 이보다 길면 긴 글입니다.
 const LONGEST: usize = 200;
@@ -275,7 +275,7 @@ pub fn still_allowed(err: &anyhow::Error) -> bool {
     err.downcast_ref::<StillAllowed>().is_some()
 }
 
-// 올려도 됨인 의견이 기대는 바탕입니다. 그 항목의 장비가 devices 안에서 차지한 자리, 그 장비의 종류·구분·적힌 ssh 별칭,
+// 올려도 됨이 기대는 바탕입니다. 그 항목의 장비가 devices 안에서 차지한 자리, 그 장비의 종류·구분·적힌 ssh 별칭,
 // 그 장비가 이 장비인지, 항목의 명령 낱말과 읽는 곳입니다. 장비는 이름이 아니라 자리로 보아 이름만 바꾼 장비가 같은 장비입니다.
 // 표시 파일의 글은 보지 않고, 설정에서 정해진 이 장비(Config::way_to)로 봅니다. (설계 6.2의 "저절로 알리기만으로 돌아가는 때")
 #[derive(PartialEq)]
@@ -306,9 +306,9 @@ fn basis(cfg: &Config, item: &ItemConfig) -> Option<Basis> {
 }
 
 // 명령 앞(before)과 뒤(after)의 설정을 items의 같은 자리끼리 견주어, 뒤에서 올려도 됨인 항목의 바탕이 앞의 같은 자리 항목의
-// 바탕과 다르면(그 자리가 앞에 없어도) 그 의견을 지워 알리기만으로 돌립니다. keep의 자리는 건너뜁니다(같은 명령에 올려도 됨을
+// 바탕과 다르면(그 자리가 앞에 없어도) 올려도 됨을 지워 적지 않은 것으로 돌립니다. keep의 자리는 건너뜁니다(같은 명령에 올려도 됨을
 // 함께 적은 고치기). 돌린 수를 돌려줍니다. 장비와 항목을 더하는 곳은 끝에 붙이고 고치는 곳은 차례를 바꾸지 않으므로 같은
-// 자리끼리 견줍니다. 옛 모양에서 옮겨 오는 항목은 적힌 항목 뒤에 붙고 의견이 없어 적힌 항목의 자리를 바꾸지 않습니다.
+// 자리끼리 견줍니다. 옛 모양에서 옮겨 오는 항목은 적힌 항목 뒤에 붙고 update가 없어 적힌 항목의 자리를 바꾸지 않습니다.
 pub fn revert_changed(before: &Config, after: &mut Config, keep: Option<usize>) -> usize {
     let changed: Vec<usize> = after
         .items
@@ -329,7 +329,7 @@ pub fn revert_changed(before: &Config, after: &mut Config, keep: Option<usize>) 
     changed.len()
 }
 
-// 의견이 올려도 됨인 모든 항목을, 어느 장비의 것이든 바탕이 달라졌는지와 상관없이 알리기만으로 돌립니다(update를 지움).
+// 올려도 됨인 모든 항목을, 어느 장비의 것이든 바탕이 달라졌는지와 상관없이 적지 않은 것으로 돌립니다(update를 지움).
 // 이 장비 표시를 이 기계에 처음 묶거나 묶음의 값이 바뀔 때 씁니다(설계 6.8, 가53). 돌린 수를 돌려줍니다.
 pub fn revert_all(cfg: &mut Config) -> usize {
     let mut count = 0;
@@ -344,11 +344,11 @@ pub fn revert_all(cfg: &mut Config) -> usize {
     count
 }
 
-// 저절로 알리기만으로 돌린 의견이 있을 때 명령이 표준 오류에 찍는 줄입니다. 0이면 None입니다.
+// 저절로 꺼진 올려도 됨이 있을 때 명령이 표준 오류에 찍는 줄입니다. 0이면 None입니다.
 pub fn reverted_line(count: usize) -> Option<String> {
     (count > 0).then(|| {
         format!(
-            "올려도 됨이던 의견 {count}개가 꺼졌습니다. 다시 켜려면 system-ops item edit program <이름> --device <장비> --update allow를 쓰세요"
+            "올려도 됨 {count}개가 꺼졌습니다. 다시 켜려면 system-ops item edit program <이름> --device <장비> --update allow를 쓰세요"
         )
     })
 }
@@ -399,7 +399,7 @@ mod tests {
             (item.device, item.update) = (Some(device.into()), update.map(str::to_string));
             item
         };
-        // 다른 장비의 것, 이 장비의 것, 등록하지 않은 장비의 것이 올려도 됨이고 하나는 알리기만이다.
+        // 다른 장비의 것, 이 장비의 것, 등록하지 않은 장비의 것이 올려도 됨이고 하나는 적지 않은 것이다.
         cfg.items = vec![
             ItemConfig {
                 update: Some("allow".into()),
@@ -833,14 +833,14 @@ mod tests {
         );
         assert_eq!(
             STILL_ALLOWED_LINE,
-            "이 항목의 의견은 올려도 됨 그대로입니다. 끄려면 --update notify를 쓰세요"
+            "이 항목은 올려도 됨 그대로입니다. 끄려면 --update auto를 쓰세요"
         );
     }
 
     #[test]
     fn the_reverted_line_counts_and_names_the_command() {
         assert_eq!(reverted_line(0), None);
-        let two = "올려도 됨이던 의견 2개가 꺼졌습니다. 다시 켜려면 system-ops item edit program <이름> --device <장비> --update allow를 쓰세요";
+        let two = "올려도 됨 2개가 꺼졌습니다. 다시 켜려면 system-ops item edit program <이름> --device <장비> --update allow를 쓰세요";
         assert_eq!(reverted_line(2).as_deref(), Some(two));
     }
 }

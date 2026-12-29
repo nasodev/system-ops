@@ -24,6 +24,7 @@ use crate::devices::{
     mark_state, marker_path, read_marker, write_bound_held, write_marker_held,
 };
 use crate::folder::{FolderRemote, RemotePick, inspect_folder, inspect_git, pick_remote};
+use crate::mode::{Mode, auto_value, mode_of, mode_text};
 use crate::model::{DeviceKind, ProjectKind, Scope};
 use crate::net::cache::write_private;
 use crate::opinion::{self, NotSaved, PrintedValues, not_saved};
@@ -55,6 +56,17 @@ pub enum ManageError {
         elsewhere: Vec<String>,
     },
 }
+
+// 화면의 고치기가 안내만 (런타임 기본)인 항목을 자동 업데이트로 바꾸게 되어 거절한 것입니다. (edit_item_from_screen)
+// "찾을 수 없음"이 아니라 ManageError에 넣지 않습니다. 화면 API는 이 글 그대로 400으로 답합니다.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "화면에서는 이 고치기를 하지 못합니다. 이 항목이 언어 런타임이 아니게 되어 업데이트 방식이 안내만 (런타임 기본)에서 자동 업데이트로 바뀌기 때문입니다. 터미널에서 system-ops item edit program <이름> --device <장비> 로 고치세요"
+)]
+pub struct LeavesRuntime;
+
+// 터미널의 고치기가 안내만 (런타임 기본)인 항목을 자동 업데이트로 바꾸었을 때 알리는 줄입니다. (edit_item_telling)
+pub const LEFT_RUNTIME_LINE: &str = "언어 런타임이 아니게 되어 업데이트 방식이 안내만 (런타임 기본)에서 자동 업데이트로 바뀌었습니다. 봇이 올리지 않게 하려면 system-ops item edit program <이름> --device <장비> --update never를 쓰세요";
 
 // 프로젝트를 등록하는 요청입니다.
 // 폴더(path)가 있으면 원격과 하위 폴더는 폴더에서 읽고 remote는 쓰지 않습니다. 폴더가 없을 때만 remote를 적습니다.
@@ -147,7 +159,7 @@ pub struct AddItem {
     pub source: Option<String>,
     // 항목이 있는 장비입니다. 없거나 빈 글이면 이 장비입니다. (target_device)
     pub device: Option<String>,
-    // 프로그램의 의견입니다. Some이면 올려도 됨으로 등록하고, 설정 저장의 잠금 안에서 다시 지은 값이 켜는 걸음이
+    // 프로그램의 업데이트 방식입니다. Some이면 올려도 됨으로 등록하고, 설정 저장의 잠금 안에서 다시 지은 값이 켜는 걸음이
     // 찍은 값과 같을 때만 저장합니다. 그 값은 켜는 걸음만 짓습니다. 화면 API는 늘 None입니다.
     pub allow: Option<Confirmed>,
     // 프로그램의 기다리지 않음입니다. Some이면 켜서 등록합니다. 그 값은 묻는 걸음(turn_on::agree_no_wait)만 짓습니다.
@@ -172,7 +184,7 @@ pub struct EditItem {
     pub remote: Option<String>,
     pub command: Option<Option<String>>,
     pub source: Option<Option<String>>,
-    // 프로그램의 의견입니다. None은 그대로입니다. 화면 API는 늘 None입니다.
+    // 프로그램의 업데이트 방식입니다. None은 그대로입니다. 화면 API는 늘 None입니다.
     pub update: Option<SetOpinion>,
     // 프로그램의 기다리지 않음입니다. None은 그대로입니다. 화면 API는 늘 None입니다.
     pub no_wait: Option<SetWait>,
@@ -193,8 +205,18 @@ pub struct NoWaitLook {
     pub installs: bool,
 }
 
-// 의견을 고치는 요청입니다. 올려도 됨은 켜는 걸음이 찍고 받아 낸 값(Confirmed)과 함께만 줄 수 있고, 설정 저장의 잠금
-// 안에서 다시 지은 값이 그 값과 같을 때만 저장합니다. 알리기만과 손대지 않음은 견주지 않고 저장합니다(알리기만은 키를 지웁니다).
+// 새 항목에 적을 업데이트 방식입니다. Unset은 --update를 적지 않은 것(화면에서 더한 것도)이라 칸을 적지 않습니다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewMode {
+    Unset,
+    Auto,
+    Allow,
+    Never,
+}
+
+// 업데이트 방식을 고치는 요청입니다. 올려도 됨은 켜는 걸음이 찍고 받아 낸 값(Confirmed)과 함께만 줄 수 있고, 설정 저장의 잠금
+// 안에서 다시 지은 값이 그 값과 같을 때만 저장합니다. Notify(`--update auto`)와 Never(잠금)는 견주지 않고 저장합니다
+// (Notify는 런타임 꼴에만 "auto"를 적고, 그 밖에는 키를 지웁니다).
 #[derive(Clone)]
 pub enum SetOpinion {
     Notify,
@@ -863,7 +885,7 @@ fn bind_of(
     }
 }
 
-// 장비를 더하거나 고친 한 번의 저장이 돌려주는 것입니다. reverted는 이 저장이 알리기만으로 돌린 모든 수(바탕이 달라진 것과
+// 장비를 더하거나 고친 한 번의 저장이 돌려주는 것입니다. reverted는 이 저장이 끈 올려도 됨의 모든 수(바탕이 달라진 것과
 // 묶으며 되돌린 것)이고, plan은 묶을지의 판정입니다. (결정 8)
 struct SavedDevice {
     device: DeviceEntry,
@@ -981,9 +1003,9 @@ fn put_file_back(path: &Path, text: Option<&str>, what: &str) -> anyhow::Result<
     }
 }
 
-// 장비를 더하고 저장합니다. 더한 장비와 돌린 의견의 수를 돌려줍니다. 안내는 버립니다. (add_device_noted)
+// 장비를 더하고 저장합니다. 더한 장비와 끈 올려도 됨의 수를 돌려줍니다. 안내는 버립니다. (add_device_noted)
 // 화면 API가 부릅니다. 화면은 안내를 /api/config에서 읽습니다.
-// 올려도 됨이던 의견 가운데 바탕이 바뀐 것을 알리기만으로 돌리고 그 수를 돌려줍니다(opinion::revert_changed).
+// 올려도 됨인 항목 가운데 바탕이 바뀐 것을 적지 않은 것으로 돌리고 그 수를 돌려줍니다(opinion::revert_changed).
 // 이 장비로 정하며 표시를 이 기계에 묶었으면 그때 되돌린 것도 더한 모든 수입니다. (결정 8)
 pub fn add_device(
     cfg_path: &Path,
@@ -993,9 +1015,9 @@ pub fn add_device(
     add_device_saved(cfg_path, data_dir, req).map(|saved| (saved.device, saved.reverted))
 }
 
-// 등록한 장비를 고치고 저장합니다. 고친 장비와 돌린 의견의 수를 돌려줍니다. 안내는 버립니다. (edit_device_noted)
+// 등록한 장비를 고치고 저장합니다. 고친 장비와 끈 올려도 됨의 수를 돌려줍니다. 안내는 버립니다. (edit_device_noted)
 // 화면 API가 부릅니다. 화면은 안내를 /api/config에서 읽습니다.
-// 올려도 됨이던 의견 가운데 바탕이 바뀐 것을 알리기만으로 돌리고 그 수를 돌려줍니다(opinion::revert_changed).
+// 올려도 됨인 항목 가운데 바탕이 바뀐 것을 적지 않은 것으로 돌리고 그 수를 돌려줍니다(opinion::revert_changed).
 // 이 장비로 정하며 표시를 이 기계에 묶었으면 그때 되돌린 것도 더한 모든 수입니다. (결정 8)
 pub fn edit_device(
     cfg_path: &Path,
@@ -1006,8 +1028,8 @@ pub fn edit_device(
     edit_device_saved(cfg_path, data_dir, name, req).map(|saved| (saved.device, saved.reverted))
 }
 
-// 장비를 더하고 저장합니다. 더한 장비와, 명령이 읽고 옮긴 설정의 안내와, 돌린 의견의 수를 돌려줍니다.
-// 올려도 됨이던 의견 가운데 바탕이 바뀐 것을 알리기만으로 돌리고 그 수를 돌려줍니다(opinion::revert_changed).
+// 장비를 더하고 저장합니다. 더한 장비와, 명령이 읽고 옮긴 설정의 안내와, 끈 올려도 됨의 수를 돌려줍니다.
+// 올려도 됨인 항목 가운데 바탕이 바뀐 것을 적지 않은 것으로 돌리고 그 수를 돌려줍니다(opinion::revert_changed).
 // 이름은 앞뒤 공백을 떼고, 규칙에 걸리거나 겹치면 거절합니다.
 // this면 이 장비로 정합니다. 이 장비가 달라지므로 옛 이 장비의 지난 결과를 지우고(save_devices의 purge_changed_devices)
 // 표시 파일을 씁니다.
@@ -1060,7 +1082,7 @@ fn add_device_saved(
 }
 
 // 장비 더하기의 한 번입니다. 설정 저장의 잠금은 부르는 쪽이 쥡니다. (이 함수는 쥐지 않습니다)
-// 올려도 됨이던 의견 가운데 바탕이 바뀐 것을 알리기만으로 돌리고 그 수를 돌려줍니다(opinion::revert_changed).
+// 올려도 됨인 항목 가운데 바탕이 바뀐 것을 적지 않은 것으로 돌리고 그 수를 돌려줍니다(opinion::revert_changed).
 // 견주는 앞의 설정은 이 잠금 안에서 먼저 읽은 것이고, 뒤의 설정은 새 표시로 마친 것입니다.
 // locked는 점검 잠금을 잡고 부르는지입니다. (save_devices) 표시를 읽은 뒤 이 장비가 되는데(mark가 그 장비 이름)
 // 점검 잠금 없이 들어왔으면 아무것도 쓰지 않고 None을 돌려줍니다. 부르는 쪽이 점검 잠금부터 다시 쥐고 부릅니다.
@@ -1113,8 +1135,8 @@ fn add_device_once(
     }))
 }
 
-// 등록한 장비를 고치고 저장합니다. 고친 장비와, 명령이 읽고 옮긴 설정의 안내와, 돌린 의견의 수를 돌려줍니다.
-// 올려도 됨이던 의견 가운데 바탕이 바뀐 것을 알리기만으로 돌리고 그 수를 돌려줍니다(opinion::revert_changed).
+// 등록한 장비를 고치고 저장합니다. 고친 장비와, 명령이 읽고 옮긴 설정의 안내와, 끈 올려도 됨의 수를 돌려줍니다.
+// 올려도 됨인 항목 가운데 바탕이 바뀐 것을 적지 않은 것으로 돌리고 그 수를 돌려줍니다(opinion::revert_changed).
 // 견주는 앞의 설정은 설정 저장의 잠금 안에서 먼저 읽은 것이고, 뒤의 설정은 새 표시로 마친 것입니다.
 // 없는 이름이면 ManageError::DeviceNotFound입니다.
 // 이름을 고치면 그 장비에 떠 있다고 적은 프로젝트의 deployed와 표시 파일이 새 이름을 따라갑니다.
@@ -1456,10 +1478,10 @@ fn edited_text(current: &Option<String>, edit: &Option<Option<String>>) -> Optio
     }
 }
 
-// 종류에 맞지 않는 칸에 값이 있으면 거절합니다. given은 구분, 폴더, 원격 이름, 명령, 최신을 읽는 곳, 의견, 기다리지 않음의
-// 차례로 그 칸에 값이 있는지입니다. (고치는 요청의 Some(None)도, 기다리지 않음을 끄는 것도 값이 있는 것으로 봅니다)
-// 프로그램은 구분·폴더·원격 이름을, 도구는 명령·읽는 곳·의견·기다리지 않음을, Claude 플러그인·마켓플레이스·스킬은 구분 말고 모두를
-// 쓸 수 없습니다. (설정을 읽을 때 비우는 칸과 같습니다)
+// 종류에 맞지 않는 칸에 값이 있으면 거절합니다. given은 구분, 폴더, 원격 이름, 명령, 최신을 읽는 곳, 업데이트 방식, 기다리지
+// 않음의 차례로 그 칸에 값이 있는지입니다. (고치는 요청의 Some(None)도, 기다리지 않음을 끄는 것도 값이 있는 것으로 봅니다)
+// 프로그램은 구분·폴더·원격 이름을, 도구는 명령·읽는 곳·업데이트 방식·기다리지 않음을, Claude 플러그인·마켓플레이스·스킬은
+// 구분 말고 모두를 쓸 수 없습니다. (설정을 읽을 때 비우는 칸과 같습니다)
 fn refuse_foreign_fields(kind: ItemKind, given: [bool; 7]) -> anyhow::Result<()> {
     let program = kind == ItemKind::Program;
     let tool = kind == ItemKind::Tool;
@@ -1469,7 +1491,7 @@ fn refuse_foreign_fields(kind: ItemKind, given: [bool; 7]) -> anyhow::Result<()>
         ("원격 이름", tool),
         ("명령", program),
         ("최신을 읽는 곳", program),
-        ("의견", program),
+        ("업데이트 방식", program),
         ("기다리지 않음", program),
     ];
     for ((field, allowed), given) in fields.into_iter().zip(given) {
@@ -1728,34 +1750,47 @@ pub fn add_item_noted(
     cwd: &Path,
     req: AddItem,
 ) -> anyhow::Result<(ItemConfig, Vec<String>)> {
-    let opinion = if req.allow.is_some() {
-        Opinion::Allow
+    let mode = if req.allow.is_some() {
+        NewMode::Allow
     } else {
-        Opinion::Notify
+        NewMode::Unset
     };
-    add_item_as(cfg_path, home, cwd, req, opinion)
+    add_item_as(cfg_path, home, cwd, req, mode)
 }
 
-// add_item_noted와 같되 의견이 손대지 않음인 프로그램 항목을 더합니다. 확인을 묻지 않습니다.
-// 더한 뒤에 고치지 않고 한 번에 저장합니다. 둘째 저장이 실패해 손대지 않음이 빠진 항목이 남는 일이 없게 하기 위해서입니다.
+// add_item_noted와 같되 `--update auto`를 적은 프로그램 항목을 더합니다. 확인을 묻지 않습니다.
+// 런타임 꼴에만 "auto"를 적고, 그 밖의 프로그램에는 칸을 적지 않습니다(mode::auto_value).
+pub fn add_item_auto(
+    cfg_path: &Path,
+    home: &Path,
+    cwd: &Path,
+    req: AddItem,
+) -> anyhow::Result<(ItemConfig, Vec<String>)> {
+    // 올려도 됨의 찍은 값이 함께 와도 자동 업데이트일 뿐입니다.
+    let req = AddItem { allow: None, ..req };
+    add_item_as(cfg_path, home, cwd, req, NewMode::Auto)
+}
+
+// add_item_noted와 같되 안내만으로 잠근 프로그램 항목을 더합니다. 확인을 묻지 않습니다.
+// 더한 뒤에 고치지 않고 한 번에 저장합니다. 둘째 저장이 실패해 잠금이 빠진 항목이 남는 일이 없게 하기 위해서입니다.
 pub fn add_item_never(
     cfg_path: &Path,
     home: &Path,
     cwd: &Path,
     req: AddItem,
 ) -> anyhow::Result<(ItemConfig, Vec<String>)> {
-    // 올려도 됨의 찍은 값이 함께 와도 손대지 않음입니다.
+    // 올려도 됨의 찍은 값이 함께 와도 잠급니다.
     let req = AddItem { allow: None, ..req };
-    add_item_as(cfg_path, home, cwd, req, Opinion::Never)
+    add_item_as(cfg_path, home, cwd, req, NewMode::Never)
 }
 
-// add_item_noted와 add_item_never의 몸입니다. opinion이 새 항목의 의견입니다.
+// add_item_noted, add_item_auto, add_item_never의 몸입니다. mode가 새 항목에 적을 업데이트 방식입니다.
 fn add_item_as(
     cfg_path: &Path,
     home: &Path,
     cwd: &Path,
     req: AddItem,
-    opinion: Opinion,
+    mode: NewMode,
 ) -> anyhow::Result<(ItemConfig, Vec<String>)> {
     refuse_foreign_fields(
         req.kind,
@@ -1765,7 +1800,7 @@ fn add_item_as(
             req.remote.is_some(),
             req.command.is_some(),
             req.source.is_some(),
-            opinion != Opinion::Notify,
+            mode != NewMode::Unset,
             req.no_wait.is_some(),
         ],
     )?;
@@ -1775,7 +1810,7 @@ fn add_item_as(
             item,
             device,
             local,
-        } = build_added(&mut cfg, home, cwd, &req, opinion)?;
+        } = build_added(&mut cfg, home, cwd, &req, mode)?;
         // 올려도 됨으로 더하는 것은 이 잠금 안에서 다시 지은 값이 찍은 값과 같을 때뿐입니다. 새 항목이라 덧붙는 줄은 없습니다.
         if let Some(confirmed) = &req.allow
             && let Some(reason) = still_printed(&cfg, &item, confirmed.printed())
@@ -1806,13 +1841,13 @@ struct Added {
 }
 
 // 등록할 항목을 지어 설정(cfg)의 항목 끝에 넣고 설정 검사까지 합니다. 파일은 건드리지 않습니다.
-// opinion이 그 항목의 의견입니다. 종류에 맞지 않는 칸은 부르는 쪽이 먼저 거절합니다(refuse_foreign_fields).
+// mode가 그 항목에 적을 업데이트 방식입니다. 종류에 맞지 않는 칸은 부르는 쪽이 먼저 거절합니다(refuse_foreign_fields).
 fn build_added(
     cfg: &mut Config,
     home: &Path,
     cwd: &Path,
     req: &AddItem,
-    opinion: Opinion,
+    mode: NewMode,
 ) -> anyhow::Result<Added> {
     let kind = req.kind;
     let Some(device) = target_device(cfg, req.device.as_deref())? else {
@@ -1867,10 +1902,11 @@ fn build_added(
                 .unwrap_or_else(|| default_scope(cfg, &item, home, cwd)),
         );
     }
-    item.update = match opinion {
-        Opinion::Allow => Some("allow".to_string()),
-        Opinion::Never => Some("never".to_string()),
-        Opinion::Notify => None,
+    item.update = match mode {
+        NewMode::Unset => None,
+        NewMode::Auto => auto_value(&item),
+        NewMode::Allow => Some("allow".to_string()),
+        NewMode::Never => Some("never".to_string()),
     };
     item.no_wait = req.no_wait.is_some();
     refuse_personal_company(cfg, &item)?;
@@ -1925,7 +1961,7 @@ pub fn preview_add_item(
         ],
     )?;
     let mut cfg = Config::load(cfg_path)?;
-    let Added { item, .. } = build_added(&mut cfg, home, cwd, req, Opinion::Allow)?;
+    let Added { item, .. } = build_added(&mut cfg, home, cwd, req, NewMode::Allow)?;
     printed_for(&cfg, &item).map_err(|reason| not_saved(reason, false))
 }
 
@@ -1942,14 +1978,14 @@ fn no_wait_look(cfg: &Config, item: &ItemConfig) -> NoWaitLook {
     }
 }
 
-// 기다리지 않음을 켜서 그 의견(opinion)으로 더할 때 찍을 것입니다. 요청의 기다리지 않음 칸과 상관없이 켜려는 요청으로 봅니다.
-// 어느 잠금도 쥐지 않고 아무것도 쓰지 않습니다. 등록의 검사에 걸리면 그 오류 그대로입니다.
+// 기다리지 않음을 켜서 그 업데이트 방식(mode)으로 더할 때 찍을 것입니다. 요청의 기다리지 않음 칸과 상관없이 켜려는 요청으로
+// 봅니다. 어느 잠금도 쥐지 않고 아무것도 쓰지 않습니다. 등록의 검사에 걸리면 그 오류 그대로입니다.
 pub fn look_no_wait_add(
     cfg_path: &Path,
     home: &Path,
     cwd: &Path,
     req: &AddItem,
-    opinion: Opinion,
+    mode: NewMode,
 ) -> anyhow::Result<NoWaitLook> {
     refuse_foreign_fields(
         req.kind,
@@ -1959,12 +1995,12 @@ pub fn look_no_wait_add(
             req.remote.is_some(),
             req.command.is_some(),
             req.source.is_some(),
-            opinion != Opinion::Notify,
+            mode != NewMode::Unset,
             true,
         ],
     )?;
     let mut cfg = Config::load(cfg_path)?;
-    let Added { item, .. } = build_added(&mut cfg, home, cwd, req, opinion)?;
+    let Added { item, .. } = build_added(&mut cfg, home, cwd, req, mode)?;
     Ok(no_wait_look(&cfg, &item))
 }
 
@@ -2018,11 +2054,11 @@ fn report_of(scope: Scope) -> ReportFile {
 // 점검 잠금 안에서 합니다. 점검이 돌고 있으면 아무것도 바꾸지 않고 CheckError::Busy로 끝납니다.
 // 지우는 것은 그 항목이 있는 장비(Config::item_device)의 줄과 결과뿐입니다.
 // 점검 잠금 안에서 설정 저장의 잠금을 쥐고 합니다(점검 잠금 → 설정 저장의 잠금). 쥐지 못하면 아무것도 쓰지 않고 SaveLockBusy로 끝납니다.
-// 의견을 올려도 됨(찍은 값)으로 고치는 요청은 두 잠금 안에서 다시 지은 값이 찍은 값과 같을 때만 저장합니다. 아니면 지난 줄도
+// 업데이트 방식을 올려도 됨(찍은 값)으로 고치는 요청은 두 잠금 안에서 다시 지은 값이 찍은 값과 같을 때만 저장합니다. 아니면 지난 줄도
 // 설정도 건드리지 않고 NotSaved로 끝나고, 그 항목이 이미 올려도 됨이었으면 덧붙는 줄의 표시를 씌웁니다.
-// 의견이나 기다리지 않음만 고치면 지난 줄과 결과는 지우지 않습니다(results_change에 둘은 들지 않습니다).
-// 올려도 됨이던 의견 가운데 바탕이 바뀐 것을 알리기만으로 돌리고 그 수를 돌려줍니다(opinion::revert_changed).
-// 돌려주는 항목은 저장한 설정의 그 자리 것이라 돌린 의견이 보입니다. 같은 요청에 올려도 됨(찍은 값)을 적은 항목은 돌리지 않습니다.
+// 업데이트 방식이나 기다리지 않음만 고치면 지난 줄과 결과는 지우지 않습니다(results_change에 둘은 들지 않습니다).
+// 올려도 됨인 항목 가운데 바탕이 바뀐 것을 적지 않은 것으로 돌리고 그 수를 돌려줍니다(opinion::revert_changed).
+// 돌려주는 항목은 저장한 설정의 그 자리 것이라 꺼진 올려도 됨이 보입니다. 같은 요청에 올려도 됨(찍은 값)을 적은 항목은 돌리지 않습니다.
 pub fn edit_item(
     cfg_path: &Path,
     data_dir: &Path,
@@ -2031,6 +2067,46 @@ pub fn edit_item(
     item: ItemRef,
     req: EditItem,
 ) -> anyhow::Result<(ItemConfig, usize)> {
+    save_edit(cfg_path, data_dir, home, cwd, item, req, false).map(|(item, count, _)| (item, count))
+}
+
+// edit_item과 같이 저장하고, 알릴 것이 있는지를 셋째 값으로 함께 돌려줍니다. 안내만 (런타임 기본)이던 항목이 이 고치기로
+// 봇이 올리는 자동 업데이트가 되었으면 참입니다(LEFT_RUNTIME_LINE). 봇이 올리지 않는 장비의 항목은 보이는 글이 그대로라 거짓입니다.
+pub fn edit_item_telling(
+    cfg_path: &Path,
+    data_dir: &Path,
+    home: &Path,
+    cwd: &Path,
+    item: ItemRef,
+    req: EditItem,
+) -> anyhow::Result<(ItemConfig, usize, bool)> {
+    save_edit(cfg_path, data_dir, home, cwd, item, req, false)
+}
+
+// 화면 API의 고치기입니다. 안내만 (런타임 기본)이던 항목이 자동 업데이트가 되는 고치기는 어느 장비의 것이든 아무것도 쓰지 않고
+// LeavesRuntime으로 끝납니다. 그 밖에는 edit_item과 같습니다.
+pub fn edit_item_from_screen(
+    cfg_path: &Path,
+    data_dir: &Path,
+    home: &Path,
+    cwd: &Path,
+    item: ItemRef,
+    req: EditItem,
+) -> anyhow::Result<(ItemConfig, usize)> {
+    save_edit(cfg_path, data_dir, home, cwd, item, req, true).map(|(item, count, _)| (item, count))
+}
+
+// 위의 세 길이 함께 쓰는 몸입니다. from_screen이면 런타임 기본에서 자동 업데이트로 가는 고치기를 거절합니다.
+// 셋째 값은 edit_item_telling의 것입니다.
+fn save_edit(
+    cfg_path: &Path,
+    data_dir: &Path,
+    home: &Path,
+    cwd: &Path,
+    item: ItemRef,
+    req: EditItem,
+    from_screen: bool,
+) -> anyhow::Result<(ItemConfig, usize, bool)> {
     with_check_lock(data_dir, move || {
         with_save_lock(cfg_path, |held| {
             let mut cfg = Config::load(cfg_path)?;
@@ -2045,11 +2121,19 @@ pub fn edit_item(
             {
                 return Err(not_saved(reason, old.opinion() == Opinion::Allow));
             }
-            // 바탕(명령 낱말, 읽는 곳)이 바뀐 올려도 됨을 알리기만으로 돌립니다. 같은 요청에 올려도 됨을 적었으면 그 항목은 남깁니다.
+            // 바탕(명령 낱말, 읽는 곳)이 바뀐 올려도 됨을 끕니다. 같은 요청에 올려도 됨을 적었으면 그 항목은 남깁니다.
             let reverted = opinion::revert_changed(&before, &mut cfg, allow.then_some(index));
+            let saved = &cfg.items[index];
+            // 업데이트 방식을 적지 않은 요청이 런타임 기본을 자동 업데이트로 바꾸는지입니다. 거절은 지난 줄을 지우기 전에 합니다.
+            let leaves_runtime = req.update.is_none()
+                && mode_of(&old) == Some(Mode::RuntimeDefault)
+                && mode_of(saved) == Some(Mode::Auto);
+            if from_screen && leaves_runtime {
+                return Err(LeavesRuntime.into());
+            }
+            let tell = leaves_runtime && mode_text(&cfg, saved).as_deref() == Some("자동 업데이트");
             // 지울 줄과 결과는 설정에 넣은 그 항목(items의 그 자리)이 있는 장비의 것입니다. 장비가 정해지지 않은 항목은
             // 점검하지 않아 보고서에 줄이 없으므로 지우지 않습니다.
-            let saved = &cfg.items[index];
             if let Some(device) = cfg.item_device(saved) {
                 if results_change(&cfg, &old, saved, home, cwd) {
                     purge_item(data_dir, device, saved.kind, &saved.name)?;
@@ -2065,7 +2149,7 @@ pub fn edit_item(
                 }
             }
             cfg.save_held(cfg_path, held)?;
-            Ok((cfg.items[index].clone(), reverted))
+            Ok((cfg.items[index].clone(), reverted, tell))
         })
     })
 }
@@ -2078,9 +2162,10 @@ struct Edited {
 }
 
 // 가리킨 항목(item)을 그 요청으로 고쳐 설정(cfg)에 넣고 설정 검사까지 합니다. 파일과 보고서는 건드리지 않습니다.
-// 의견은 allow면 올려도 됨, 요청이 알리기만이면 키를 지우고, 손대지 않음이면 그 값을 적고, 아니면 그대로 둡니다. allow면 요청에 의견이 없어도
-// 의견을 적은 것으로 보아 프로그램이 아닌 종류는 거절합니다. no_wait도 같습니다: 참이면 요청에 기다리지 않음이 없어도 켜려는
-// 요청으로 봅니다(켜기 전의 미리 보기만 참을 줍니다). 거짓이면 요청의 칸대로 켜거나 끄고, 칸이 없으면 그대로 둡니다.
+// 업데이트 방식은 allow면 올려도 됨, 요청이 Notify(`--update auto`)면 런타임 꼴에 "auto"를 적고 그 밖에는 키를 지우고,
+// Never면 "never"를 적고, 요청에 없으면 그대로 둡니다. allow면 요청에 업데이트 방식이 없어도 적은 것으로 보아 프로그램이 아닌
+// 종류는 거절합니다. no_wait도 같습니다: 참이면 요청에 기다리지 않음이 없어도 켜려는 요청으로 봅니다(켜기 전의 미리 보기만
+// 참을 줍니다). 거짓이면 요청의 칸대로 켜거나 끄고, 칸이 없으면 그대로 둡니다.
 fn build_edited(
     cfg: &mut Config,
     home: &Path,
@@ -2151,7 +2236,8 @@ fn build_edited(
         item.update = Some("allow".to_string());
     } else {
         match &req.update {
-            Some(SetOpinion::Notify) => item.update = None,
+            // 명령 낱말과 읽는 곳을 고친 뒤의 항목으로 정합니다.
+            Some(SetOpinion::Notify) => item.update = auto_value(&item),
             Some(SetOpinion::Never) => item.update = Some("never".to_string()),
             Some(SetOpinion::Allow(_)) | None => {}
         }
@@ -2173,7 +2259,7 @@ fn build_edited(
 }
 
 // 켜는 걸음의 차례 1입니다. 그 항목을 그 요청으로 고치며 올려도 됨으로 둘 때 찍을 값과, 이미 올려도 됨이었는지를 짓습니다.
-// 요청의 의견 칸과 상관없이 올려도 됨을 켜려는 요청으로 봅니다. 어느 잠금도 쥐지 않고 아무것도 쓰지 않습니다.
+// 요청의 update 칸과 상관없이 올려도 됨을 켜려는 요청으로 봅니다. 어느 잠금도 쥐지 않고 아무것도 쓰지 않습니다.
 // 고치기의 검사에 걸리면 그 오류 그대로이고, 장비가 정해지지 않았으면 NoDevice입니다(이미 올려도 됨이었으면 덧붙는 줄의 표시).
 pub fn preview_edit_item(
     cfg_path: &Path,
@@ -2193,7 +2279,7 @@ pub fn preview_edit_item(
 }
 
 // 그 항목을 그 요청으로 고치며 기다리지 않음을 켤 때 찍을 것입니다. 요청의 기다리지 않음 칸과 상관없이 켜려는 요청으로 보고,
-// allow는 같은 명령이 올려도 됨도 켜려는지입니다(요청의 의견 칸은 찍은 값을 받기 전이라 비어 있습니다).
+// allow는 같은 명령이 올려도 됨도 켜려는지입니다(요청의 update 칸은 찍은 값을 받기 전이라 비어 있습니다).
 // 아무것도 쓰지 않습니다. 점검이 돌고 있으면 설정을 읽기 전에 CheckError::Busy이고, 고치기의 검사에 걸리면 그 오류 그대로입니다.
 pub fn look_no_wait_edit(
     cfg_path: &Path,
@@ -10375,7 +10461,7 @@ path = "~/tools/demo-d"
         assert!(e.text().contains("command = \"demo\""), "{}", e.text());
     }
 
-    // ---- 의견 ----
+    // ---- 업데이트 방식 ----
 
     // ssh 별칭이 demo-mini-alias인 개인 PC를 더합니다. this가 false라 점검 잠금을 쥐지 않습니다.
     fn twin(e: &Env, name: &str) {
@@ -10467,7 +10553,7 @@ path = "~/tools/demo-d"
         assert_eq!(e.text(), before);
     }
 
-    // 의견만 고치면 그 항목의 지난 줄과 결과가 남는다. (이 장비 demo-mac은 회사 장비라 그 항목의 보고서는 local.json이다)
+    // 업데이트 방식만 고치면 그 항목의 지난 줄과 결과가 남는다. (이 장비 demo-mac은 회사 장비라 그 항목의 보고서는 local.json이다)
     #[test]
     fn an_opinion_only_edit_saves_the_key_and_keeps_the_past_rows() {
         let e = this_env();
@@ -10764,7 +10850,10 @@ path = "~/tools/demo-d"
         let e = this_env();
         e.item_add(new_item(ItemKind::Skill, "demo-skill")).unwrap();
         let before = e.text();
-        let text = format!("{}에는 의견을(를) 쓸 수 없습니다", ItemKind::Skill.ko());
+        let text = format!(
+            "{}에는 업데이트 방식을(를) 쓸 수 없습니다",
+            ItemKind::Skill.ko()
+        );
         let off = EditItem {
             update: Some(SetOpinion::Notify),
             ..keep_item()
@@ -10783,7 +10872,7 @@ path = "~/tools/demo-d"
         assert_eq!((format!("{err:#}"), e.text()), (text, before));
     }
 
-    // 잠금을 기다린 저장이 그사이 꺼진 의견을 되살리지 않는다. 점검 잠금 없이 저장하는 길과 쥐는 길을 다 본다. (설계 6.14의 까닭)
+    // 잠금을 기다린 저장이 그사이 꺼진 올려도 됨을 되살리지 않는다. 점검 잠금 없이 저장하는 길과 쥐는 길을 다 본다. (설계 6.14의 까닭)
     #[test]
     fn an_opinion_turned_off_by_the_holder_stays_off_after_the_waiting_saves() {
         use crate::save_lock::testing;
@@ -10794,7 +10883,7 @@ path = "~/tools/demo-d"
             allow(&e, &seen.printed, keep_item()).unwrap();
             assert!(is_allowed(&e));
         };
-        // 잠금을 쥔 쪽의 저장(`item edit … --update notify`)이 파일에 남긴 것이다.
+        // 잠금을 쥔 쪽의 저장(`item edit … --update auto`)이 파일에 남긴 것이다.
         let turn_off = || {
             let mut cfg = Config::load(&e.cfg).unwrap();
             cfg.items.iter_mut().for_each(|item| item.update = None);
@@ -10839,7 +10928,7 @@ path = "~/tools/demo-d"
             .clone()
     }
 
-    // 손대지 않음으로 고치는 것은 찍은 값 없이 저장되고, 바탕이 바뀌어도 꺼지지 않으며 돌린 수에도 들지 않는다.
+    // 잠금으로 고치는 것은 찍은 값 없이 저장되고, 바탕이 바뀌어도 꺼지지 않으며 돌린 수에도 들지 않는다.
     #[test]
     fn an_edit_to_never_needs_no_question_and_stays_when_the_basis_changes() {
         let e = allow_env();
@@ -10871,13 +10960,352 @@ path = "~/tools/demo-d"
         };
         assert_eq!(dev_count(&e, "demo-mini", alias), 0);
         stays("ssh 별칭");
-        // 알리기만으로 고치면 키가 빠진다.
+        // 적지 않은 것으로 고치면 키가 빠진다.
         let notify = || EditItem {
             update: Some(SetOpinion::Notify),
             ..keep_item()
         };
         item_count(&e, "demo-cli", notify);
         assert_eq!(mini_cli(&e).update, None);
+    }
+
+    #[test]
+    fn auto_is_written_only_when_asked_for_on_a_runtime() {
+        let e = this_env();
+        let saved = |name: &str| {
+            Config::load(&e.cfg)
+                .unwrap()
+                .find_item_on(Some("demo-mac"), ItemKind::Program, name)
+                .unwrap()
+                .update
+                .clone()
+        };
+        // 더하기: 적지 않으면 런타임이어도 칸이 없다
+        e.item_add(prog("node")).unwrap();
+        assert_eq!(saved("node"), None);
+        for (name, want) in [("python3", Some("auto")), ("demo-cli", None)] {
+            let (item, _) = add_item_auto(&e.cfg, &e.home, &e.home, prog(name)).unwrap();
+            assert_eq!(
+                (item.update.as_deref(), saved(name).as_deref()),
+                (want, want),
+                "{name}"
+            );
+        }
+        // 고치기: 고친 뒤의 항목으로 정한다
+        let to = |update, command: Option<&str>| EditItem {
+            update,
+            command: command.map(|word| Some(word.to_string())),
+            ..keep_item()
+        };
+        let edit = |name: &str, req| e.item_edit(ItemKind::Program, name, req).unwrap();
+        edit("node", to(Some(SetOpinion::Notify), None));
+        assert_eq!(saved("node").as_deref(), Some("auto"));
+        edit("node", to(Some(SetOpinion::Never), None));
+        assert_eq!(saved("node").as_deref(), Some("never"));
+        edit(
+            "demo-cli",
+            to(Some(SetOpinion::Notify), Some("/opt/demo-home/bin/python3")),
+        );
+        assert_eq!(saved("demo-cli").as_deref(), Some("auto"));
+        // 업데이트 방식을 적지 않은 고치기는 값을 바꾸지 않는다
+        edit("demo-cli", to(None, Some("demo2")));
+        assert_eq!(saved("demo-cli").as_deref(), Some("auto"));
+        // 런타임이 아니게 된 뒤의 auto는 칸을 지운다
+        edit("demo-cli", to(Some(SetOpinion::Notify), None));
+        assert_eq!(saved("demo-cli"), None);
+        // 다른 종류는 거절하고 아무것도 쓰지 않는다
+        let before = e.text();
+        let skill = new_item(ItemKind::Skill, "demo-skill");
+        let err = add_item_auto(&e.cfg, &e.home, &e.home, skill).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "{}에는 업데이트 방식을(를) 쓸 수 없습니다",
+                ItemKind::Skill.ko()
+            )
+        );
+        assert_eq!(e.text(), before);
+    }
+
+    // 올려도 됨이 저절로 꺼진 런타임은 봇도 올리지 않는 쪽(안내만)으로 간다.
+    #[test]
+    fn a_runtime_that_loses_allow_goes_back_to_tell_only() {
+        let e = allow_env();
+        hand_allow_all(&e);
+        let command = || EditItem {
+            command: Some(Some("python3".into())),
+            ..keep_item()
+        };
+        assert_eq!(item_count(&e, "demo-cli", command), 1);
+        let item = mini_cli(&e);
+        assert_eq!(
+            (item.update.as_deref(), crate::mode::mode_of(&item)),
+            (None, Some(crate::mode::Mode::RuntimeDefault))
+        );
+    }
+
+    // 읽는 곳만 고치는 요청입니다. (None이면 지웁니다)
+    fn to_source(source: Option<&str>) -> EditItem {
+        EditItem {
+            source: Some(source.map(String::from)),
+            ..keep_item()
+        }
+    }
+
+    // 명령 낱말만 고치는 요청입니다. (None이면 지웁니다)
+    fn to_command(command: Option<&str>) -> EditItem {
+        EditItem {
+            command: Some(command.map(String::from)),
+            ..keep_item()
+        }
+    }
+
+    // 그 장비(device)의 그 프로그램을 가리킵니다. 장비를 적지 않으면 이 장비의 것입니다.
+    fn program_on(device: Option<&str>, name: &str) -> ItemRef {
+        ItemRef {
+            device: device.map(String::from),
+            kind: ItemKind::Program,
+            name: name.into(),
+        }
+    }
+
+    // 이 장비의 그 프로그램을 화면의 길로 고칩니다. (when_free)
+    fn screen_edit(e: &Env, name: &str, req: &EditItem) -> anyhow::Result<(ItemConfig, usize)> {
+        when_free(|| {
+            let item = program_on(None, name);
+            edit_item_from_screen(&e.cfg, &e.data, &e.home, &e.home, item, req.clone())
+        })
+    }
+
+    // 화면의 고치기는 런타임 기본이던 항목을 봇이 까는 항목으로 바꾸지 못하고, 거절하면 아무것도 쓰지 않는다.
+    #[test]
+    fn the_screen_cannot_take_an_item_out_of_the_runtime_default() {
+        let worded = || AddItem {
+            command: Some("python3".into()),
+            ..prog("demo-tool")
+        };
+        let sourced = AddItem {
+            source: Some("endoflife:demo-lang".into()),
+            ..prog("demo-tool")
+        };
+        for (what, new, req) in [
+            (
+                "표의 읽는 곳",
+                prog("docker"),
+                to_source(Some("github:demo/docker")),
+            ),
+            ("명령 낱말 바꿈", worded(), to_command(Some("demo2"))),
+            ("명령 낱말 지움", worded(), to_command(None)),
+            ("적은 읽는 곳 지움", sourced, to_source(None)),
+        ] {
+            let e = this_env();
+            let item = e.item_add(new).unwrap();
+            assert_eq!(mode_of(&item), Some(Mode::RuntimeDefault), "{what}");
+            let name = item.name.as_str();
+            e.write_item_rows(&[(ItemKind::Program, name)]);
+            let before = e.text();
+            let err = screen_edit(&e, name, &req).unwrap_err();
+            assert!(
+                err.downcast_ref::<LeavesRuntime>().is_some(),
+                "{what}: {err:#}"
+            );
+            assert_eq!(e.text(), before, "{what}");
+            e.assert_items_left(&[(ItemKind::Program, name)]);
+            // 화면의 것이 아닌 길은 같은 고치기를 저장한다.
+            let saved = e.item_edit(ItemKind::Program, name, req).unwrap();
+            assert_eq!(mode_of(&saved), Some(Mode::Auto), "{what}");
+            assert_ne!(e.text(), before, "{what}");
+        }
+        // 거절은 보이는 글이 아니라 방식을 본다. 봇이 올리지 않는 장비라 글이 장비의 까닭인 항목도 거절한다.
+        let e = this_env();
+        add(&e, "demo-far", DeviceKind::Pc, Scope::Personal, false).unwrap();
+        e.item_add(on("demo-far", prog("docker"))).unwrap();
+        let cfg = Config::load(&e.cfg).unwrap();
+        assert_eq!(
+            mode_text(&cfg, &cfg.items[0]).as_deref(),
+            Some("안내만 (ssh 별칭 없음)")
+        );
+        let before = e.text();
+        let result = when_free(|| {
+            let item = program_on(Some("demo-far"), "docker");
+            let req = to_source(Some("github:demo/docker"));
+            edit_item_from_screen(&e.cfg, &e.data, &e.home, &e.home, item, req)
+        });
+        let err = result.expect_err("봇이 올리지 않는 장비의 항목");
+        assert!(err.downcast_ref::<LeavesRuntime>().is_some(), "{err:#}");
+        assert_eq!(e.text(), before);
+    }
+
+    // 화면의 고치기는 그 바뀜이 아니면 저장한다. (이름, 등록할 때의 명령, 손으로 적은 값, 고치기, 뒤의 방식, 뒤의 값, 꺼진 수)
+    #[test]
+    fn the_screen_still_saves_edits_that_keep_or_narrow_the_mode() {
+        let python = Some("python3");
+        let demo2 = || to_command(Some("demo2"));
+        let github = || to_source(Some("github:demo/docker"));
+        for (name, command, written, req, mode, update, count) in [
+            (
+                "demo-tool",
+                python,
+                None,
+                to_command(Some("node")),
+                Mode::RuntimeDefault,
+                None,
+                0,
+            ),
+            ("demo-tool", None, None, github(), Mode::Auto, None, 0),
+            (
+                "demo-tool",
+                None,
+                None,
+                to_command(Some("node")),
+                Mode::RuntimeDefault,
+                None,
+                0,
+            ),
+            (
+                "demo-tool",
+                python,
+                Some("never"),
+                demo2(),
+                Mode::Locked,
+                Some("never"),
+                0,
+            ),
+            (
+                "docker",
+                None,
+                Some("auto"),
+                github(),
+                Mode::Auto,
+                Some("auto"),
+                0,
+            ),
+            (
+                "demo-tool",
+                python,
+                Some("allow"),
+                demo2(),
+                Mode::Auto,
+                None,
+                1,
+            ),
+        ] {
+            let what = format!("{name} {command:?} {written:?}");
+            let e = this_env();
+            e.item_add(AddItem {
+                command: command.map(String::from),
+                ..prog(name)
+            })
+            .unwrap();
+            let mut cfg = Config::load(&e.cfg).unwrap();
+            cfg.items[0].update = written.map(String::from);
+            cfg.save(&e.cfg).unwrap();
+            let (item, reverted) = screen_edit(&e, name, &req).unwrap();
+            assert_eq!(
+                (mode_of(&item), item.update.as_deref(), reverted),
+                (Some(mode), update, count),
+                "{what}"
+            );
+            // 고친 칸이 파일에 있다.
+            assert_eq!(Config::load(&e.cfg).unwrap().items[0], item, "{what}");
+            let kept = |new: &Option<Option<String>>, now: &Option<String>| {
+                new.as_ref().is_none_or(|new| new == now)
+            };
+            assert!(
+                kept(&req.command, &item.command) && kept(&req.source, &item.source),
+                "{what}: {item:?}"
+            );
+        }
+    }
+
+    // 터미널의 고치기는 저장하고, 봇이 올리는 항목이 되었을 때만 알릴 것이 있다고 돌려준다.
+    #[test]
+    fn the_terminal_edit_tells_when_an_item_leaves_the_runtime_default() {
+        let github = || to_source(Some("github:demo/docker"));
+        let with = |update| EditItem {
+            update: Some(update),
+            ..github()
+        };
+        for (what, device, req, told, text) in [
+            ("봇이 올리는 장비", None, github(), true, "자동 업데이트"),
+            (
+                "별칭이 없는 장비",
+                Some("demo-far"),
+                github(),
+                false,
+                "안내만 (ssh 별칭 없음)",
+            ),
+            (
+                "잠금과 함께",
+                None,
+                with(SetOpinion::Never),
+                false,
+                "안내만 (잠금)",
+            ),
+            (
+                "--update auto와 함께",
+                None,
+                with(SetOpinion::Notify),
+                false,
+                "자동 업데이트",
+            ),
+            (
+                "여전히 런타임",
+                None,
+                to_command(Some("node")),
+                false,
+                "안내만 (런타임 기본)",
+            ),
+        ] {
+            let e = this_env();
+            add(&e, "demo-far", DeviceKind::Pc, Scope::Personal, false).unwrap();
+            e.item_add(AddItem {
+                device: device.map(String::from),
+                ..prog("docker")
+            })
+            .unwrap();
+            let (item, reverted, left) = when_free(|| {
+                let item = program_on(device, "docker");
+                edit_item_telling(&e.cfg, &e.data, &e.home, &e.home, item, req.clone())
+            })
+            .unwrap();
+            assert_eq!((left, reverted), (told, 0), "{what}");
+            let cfg = Config::load(&e.cfg).unwrap();
+            assert_eq!(cfg.items, [item], "{what}");
+            assert_eq!(
+                mode_text(&cfg, &cfg.items[0]).as_deref(),
+                Some(text),
+                "{what}"
+            );
+        }
+    }
+
+    // 적어 둔 auto는 바탕(명령 낱말, ssh 별칭)이 바뀌어도 남고 돌린 수에도 들지 않는다.
+    #[test]
+    fn a_written_auto_stays_when_the_basis_changes() {
+        let e = allow_env();
+        let mut cfg = Config::load(&e.cfg).unwrap();
+        cfg.items
+            .iter_mut()
+            .filter(|item| item.name == "demo-cli")
+            .for_each(|item| item.update = Some("auto".into()));
+        cfg.save(&e.cfg).unwrap();
+        let command = || EditItem {
+            command: Some(Some("demo2".into())),
+            ..keep_item()
+        };
+        assert_eq!(item_count(&e, "demo-cli", command), 0);
+        let item = mini_cli(&e);
+        assert_eq!(
+            (item.command.as_deref(), item.update.as_deref()),
+            (Some("demo2"), Some("auto"))
+        );
+        let alias = || EditDevice {
+            ssh: Some(Some("demo-other-alias".into())),
+            ..keep_device()
+        };
+        assert_eq!(dev_count(&e, "demo-mini", alias), 0);
+        assert_eq!(mini_cli(&e).update.as_deref(), Some("auto"));
     }
 
     // 기다리지 않음을 켜는 고치기입니다.
@@ -10937,14 +11365,14 @@ path = "~/tools/demo-d"
                 },
             ),
             (
-                "손대지 않음",
+                "잠금",
                 EditItem {
                     update: Some(SetOpinion::Never),
                     ..keep_item()
                 },
             ),
             (
-                "알리기만",
+                "적지 않음",
                 EditItem {
                     update: Some(SetOpinion::Notify),
                     ..keep_item()
@@ -11007,7 +11435,7 @@ path = "~/tools/demo-d"
         assert!(installs("demo-cli", &keep_item(), false));
         assert!(!installs("demo-held", &keep_item(), false));
         assert!(installs("demo-held", &keep_item(), true));
-        // 같은 명령에 적은 의견은 고친 뒤의 것으로 본다.
+        // 같은 명령에 적은 업데이트 방식은 고친 뒤의 것으로 본다.
         let to = |update| EditItem {
             update: Some(update),
             ..keep_item()
@@ -11015,16 +11443,20 @@ path = "~/tools/demo-d"
         assert!(!installs("demo-cli", &to(SetOpinion::Never), false));
         assert!(installs("demo-held", &to(SetOpinion::Notify), false));
         // 더하기의 미리 보기도 같다.
-        let add = |req: &AddItem, opinion| look_no_wait_add(&e.cfg, &e.home, &e.home, req, opinion);
-        let skill = add(&new_item(ItemKind::Skill, "demo-other"), Opinion::Notify);
+        let add = |req: &AddItem, mode| look_no_wait_add(&e.cfg, &e.home, &e.home, req, mode);
+        let skill = add(&new_item(ItemKind::Skill, "demo-other"), NewMode::Unset);
         assert_eq!(format!("{:#}", skill.err().unwrap()), text);
-        for (opinion, installs) in [
-            (Opinion::Notify, true),
-            (Opinion::Allow, true),
-            (Opinion::Never, false),
+        // 적지 않은 런타임은 봇이 까는 항목이 아니다.
+        for (mode, plain, runtime) in [
+            (NewMode::Unset, true, false),
+            (NewMode::Auto, true, true),
+            (NewMode::Allow, true, true),
+            (NewMode::Never, false, false),
         ] {
-            let look = add(&prog("demo-new"), opinion).unwrap();
-            assert_eq!(look.installs, installs, "{opinion:?}");
+            for (name, installs) in [("demo-new", plain), ("node", runtime)] {
+                let look = add(&prog(name), mode).unwrap();
+                assert_eq!(look.installs, installs, "{name} {mode:?}");
+            }
         }
         assert_eq!(e.text(), before);
     }
@@ -11085,14 +11517,17 @@ path = "~/tools/demo-d"
         let err = add_item_never(&e.cfg, &e.home, &e.home, skill).unwrap_err();
         assert_eq!(
             format!("{err:#}"),
-            format!("{}에는 의견을(를) 쓸 수 없습니다", ItemKind::Skill.ko())
+            format!(
+                "{}에는 업데이트 방식을(를) 쓸 수 없습니다",
+                ItemKind::Skill.ko()
+            )
         );
         assert_eq!(e.text(), before);
     }
 
-    // ---- 저절로 알리기만으로 돌아가는 규칙 ----
+    // ---- 올려도 됨이 저절로 꺼지는 규칙 ----
 
-    // 설정을 읽어 모든 프로그램 항목의 의견을 올려도 됨으로 두고 저장합니다. (시험의 손 고침)
+    // 설정을 읽어 모든 프로그램 항목을 올려도 됨으로 두고 저장합니다. (시험의 손 고침)
     fn hand_allow_all(e: &Env) {
         let mut cfg = Config::load(&e.cfg).unwrap();
         cfg.items

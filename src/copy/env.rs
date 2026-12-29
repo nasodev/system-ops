@@ -31,7 +31,7 @@ pub const PROXY_NAMES: [&str; 6] = [
     "all_proxy",
 ];
 
-// system-ops 프로세스에서 읽어 넘기는 것입니다(읽는 자리는 src/main.rs와 src/agent/wake.rs의 run).
+// system-ops 프로세스에서 읽어 넘기는 것입니다(읽는 자리는 src/main.rs와 src/agent/unattended.rs의 Real).
 pub struct Outer {
     pub path: Option<OsString>,
     pub proxies: Vec<(&'static str, OsString)>,

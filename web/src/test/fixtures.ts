@@ -134,7 +134,7 @@ export function programRow(overrides: Partial<ProgramRow> = {}): ProgramRow {
     remark: null,
     vuln: null,
     vulnMissed: false,
-    opinionLine: "올려도 됨",
+    opinionLine: "자동 업데이트 (올려도 됨)",
     orderLine: null,
     lastUpdate: null,
     lastUpdateDimmed: false,
@@ -158,7 +158,7 @@ export function deviceSection(overrides: Partial<DeviceSection> = {}): DeviceSec
   };
 }
 
-// 기록 한 줄(UpdateRecord)입니다. 기본값은 의견대로 2.1.97 → 2.1.98을 올린 claude입니다.
+// 기록 한 줄(UpdateRecord)입니다. 기본값은 올려도 됨의 길로 2.1.97 → 2.1.98을 올린 claude입니다.
 export function updateRecord(overrides: Partial<UpdateRecord> = {}): UpdateRecord {
   return {
     at: "2026-12-16T12:40:00Z",
@@ -390,8 +390,10 @@ export function candidate(overrides: Partial<CandidateView> = {}): CandidateView
 }
 
 // 등록한 장비 항목 한 줄(ItemView)입니다. 기본값은 명령도 읽는 곳도 적지 않고 장비가 정해지지 않은 프로그램입니다.
+// 프로그램 항목은 updateText를 넘기지 않았으면 update로 채웁니다(undefined를 적어 넘기면 채우지 않습니다).
+// 장비의 까닭과 런타임 기본의 글은 서버의 것이라 시험이 직접 넘깁니다.
 export function itemView(overrides: Partial<ItemView> = {}): ItemView {
-  return {
+  const item: ItemView = {
     kind: "program",
     name: "demo-cli",
     scopeLocked: false,
@@ -399,6 +401,15 @@ export function itemView(overrides: Partial<ItemView> = {}): ItemView {
     device: null,
     ...overrides,
   };
+  if (item.kind === "program" && !("updateText" in overrides)) {
+    item.updateText =
+      item.update === "allow"
+        ? "자동 업데이트 (올려도 됨)"
+        : item.update === "never"
+          ? "안내만 (잠금)"
+          : "자동 업데이트";
+  }
+  return item;
 }
 
 // 항목 추천 후보 한 줄(ItemCandidate)입니다. 기본값은 원격이 있어 올릴 수 있는 회사 도구입니다.
