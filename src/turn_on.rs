@@ -82,7 +82,7 @@ pub fn agree_no_wait(look: &NoWaitLook, term: &mut Terminal) -> anyhow::Result<A
     if !look.installs {
         writeln!(
             term.err,
-            "봇이 올리지 않는 항목이라(손대지 않음, 회사 서버, ssh 별칭 없음) 지금은 켜 두어도 올라가지 않습니다"
+            "봇이 올리지 않는 항목이라(잠금, 런타임 기본, 회사 서버, ssh 별칭 없음) 지금은 켜 두어도 올라가지 않습니다"
         )
         .context(NOT_PRINTED)?;
     }
@@ -836,12 +836,13 @@ mod tests {
                 };
                 let got = agree_no_wait(&look, &mut term);
                 let out = String::from_utf8(err).unwrap();
-                assert!(out.starts_with("기다리지 않음을 켤 항목: demo-mini demo-cli. 새 버전이 나오면 72시간을 기다리지 않고 봇이 바로 올립니다\n"), "{out}");
-                assert_eq!(
-                    out.contains("지금은 켜 두어도 올라가지 않습니다\n"),
-                    !installs,
-                    "{out}"
-                );
+                // 봇이 올리지 않는 항목이면 까닭의 줄이 하나 더 있고, 물으면 묻는 글이 그 뒤다
+                let rest = out
+                    .strip_prefix("기다리지 않음을 켤 항목: demo-mini demo-cli. 새 버전이 나오면 72시간을 기다리지 않고 봇이 바로 올립니다\n")
+                    .unwrap_or_else(|| panic!("{out}"));
+                let told = "봇이 올리지 않는 항목이라(잠금, 런타임 기본, 회사 서버, ssh 별칭 없음) 지금은 켜 두어도 올라가지 않습니다\n";
+                assert_eq!(rest.starts_with(told), !installs, "{out}");
+                assert_eq!(rest.contains("봇이 올리지 않는"), !installs, "{out}");
                 assert_eq!(out.contains(ASK_NO_WAIT), asked, "{out}");
                 assert_eq!(got.as_ref().err().and_then(reason_of), end, "{answer:?}");
             }

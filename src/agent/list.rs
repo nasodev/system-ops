@@ -377,7 +377,7 @@ fn item_text(item: &Item) -> String {
         None => {}
     }
     if item.hands.as_str() == "notify" {
-        line.push_str(" (알리기만)");
+        line.push_str(" (안내만)");
     }
     line
 }
@@ -423,7 +423,7 @@ mod tests {
     use crate::{config::ItemKind, model::Severity};
     use chrono::{DateTime, Utc};
     use std::collections::BTreeSet;
-    const EXAMPLE: &str = r#"{"schema":1,"madeAt":"2026-12-21T07:03:10Z","lastGoodCheck":"2026-12-21T07:02:55Z","weekly":false,"upgrades":[{"device":"demo-server","item":"demo-cli","from":"1.2.3","to":"1.2.5"}],"items":[],"itemsCut":0,"notices":[{"kind":"newer","fresh":true,"device":"demo-mini","item":"claude","itemKind":"program","word":"behind","severity":"low","version":"2.1.0","latest":"2.1.4","since":"2026-12-19T07:01:30Z","meaning":"깔린 버전이 뒤처졌고, 의견이 알리기만이라 올리지 않습니다"}],"withheld":{"company":2,"accepted":0},"others":{"project":3,"deploy":0},"cut":0}"#;
+    const EXAMPLE: &str = r#"{"schema":1,"madeAt":"2026-12-21T07:03:10Z","lastGoodCheck":"2026-12-21T07:02:55Z","weekly":false,"upgrades":[{"device":"demo-server","item":"demo-cli","from":"1.2.3","to":"1.2.5"}],"items":[],"itemsCut":0,"notices":[{"kind":"newer","fresh":true,"device":"demo-mini","item":"claude","itemKind":"program","word":"behind","severity":"low","version":"2.1.0","latest":"2.1.4","since":"2026-12-19T07:01:30Z","meaning":"깔린 버전이 뒤처졌고, 안내만이라 올리지 않습니다"}],"withheld":{"company":2,"accepted":0},"others":{"project":3,"deploy":0},"cut":0}"#;
     // 설계 4.1절의 본보기의 항목에서 별칭을 뺀 것입니다(두 봇 설계 덧글 3.2절). 넘겨 기다리는 것이 있으면 told 뒤에 ORDER가 붙습니다.
     const ORDER: &str = r#","order":{"to":"1.2.4","why":"urgent","at":"2099-01-05T07:10:00Z"}"#;
     const ITEM: &str = r#"{"device":"demo-home","item":"demo-cli","deviceKind":"server","reach":"ssh","hands":"install","install":"npm-global","method":"run","daemon":false,"version":"1.2.3","latest":{"version":"1.3.0","ageHours":5,"malicious":"clean"},"settled":null,"fix":{"version":"1.2.4","ageHours":9,"malicious":"clean"},"vuln":{"count":1,"severity":"high","exploited":true,"malicious":false,"partial":false},"last":null,"opinion":"notify","told":null}"#;
@@ -673,7 +673,7 @@ mod tests {
         };
         assert_eq!(
             item_text(&told),
-            "  demo-home demo-cli: 1.2.3 → 1.3.0 (기다리지 않음 1.3.0) (알리기만)"
+            "  demo-home demo-cli: 1.2.3 → 1.3.0 (기다리지 않음 1.3.0) (안내만)"
         );
     }
 
@@ -789,7 +789,12 @@ mod tests {
             (
                 "notify",
                 "held",
-                "깔린 버전이 뒤처졌고, 의견이 손대지 않음이라 올리지 않습니다",
+                "깔린 버전이 뒤처졌고, 안내만으로 잠가 두어 봇이 올리지 않습니다",
+            ),
+            (
+                "notify",
+                "runtime",
+                "깔린 버전이 뒤처졌고, 런타임은 기본이 안내만이라 봇이 올리지 않습니다",
             ),
         ] {
             let line = json_line(&with(vec![newer(hands, why)])).text;
@@ -813,9 +818,7 @@ mod tests {
         let old: Notice = serde_json::from_str(&saved).unwrap();
         let line = json_line(&with(vec![old])).text;
         assert!(
-            line.contains(
-                r#""meaning":"깔린 버전이 뒤처졌고, 의견이 알리기만이라 올리지 않습니다"}]"#
-            ),
+            line.contains(r#""meaning":"깔린 버전이 뒤처졌고, 안내만이라 올리지 않습니다"}]"#),
             "{line}"
         );
     }
@@ -984,9 +987,9 @@ mod tests {
             printed.text.len()
         );
         assert_eq!(value["cut"], serde_json::json!(7 + 200 - kept));
-        // 윗값은 24,000바이트이고, 이 알림들로는 27개가 남습니다(하나를 더 실으면 그 값을 넘습니다).
+        // 윗값은 24,000바이트이고, 이 알림들로는 28개가 남습니다(하나를 더 실으면 그 값을 넘습니다).
         assert_eq!(MAX_BYTES, 24_000);
-        assert_eq!(kept, 27);
+        assert_eq!(kept, 28);
     }
 
     #[test]
@@ -1175,7 +1178,7 @@ mod tests {
             "  demo-server demo-cli: 1.2.3 → 1.2.5",
             "새 버전이 있는 것 4개",
             "  demo-home demo-cli: 1.2.3 → 1.3.0",
-            "  demo-home demo-tool: 1.2.3 → 1.3.0 (3일이 지난 것 1.2.9) (알리기만)",
+            "  demo-home demo-tool: 1.2.3 → 1.3.0 (3일이 지난 것 1.2.9) (안내만)",
             "  demo-home demo-old: 1.2.3 → 1.2.9 (3일이 지난 것 1.2.9)",
             "  demo-home demo-fix: 1.2.3 → 1.2.4",
             "  싣지 못한 것 6개",

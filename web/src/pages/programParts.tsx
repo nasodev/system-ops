@@ -344,7 +344,7 @@ export function ProgramTable({
   );
 }
 
-// 업데이트 방식 칸입니다. 위에서부터 의견(끝에 올리기 단추), 올리기의 진행이나 결과, 처리 봇에게 넘긴 것, 마지막 결과,
+// 업데이트 방식 칸입니다. 위에서부터 업데이트 방식의 글(끝에 올리기 단추), 올리기의 진행이나 결과, 처리 봇에게 넘긴 것, 마지막 결과,
 // 안내 명령의 다섯 줄이고 없는 줄은 건너뜁니다. 다섯 다 없으면 "—"입니다(항목을 지운 뒤에도 도는 줄은 보입니다).
 // 글은 programs.ts와 update.ts가 고르고 여기서는 그리기만 합니다. 복사되는 글은 안내 명령 그대로이고 앞 글은 복사하지 않습니다.
 // 단추와 그 아래 줄은 updating이 있을 때만 그립니다.
@@ -372,7 +372,7 @@ function UpdateWay({
   }
   return (
     <>
-      {/* 칸의 whitespace-nowrap을 이 줄과 의견 글이 제 class로 풀어, 긴 의견이 낱말 사이에서 줄을 바꾸고 표를 옆으로 밀지 않습니다. */}
+      {/* 칸의 whitespace-nowrap을 이 줄과 업데이트 방식의 글이 제 class로 풀어, 긴 글이 낱말 사이에서 줄을 바꾸고 표를 옆으로 밀지 않습니다. */}
       {row.opinionLine !== null && (
         <div className="flex flex-wrap items-center gap-2 break-keep whitespace-normal">
           <span className="break-keep whitespace-normal">{row.opinionLine}</span>

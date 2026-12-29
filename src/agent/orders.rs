@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::did::{self, Did};
 use crate::agent::give::STALE_AFTER;
 use crate::agent::hands::hands;
-use crate::agent::items::{is_install_word, is_method_word};
+use crate::agent::items::is_install_word;
 use crate::agent::model::{Alias, Cell, Item, Name, Ver, VulnCell, Word};
 use crate::agent::notice;
 use crate::agent::state::{self, Read, secs};
@@ -108,6 +108,7 @@ pub struct Order {
     pub at: DateTime<Utc>,
     pub version: Ver,
     pub install: Word,
+    // 처리 봇에게는 내주지 않습니다. 이 칸이 없으면 옛 실행 파일이 파일을 읽지 못해 남깁니다.
     pub method: Word,
     pub daemon: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -339,7 +340,6 @@ struct Given {
     #[serde(skip_serializing_if = "Option::is_none")]
     ssh: Option<Alias>,
     install: Word,
-    method: Word,
     daemon: bool,
     // 깔린 버전입니다. 숫자와 점만이고, 모르면 빈 글입니다.
     version: Ver,
@@ -426,7 +426,7 @@ fn waiting_rows(env: &did::Env) -> Result<Vec<Given>, Unreadable> {
     let mut looks = look(&cfg, env.data_dir, env.config_file, env.now)?;
     looks.retain(|look| look.state == State::Waiting && look.yours);
     looks.sort_by_key(|look| (look.order.why != Why::Urgent, look.order.at));
-    // 목록의 나이는 보지 않습니다. 목록이 없거나 읽지 못하면 이 거름만 건너뜁니다: 넘길 때 봤고, 올리는 명령이 다시 봅니다.
+    // 목록의 나이는 보지 않습니다. 목록이 없거나 읽지 못하면 이 거름만 건너뜁니다: 넘길 때 이미 봤습니다. 이 뒤로 악성 여부를 다시 보는 곳은 없습니다.
     let list = match state::read(env.data_dir, env.now) {
         Read::Found(saved) => saved.list,
         Read::Missing | Read::Broken => None,
@@ -451,14 +451,6 @@ fn given(cfg: &Config, look: Look, items: &[Item]) -> Option<Given> {
         return None;
     }
     let way = cfg.way_to(entry);
-    // 저장한 낱말은 꼴만 맞으면 읽힙니다. 프로그램이 아는 낱말이 아니면 빈 글로 냅니다.
-    let known = |word: Word, is_known: fn(&str) -> bool| {
-        if is_known(word.as_str()) {
-            word
-        } else {
-            Word::none()
-        }
-    };
     Some(Given {
         device,
         item,
@@ -474,8 +466,12 @@ fn given(cfg: &Config, look: Look, items: &[Item]) -> Option<Given> {
             Way::Ssh(alias) => Some(Alias::from(alias.to_string())),
             Way::This | Way::NoAlias => None,
         },
-        install: known(order.install, is_install_word),
-        method: known(order.method, is_method_word),
+        // 저장한 낱말은 꼴만 맞으면 읽힙니다. 프로그램이 아는 낱말이 아니면 빈 글로 냅니다.
+        install: if is_install_word(order.install.as_str()) {
+            order.install
+        } else {
+            Word::none()
+        },
         daemon: order.daemon,
         // 넘기는 버전과 같은 검사를 지납니다. 꼬리가 붙은 버전은 모르는 것으로 냅니다.
         version: plain_version(look.version.as_deref().unwrap_or(order.version.as_str()))
@@ -1089,7 +1085,7 @@ mod tests {
         ] {
             rig.refuses(&on(device, name), "등록한 프로그램이 아닙니다");
         }
-        // 4. 손대지 않음, 별칭 없음
+        // 4. 잠금, 별칭 없음
         for (device, name) in [("demo-mini", "demo-held"), ("demo-far", "demo-tool")] {
             rig.refuses(&on(device, name), "봇이 까는 항목이 아닙니다");
         }
@@ -1109,7 +1105,7 @@ mod tests {
             rig.list(|list| list.made_at = made_at);
             rig.refuses(&urgent("1.2.4"), "목록이 오래됐습니다");
         }
-        // 7. 줄이 없음(다른 장비의 같은 이름의 줄은 보지 않는다), 그 줄이 알리기만
+        // 7. 줄이 없음(다른 장비의 같은 이름의 줄은 보지 않는다), 그 줄의 hands가 notify
         let no_row = "목록에 넘길 수 있는 줄이 없습니다";
         rig.list(|list| drop(list.items.remove(0)));
         rig.refuses(&urgent("1.2.4"), no_row);
@@ -1198,8 +1194,17 @@ mod tests {
     fn what_changed_after_the_list_is_refused() {
         let not_yours = "봇이 까는 항목이 아닙니다";
         type Work = fn(&mut Config);
-        let cases: [(Work, &str); 5] = [
+        let cases: [(Work, &str); 7] = [
             (|cfg| cfg.items[1].update = Some("never".into()), not_yours),
+            // 런타임 꼴이 됐다: 명령 낱말, 읽는 곳
+            (
+                |cfg| cfg.items[1].command = Some("/opt/demo-home/bin/python3".into()),
+                not_yours,
+            ),
+            (
+                |cfg| cfg.items[1].source = Some("endoflife:demo-lang".into()),
+                not_yours,
+            ),
             (
                 |cfg| {
                     cfg.devices[1].kind = Server;
@@ -1226,7 +1231,7 @@ mod tests {
         Rig::new().hands_over(&urgent("1.2.4"));
     }
 
-    // 의견이 올려도 됨이고 목록에 install이라고 적힌 줄이 있어도 거절한다.
+    // 올려도 됨이고 목록에 install이라고 적힌 줄이 있어도 거절한다.
     #[test]
     fn a_company_server_and_its_twin_are_refused() {
         let rig = Rig::new();
@@ -1660,7 +1665,7 @@ mod tests {
             (false, State::Waiting, None),
         ];
         assert_eq!(seen(&rig), want);
-        // 점검이 새 버전을 읽었고, 그 뒤 손대지 않음이 됐다
+        // 점검이 새 버전을 읽었고, 그 뒤 잠겼다
         rig.report("1.2.4");
         rig.cfg.items[1].update = Some("never".into());
         want[0] = (false, State::Done, Some("1.2.4".to_string()));
@@ -1823,7 +1828,7 @@ mod tests {
             ..waiting()
         };
         rig.put(vec![order.clone()]);
-        let line = r#"{"schema":1,"orders":[{"device":"demo-home","item":"demo-cli","deviceKind":"server","reach":"ssh","ssh":"demo-home","install":"npm-global","method":"run","daemon":false,"version":"1.2.3","to":"1.2.4","why":"urgent","early":true,"at":"2099-01-05T07:10:00Z"}],"cut":0}"#;
+        let line = r#"{"schema":1,"orders":[{"device":"demo-home","item":"demo-cli","deviceKind":"server","reach":"ssh","ssh":"demo-home","install":"npm-global","daemon":false,"version":"1.2.3","to":"1.2.4","why":"urgent","early":true,"at":"2099-01-05T07:10:00Z"}],"cut":0}"#;
         assert_eq!(rig.take(true), (0, format!("{line}\n"), String::new()));
         let text = "demo-home demo-cli: 1.2.3 → 1.2.4 (급함)\n";
         assert_eq!(rig.take(false), (0, text.to_string(), String::new()));
@@ -1841,6 +1846,30 @@ mod tests {
         }
         let text = "demo-home demo-cli: ? → 1.2.4 (3일이 지남)\n";
         assert_eq!(rig.take(false), (0, text.to_string(), String::new()));
+    }
+
+    // 까는 길이 하나라 처리 봇은 method를 쓰지 않는다. 파일에는 남아 옛 실행 파일도 읽는다.
+    #[test]
+    fn the_method_is_kept_in_the_file_but_not_given() {
+        let rig = Rig::new();
+        rig.hands_over(&urgent("1.2.4"));
+        assert!(
+            rig.text()
+                .contains(r#""install":"npm-global","method":"run","daemon":false"#)
+        );
+        let first = given(&rig).0.remove(0);
+        assert!(first.get("method").is_none(), "{first}");
+        // 파일의 낱말이 무엇이든 내주는 줄은 같다
+        rig.put(vec![waiting()]);
+        let same = given(&rig).0;
+        for word in ["guide", "none"] {
+            rig.put(vec![Order {
+                method: Word::fixed(word),
+                ..waiting()
+            }]);
+            assert!(rig.text().contains(&format!("\"method\":\"{word}\"")));
+            assert_eq!(given(&rig).0, same, "{word}");
+        }
     }
 
     // 넘긴 것의 파일에 손으로 넣은 글은 어느 칸의 것이든 두 꼴의 표준 출력과 표준 오류에 나오지 않는다.
@@ -1883,20 +1912,26 @@ mod tests {
             // 버전의 꼴(Ver)은 받는 꼬리
             ("version", "1.2.3-run.it.now"),
             ("install", PLANT),
-            ("method", PLANT),
             ("install", "run-this-now"),
             ("install", "npm-global-x"),
-            ("method", "run-this-now"),
-            ("method", "npm-global-x"),
             ("install", "run"),
-            ("method", "npm-global"),
         ] {
             assert_eq!(codes_with(plant(key, text)), [0, 0], "{key} {text}");
             let row = given(&rig).0.remove(0);
-            for column in ["version", "install", "method"] {
+            for column in ["version", "install"] {
                 let want = if column == key { &blank } else { &good[column] };
                 assert_eq!(&row[column], want, "{key} {text}: {column}");
             }
+        }
+        // 파일의 method에 넣은 글은 실릴 칸이 없고 다른 칸도 바꾸지 않는다
+        for text in [PLANT, "run-this-now", "npm-global-x", "npm-global"] {
+            assert_eq!(codes_with(plant("method", text)), [0, 0], "{text}");
+            let row = given(&rig).0.remove(0);
+            assert!(row.get("method").is_none(), "{row}");
+            assert_eq!(
+                (&row["install"], &row["version"]),
+                (&good["install"], &good["version"])
+            );
         }
         // 모르는 칸은 버린다. 글이 아닌 칸에 넣은 글이면 파일 전체를 읽지 못한다
         assert_eq!(codes_with(plant("note", PLANT)), [0, 0]);
@@ -1916,8 +1951,11 @@ mod tests {
     #[test]
     fn what_changed_after_handing_is_not_given() {
         type Work = fn(&mut Rig);
-        let cases: [Work; 8] = [
+        let cases: [Work; 10] = [
             |rig| rig.cfg.items[1].update = Some("never".into()),
+            // 런타임 꼴이 됐다: 명령 낱말, 읽는 곳
+            |rig| rig.cfg.items[1].command = Some("/opt/demo-home/bin/python3".into()),
+            |rig| rig.cfg.items[1].source = Some("endoflife:demo-lang".into()),
             // 회사 서버와 같은 별칭, 회사 서버가 됨, 별칭이 없어짐
             |rig| rig.cfg.devices[1].ssh = Some("demo-work-alias".into()),
             |rig| {
@@ -1957,6 +1995,19 @@ mod tests {
         assert_eq!(given(&rig).0.len(), 1);
         std::fs::remove_file(&state_file).unwrap();
         assert_eq!(given(&rig).0.len(), 1);
+    }
+
+    // 런타임도 auto를 적으면 넘겨지고 내준다. 다시 지우면 이미 넘긴 것도 나가지 않는다.
+    #[test]
+    fn a_runtime_is_handed_over_only_while_auto_is_written() {
+        let mut rig = Rig::new();
+        rig.cfg.items[1].command = Some("python3".into());
+        rig.refuses(&urgent("1.2.4"), "봇이 까는 항목이 아닙니다");
+        rig.cfg.items[1].update = Some("auto".into());
+        rig.hands_over(&urgent("1.2.4"));
+        assert_eq!(given(&rig).0.len(), 1);
+        rig.cfg.items[1].update = None;
+        gives_none(&rig);
     }
 
     // 목록을 만든 뒤 점검이 그 버전 이상을 읽었으면, 넘겨도 바로 끝난 것이라 내주지 않는다.

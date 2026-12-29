@@ -12,7 +12,7 @@ use crate::net::cache::write_private;
 // agent wake의 기록 파일 이름입니다.
 pub const WAKE_LOG: &str = "agent-wake.log";
 
-// 기록 파일에 남기는 줄 수의 윗값입니다. agent wake가 끝낼 때 자기 기록을 이만큼으로 줄입니다.
+// 기록 파일에 남기는 줄 수의 윗값입니다. agent wake와 check --unattended가 끝낼 때 자기 기록을 이만큼으로 줄입니다.
 pub const MAX_LINES: usize = 500;
 
 // 조회 봇의 실행 전 검사의 기록(agent-guard.log)에 남기는 줄 수의 윗값입니다. 도구를 부를 때마다 한 줄이 붙고,

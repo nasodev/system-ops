@@ -118,8 +118,8 @@ describe("update", () => {
     const note = (branch: UpdateBranch, text: string) =>
       updateNote({ kind: "result", result: { branch, text } });
     expect(note("done", "2.1.98 → 2.1.100 올림")).toEqual(DONE_NOTE);
-    expect(note("skipped", "올리지 않음 (의견이 알리기만)")).toEqual({
-      text: "올리지 않음 (의견이 알리기만)",
+    expect(note("skipped", "올리지 않음 (올려도 됨이 아님)")).toEqual({
+      text: "올리지 않음 (올려도 됨이 아님)",
       role: "status",
       done: false,
       tone: "plain",

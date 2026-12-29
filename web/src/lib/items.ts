@@ -131,7 +131,7 @@ export function programsMissingOn(
 
 // 이 장비의 프로그램을 다른 장비에 그대로 등록하는 요청입니다. 이름과 최신을 읽는 곳을 베낍니다.
 // 명령은 /가 없을 때만 베낍니다. 경로는 이 장비의 경로라 그 장비에서는 맞지 않을 수 있기 때문입니다.
-// 의견은 베끼지 않습니다(새 항목은 의견을 적지 않은 것입니다).
+// 업데이트 방식은 베끼지 않습니다(새 항목은 update를 적지 않은 것입니다).
 export function copyProgramRequest(item: ItemView, device: string): AddItemRequest {
   const request: AddItemRequest = { kind: "program", name: item.name, device };
   if (item.command && !item.command.includes("/")) request.command = item.command;
@@ -139,16 +139,16 @@ export function copyProgramRequest(item: ItemView, device: string): AddItemReque
   return request;
 }
 
-// ---- 의견 ----
+// ---- 업데이트 방식 ----
 
-// 프로그램 항목의 의견을 보이는 이름표입니다. 프로그램 표의 업데이트 방식 칸과 같은 함수를 씁니다.
+// 프로그램 항목의 업데이트 방식을 보이는 글입니다. 프로그램 표의 업데이트 방식 칸과 같은 함수를 씁니다.
 export { opinionLabel } from "./programs";
 
 // 장비나 항목을 고친 답의 돌린 수(opinionsReverted)를 고친 구역의 상태 줄에 보일 글로 바꿉니다.
 // 돌린 것이 없거나 답에 수가 없으면(이 화면보다 예전의 화면 서버) 보일 글이 없습니다.
 export function opinionsRevertedText(count: number | undefined): string | null {
   if (count === undefined || count === 0) return null;
-  return `올려도 됨이던 의견 ${count}개가 꺼졌습니다. 다시 켜려면 그 항목에 보이는 명령을 터미널에서 치세요.`;
+  return `올려도 됨 ${count}개가 꺼졌습니다. 다시 켜려면 터미널에서 system-ops item edit program <이름> --device <장비> --update allow를 치세요.`;
 }
 
 // ---- 수정 ----

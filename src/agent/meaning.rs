@@ -22,10 +22,16 @@ fn by_hands(kind: Kind, word: &str, hands: &str, why: &str) -> Option<&'static s
             "깔린 버전이 메이저 버전까지 뒤처졌고, 봇이 급하다고 보면 바로, 아니면 나온 지 3일이 지난 버전을 올립니다"
         }
         (Kind::Newer, "behind", "notify", "held") => {
-            "깔린 버전이 뒤처졌고, 의견이 손대지 않음이라 올리지 않습니다"
+            "깔린 버전이 뒤처졌고, 안내만으로 잠가 두어 봇이 올리지 않습니다"
         }
         (Kind::Newer, "major", "notify", "held") => {
-            "깔린 버전이 메이저 버전까지 뒤처졌고, 의견이 손대지 않음이라 올리지 않습니다"
+            "깔린 버전이 메이저 버전까지 뒤처졌고, 안내만으로 잠가 두어 봇이 올리지 않습니다"
+        }
+        (Kind::Newer, "behind", "notify", "runtime") => {
+            "깔린 버전이 뒤처졌고, 런타임은 기본이 안내만이라 봇이 올리지 않습니다"
+        }
+        (Kind::Newer, "major", "notify", "runtime") => {
+            "깔린 버전이 메이저 버전까지 뒤처졌고, 런타임은 기본이 안내만이라 봇이 올리지 않습니다"
         }
         (Kind::Newer, "behind", "notify", "company-server") => {
             "깔린 버전이 뒤처졌고, 회사 서버의 프로그램이라 봇이 올리지 않습니다"
@@ -40,14 +46,14 @@ fn by_hands(kind: Kind, word: &str, hands: &str, why: &str) -> Option<&'static s
             "깔린 버전이 메이저 버전까지 뒤처졌고, 장비에 SSH 별칭이 없어 봇이 올리지 못합니다"
         }
         (Kind::Unfit, "daemon", "install", _) => {
-            "system-ops의 명령은 데몬을 지닌 프로그램을 올리지 않아, 봇이 자기 명령으로 올리고 다시 켜지는 않습니다"
+            "데몬을 지닌 프로그램이라 봇이 올리기만 하고 다시 켜지 않으며, 사용자가 치는 system-ops update로는 올리지 못합니다"
         }
         (
             Kind::Unfit,
             "method" | "other-source" | "outside-home" | "unknown" | "other",
             "install",
             _,
-        ) => "system-ops의 명령으로는 올리지 못하는 프로그램이라, 봇이 자기 명령으로 올립니다",
+        ) => "사용자가 치는 system-ops update로는 올리지 못하는 프로그램이고, 봇이 올립니다",
         _ => return None,
     })
 }
@@ -59,8 +65,8 @@ pub fn meaning(kind: Kind, word: &str, hands: &str, why: &str) -> Option<&'stati
     }
     let text = match kind {
         Kind::Newer => match word {
-            "behind" => "깔린 버전이 뒤처졌고, 의견이 알리기만이라 올리지 않습니다",
-            "major" => "깔린 버전이 메이저 버전까지 뒤처졌고, 의견이 알리기만이라 올리지 않습니다",
+            "behind" => "깔린 버전이 뒤처졌고, 안내만이라 올리지 않습니다",
+            "major" => "깔린 버전이 메이저 버전까지 뒤처졌고, 안내만이라 올리지 않습니다",
             _ => return None,
         },
         Kind::Ended => match word {
@@ -68,17 +74,17 @@ pub fn meaning(kind: Kind, word: &str, hands: &str, why: &str) -> Option<&'stati
             _ => return None,
         },
         Kind::Unfit => match word {
-            "method" => "의견은 올려도 됨이지만, 이 설치 방법으로 깐 것은 올리지 못합니다",
-            "daemon" => "의견은 올려도 됨이지만, 데몬을 지닌 프로그램이라 올리지 않습니다",
-            "other-source" => "의견은 올려도 됨이지만, 읽는 곳이 깔린 것과 달라 올리지 않습니다",
-            "outside-home" => "의견은 올려도 됨이지만, 꾸러미 폴더가 홈 밖이라 올리지 않습니다",
-            "company-server" => "의견은 올려도 됨이지만, 회사 서버의 프로그램이라 올리지 않습니다",
+            "method" => "올려도 됨이지만, 이 설치 방법으로 깐 것은 올리지 못합니다",
+            "daemon" => "올려도 됨이지만, 데몬을 지닌 프로그램이라 올리지 않습니다",
+            "other-source" => "올려도 됨이지만, 읽는 곳이 깔린 것과 달라 올리지 않습니다",
+            "outside-home" => "올려도 됨이지만, 꾸러미 폴더가 홈 밖이라 올리지 않습니다",
+            "company-server" => "올려도 됨이지만, 회사 서버의 프로그램이라 올리지 않습니다",
             "company-alias" => {
-                "의견은 올려도 됨이지만, 회사 서버와 SSH 별칭이 같은 장비라 올리지 않습니다"
+                "올려도 됨이지만, 회사 서버와 SSH 별칭이 같은 장비라 올리지 않습니다"
             }
-            "no-alias" => "의견은 올려도 됨이지만, 장비에 SSH 별칭이 없어 올리지 못합니다",
-            "unknown" => "의견은 올려도 됨이지만 올리지 못하고, 적힌 까닭을 알아보지 못했습니다",
-            "other" => "의견은 올려도 됨이지만 올리지 못하고, 까닭이 적혀 있지 않습니다",
+            "no-alias" => "올려도 됨이지만, 장비에 SSH 별칭이 없어 올리지 못합니다",
+            "unknown" => "올려도 됨이지만 올리지 못하고, 적힌 까닭을 알아보지 못했습니다",
+            "other" => "올려도 됨이지만 올리지 못하고, 까닭이 적혀 있지 않습니다",
             _ => return None,
         },
         Kind::Unread => match word {
@@ -262,30 +268,33 @@ mod tests {
     ];
 
     // 알림의 (hands, why)가 가질 수 있는 갈래 모두입니다. 맨 앞은 두 칸이 없는 옛 줄입니다.
-    const WHO: [(&str, &str); 6] = [
+    const WHO: [(&str, &str); 7] = [
         ("", ""),
         ("install", ""),
         ("install", "no-wait"),
         ("notify", "held"),
+        ("notify", "runtime"),
         ("notify", "company-server"),
         ("notify", "no-alias"),
     ];
 
     // 설계 4.5절의 표에서 온 글입니다(newer의 major는 앞머리만 다름). 긴 글과 명령 이름이 든 글이 있어 규칙을 따로 봅니다.
     // 맨 끝의 orders-waiting은 누가 까는지와 상관없지만, 봐야 할 것 둘(처리 봇, 장비)을 다 적어 61자라 여기에 둡니다.
-    const BY_HANDS: [&str; 14] = [
+    const BY_HANDS: [&str; 16] = [
         "깔린 버전이 뒤처졌고, 봇이 급하다고 보면 바로, 아니면 나온 지 3일이 지난 버전을 올립니다",
         "깔린 버전이 메이저 버전까지 뒤처졌고, 봇이 급하다고 보면 바로, 아니면 나온 지 3일이 지난 버전을 올립니다",
         "깔린 버전이 뒤처졌고, 기다리지 않는 프로그램이라 새 버전이 나오면 봇이 바로 올립니다",
         "깔린 버전이 메이저 버전까지 뒤처졌고, 기다리지 않는 프로그램이라 새 버전이 나오면 봇이 바로 올립니다",
-        "깔린 버전이 뒤처졌고, 의견이 손대지 않음이라 올리지 않습니다",
-        "깔린 버전이 메이저 버전까지 뒤처졌고, 의견이 손대지 않음이라 올리지 않습니다",
+        "깔린 버전이 뒤처졌고, 안내만으로 잠가 두어 봇이 올리지 않습니다",
+        "깔린 버전이 메이저 버전까지 뒤처졌고, 안내만으로 잠가 두어 봇이 올리지 않습니다",
+        "깔린 버전이 뒤처졌고, 런타임은 기본이 안내만이라 봇이 올리지 않습니다",
+        "깔린 버전이 메이저 버전까지 뒤처졌고, 런타임은 기본이 안내만이라 봇이 올리지 않습니다",
         "깔린 버전이 뒤처졌고, 회사 서버의 프로그램이라 봇이 올리지 않습니다",
         "깔린 버전이 메이저 버전까지 뒤처졌고, 회사 서버의 프로그램이라 봇이 올리지 않습니다",
         "깔린 버전이 뒤처졌고, 장비에 SSH 별칭이 없어 봇이 올리지 못합니다",
         "깔린 버전이 메이저 버전까지 뒤처졌고, 장비에 SSH 별칭이 없어 봇이 올리지 못합니다",
-        "system-ops의 명령은 데몬을 지닌 프로그램을 올리지 않아, 봇이 자기 명령으로 올리고 다시 켜지는 않습니다",
-        "system-ops의 명령으로는 올리지 못하는 프로그램이라, 봇이 자기 명령으로 올립니다",
+        "데몬을 지닌 프로그램이라 봇이 올리기만 하고 다시 켜지 않으며, 사용자가 치는 system-ops update로는 올리지 못합니다",
+        "사용자가 치는 system-ops update로는 올리지 못하는 프로그램이고, 봇이 올립니다",
         "깔았다고 적혀 있지만, 점검이 읽은 버전은 그보다 낮습니다",
         "처리 봇에게 넘긴 지 하루가 지나도록 처리되지 않았거나 올리기가 도중에 끊겨 끝을 알 수 없는 것이 있어, 처리 봇이 도는지와 장비에 닿는지, 그 장비의 버전을 봐야 합니다",
     ];
@@ -317,7 +326,14 @@ mod tests {
                 "behind",
                 "notify",
                 "held",
-                "깔린 버전이 뒤처졌고, 의견이 손대지 않음이라 올리지 않습니다",
+                "깔린 버전이 뒤처졌고, 안내만으로 잠가 두어 봇이 올리지 않습니다",
+            ),
+            (
+                Kind::Newer,
+                "behind",
+                "notify",
+                "runtime",
+                "깔린 버전이 뒤처졌고, 런타임은 기본이 안내만이라 봇이 올리지 않습니다",
             ),
             (
                 Kind::Newer,
@@ -338,14 +354,14 @@ mod tests {
                 "daemon",
                 "install",
                 "",
-                "system-ops의 명령은 데몬을 지닌 프로그램을 올리지 않아, 봇이 자기 명령으로 올리고 다시 켜지는 않습니다",
+                "데몬을 지닌 프로그램이라 봇이 올리기만 하고 다시 켜지 않으며, 사용자가 치는 system-ops update로는 올리지 못합니다",
             ),
             (
                 Kind::Unfit,
                 "method",
                 "install",
                 "",
-                "system-ops의 명령으로는 올리지 못하는 프로그램이라, 봇이 자기 명령으로 올립니다",
+                "사용자가 치는 system-ops update로는 올리지 못하는 프로그램이고, 봇이 올립니다",
             ),
             (
                 Kind::Failed,
@@ -413,11 +429,11 @@ mod tests {
         }
         assert_eq!(
             plain(Kind::Newer, "behind"),
-            Some("깔린 버전이 뒤처졌고, 의견이 알리기만이라 올리지 않습니다")
+            Some("깔린 버전이 뒤처졌고, 안내만이라 올리지 않습니다")
         );
         assert_eq!(
             plain(Kind::Unfit, "daemon"),
-            Some("의견은 올려도 됨이지만, 데몬을 지닌 프로그램이라 올리지 않습니다")
+            Some("올려도 됨이지만, 데몬을 지닌 프로그램이라 올리지 않습니다")
         );
         // hands가 있어도 코드가 만들지 않는 낱말에는 글이 없다
         assert_eq!(meaning(Kind::Newer, "", "install", ""), None);
@@ -429,6 +445,31 @@ mod tests {
                 "시간이 모자라 올릴 것을 고르지 못했거나 일부 항목의 사실을 읽지 못했을 수 있습니다"
             )
         );
+    }
+
+    // 봇은 늘 자기 명령으로 깐다. system-ops update로 못 올리는 것이 봇이 까는 까닭인 것처럼 말하지 않는다.
+    #[test]
+    fn the_unfit_texts_do_not_say_there_are_two_ways() {
+        for word in [
+            "daemon",
+            "method",
+            "other-source",
+            "outside-home",
+            "unknown",
+            "other",
+        ] {
+            let text = meaning(Kind::Unfit, word, "install", "").unwrap();
+            assert!(!text.contains("자기 명령"), "{text}");
+            assert!(
+                text.contains("사용자가 치는 system-ops update로는 올리지 못"),
+                "{text}"
+            );
+            assert_eq!(
+                text.contains("다시 켜지 않으며"),
+                word == "daemon",
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -485,7 +526,7 @@ mod tests {
     #[test]
     fn every_text_keeps_the_rules() {
         // 목록에 글을 더해 규칙을 비켜 가지 않게 길이를 견줍니다.
-        assert_eq!(BY_HANDS.len(), 14);
+        assert_eq!(BY_HANDS.len(), 16);
         for text in BY_HANDS {
             assert!(!text.contains(['.', '`']), "{text}");
         }

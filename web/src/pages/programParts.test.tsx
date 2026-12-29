@@ -89,7 +89,7 @@ describe("ProgramTable 업데이트 방식", () => {
       <ProgramTable
         rows={[
           row({
-            opinionLine: "올려도 됨",
+            opinionLine: "자동 업데이트 (올려도 됨)",
             lastUpdate: last,
             suggestion: CMD,
             guidePlace: "system-ops를 켠 장비에서",
@@ -98,7 +98,7 @@ describe("ProgramTable 업데이트 방식", () => {
       />,
     );
     const cell = within(wayCell());
-    expect(cell.getByText("올려도 됨")).toBeInTheDocument();
+    expect(cell.getByText("자동 업데이트 (올려도 됨)")).toBeInTheDocument();
     // 세 칸 띄운 글은 접히지 않고 그대로 그려집니다(getByText는 공백을 접어 보므로 정규식으로 찾습니다).
     expect(cell.getByText(/^12월 16일 21:40\s+2\.1\.97 → 2\.1\.98\s+올림$/).textContent).toBe(last);
     expect(cell.getByText(/^12월 16일 21:40/)).toHaveClass("whitespace-pre");
@@ -113,7 +113,7 @@ describe("ProgramTable 업데이트 방식", () => {
       <ProgramTable
         rows={[
           row({
-            opinionLine: "올려도 됨 · 이 설치 방법은 system-ops가 올리지 못합니다",
+            opinionLine: "자동 업데이트 (올려도 됨) · 이 설치 방법은 system-ops가 올리지 못합니다",
             suggestion: "brew upgrade gh",
             guidePlace: "demo-mini에서",
           }),
@@ -122,14 +122,15 @@ describe("ProgramTable 업데이트 방식", () => {
     );
     const cell = within(wayCell());
     expect(
-      cell.getByText("올려도 됨 · 이 설치 방법은 system-ops가 올리지 못합니다"),
+      cell.getByText("자동 업데이트 (올려도 됨) · 이 설치 방법은 system-ops가 올리지 못합니다"),
     ).toBeInTheDocument();
     expect(cell.getByText("demo-mini에서")).toBeInTheDocument();
     expect(cell.getByText("brew upgrade gh").tagName).toBe("CODE");
   });
 
-  it("lets a long opinion line wrap between words", () => {
-    const long = "올려도 됨 · 회사 서버와 ssh 별칭이 같아 system-ops가 올리지 않습니다";
+  it("lets a long update mode line wrap between words", () => {
+    const long =
+      "자동 업데이트 (올려도 됨) · 회사 서버와 ssh 별칭이 같아 system-ops가 올리지 않습니다";
     render(<ProgramTable rows={[row({ opinionLine: long })]} />);
     const line = within(wayCell()).getByText(long);
     expect(line).toHaveClass("whitespace-normal");
@@ -152,29 +153,31 @@ describe("ProgramTable 업데이트 방식", () => {
     expect(within(wayCell("gh")).getByText(/^12월 16일 21:40/)).not.toHaveClass(DIMMED);
   });
 
-  it("draws the order line under the opinion and above the last result", () => {
+  it("draws the order line under the update mode and above the last result", () => {
     const order = "처리 봇에게 넘김: 1.2.4 · 급함 · 1월 5일 07:10";
     const last = "12월 16일 21:40   2.1.97 → 2.1.98   올림";
     render(
       <ProgramTable
         rows={[
-          row({ opinionLine: "봇에게 맡김", orderLine: order, lastUpdate: last }),
+          row({ opinionLine: "자동 업데이트", orderLine: order, lastUpdate: last }),
           row({ name: "gh", orderLine: order }),
         ]}
       />,
     );
     const text = wayCell().textContent ?? "";
-    expect(text.indexOf("봇에게 맡김")).toBe(0);
-    expect(text.indexOf(order)).toBeGreaterThan(text.indexOf("봇에게 맡김"));
+    expect(text.indexOf("자동 업데이트")).toBe(0);
+    expect(text.indexOf(order)).toBeGreaterThan(text.indexOf("자동 업데이트"));
     expect(text.indexOf(last)).toBeGreaterThan(text.indexOf(order));
     // 이 줄만 있어도 "—"가 아니고 단추는 없습니다.
     expect(wayCell("gh").textContent).toBe(order);
     expect(within(wayCell("gh")).queryByRole("button")).not.toBeInTheDocument();
   });
 
-  it("draws 알리기만 alone and a dash when there is nothing", () => {
-    render(<ProgramTable rows={[row({ opinionLine: "알리기만" }), row({ name: "gh" })]} />);
-    expect(wayCell().textContent).toBe("알리기만");
+  it("draws 안내만 alone and a dash when there is nothing", () => {
+    render(
+      <ProgramTable rows={[row({ opinionLine: "안내만 (ssh 별칭 없음)" }), row({ name: "gh" })]} />,
+    );
+    expect(wayCell().textContent).toBe("안내만 (ssh 별칭 없음)");
     expect(within(wayCell()).queryByRole("button")).not.toBeInTheDocument();
     expect(wayCell("gh").textContent).toBe("—");
   });
@@ -186,7 +189,7 @@ describe("ProgramTable 업데이트 방식", () => {
       <ProgramTable
         rows={[
           row({ suggestion: quoted, guidePlace: "system-ops를 켠 장비에서" }),
-          row({ name: "gh", opinionLine: "알리기만" }),
+          row({ name: "gh", opinionLine: "안내만 (ssh 별칭 없음)" }),
         ]}
       />,
     );
@@ -195,7 +198,7 @@ describe("ProgramTable 업데이트 방식", () => {
     await user.click(within(wayCell()).getByRole("button", { name: "복사" }));
     expect(await navigator.clipboard.readText()).toBe(quoted);
     // suggestion이 없는 줄에는 셋째 줄이 없습니다.
-    expect(wayCell("gh").textContent).toBe("알리기만");
+    expect(wayCell("gh").textContent).toBe("안내만 (ssh 별칭 없음)");
   });
 
   it("has no 올리기 button and no 안내 badge", () => {
@@ -203,7 +206,7 @@ describe("ProgramTable 업데이트 방식", () => {
       <ProgramTable
         rows={[
           row({
-            opinionLine: "올려도 됨",
+            opinionLine: "자동 업데이트 (올려도 됨)",
             suggestion: CMD,
             guidePlace: "system-ops를 켠 장비에서",
           }),
@@ -286,7 +289,7 @@ describe("UpdateLogGroup", () => {
     name: "claude",
     versions: "2.1.98 → 2.1.100",
     result: "실패 (올린 뒤 버전이 2.1.98입니다)",
-    route: "의견대로",
+    route: "올려도 됨",
   };
   const look = (overrides: Partial<UpdateLogLook> = {}): UpdateLogLook => ({
     readText: "12월 17일 09:02에 읽음",
@@ -324,7 +327,7 @@ describe("UpdateLogGroup", () => {
       "claude",
       "2.1.98 → 2.1.100",
       "실패 (올린 뒤 버전이 2.1.98입니다)",
-      "의견대로",
+      "올려도 됨",
     ]);
   });
 

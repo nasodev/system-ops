@@ -1663,7 +1663,7 @@ mod tests {
         // 처리기는 하나도 돌지 않았습니다. 설정은 그대로이고, 점검도 돌지 않았습니다.
         assert_eq!(std::fs::read_to_string(&env.cfg_path).unwrap(), before);
         assert!(!env.data.exists());
-        // 켠 길: 올리기를 켜고 의견이 올려도 됨인 가짜 항목(demo-book의 claude)에 맞는 몸을 보내도 막에서 멈춘다.
+        // 켠 길: 올리기를 켜고 올려도 됨인 가짜 항목(demo-book의 claude)에 맞는 몸을 보내도 막에서 멈춘다.
         // 위의 목록은 올리기가 꺼진 상태에 몸 "{}"를 보내므로, 처리기가 돌았더라도 가짜 프로그램은 불리지 않는다.
         let rig = Rig::new();
         rig.demo();

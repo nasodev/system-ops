@@ -53,7 +53,7 @@ pub struct UpItem {
     pub name: String,
     // 올리기 전 버전입니다. 기록에 적습니다.
     pub from: String,
-    // 들어온 길입니다. d(직접), a(의견대로), s(화면의 단추) 가운데 하나입니다.
+    // 들어온 길입니다. d(직접), a(`--allowed`), s(화면의 단추) 가운데 하나입니다.
     pub route: char,
     // (npm의 예외) 나이 검사에서 함께 뺄 조각의 이름들입니다. 다른 방법에서는 비어 있습니다. 항목 줄의 끝에 하나씩 붙습니다.
     pub pieces: Vec<String>,

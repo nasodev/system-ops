@@ -44,7 +44,7 @@ const PLUGIN = itemView({
 });
 const SKILL = itemView({ kind: "skill", name: "demo-skill", scope: "company" });
 const TO_ALLOW = "system-ops item edit program 'demo-cli' --device 'demo-mac' --update allow";
-const TO_NOTIFY = "system-ops item edit program 'demo-on' --device 'demo-mac' --update notify";
+const TO_AUTO = "system-ops item edit program 'demo-on' --device 'demo-mac' --update auto";
 const OFF = itemView({
   name: "demo-cli",
   device: "demo-mac",
@@ -55,7 +55,7 @@ const ON = itemView({
   name: "demo-on",
   device: "demo-mac",
   update: "allow",
-  opinionCommand: TO_NOTIFY,
+  opinionCommand: TO_AUTO,
 });
 const rowOf = (name: string) =>
   within(within(itemsSection()).getByRole("row", { name: new RegExp(`^demo-mac ${name}\\b`) }));
@@ -79,8 +79,14 @@ describe("ItemsSection", () => {
         .getAllByRole("cell")
         .map((c) => c.textContent);
 
-    // 프로그램: 구분은 —, 명령과 읽는 곳은 적었을 때만 보입니다.
-    expect(cells(/^— 프로그램 node\b/).slice(0, 5)).toEqual(["—", "프로그램", "node", "—", ""]);
+    // 프로그램: 구분은 —, 명령과 읽는 곳은 적었을 때만 보입니다. 업데이트 방식은 서버가 준 글이 늘 보입니다.
+    expect(cells(/^— 프로그램 node\b/).slice(0, 5)).toEqual([
+      "—",
+      "프로그램",
+      "node",
+      "—",
+      "업데이트 방식 자동 업데이트",
+    ]);
     const cli = within(section.getByRole("row", { name: /^— 프로그램 demo-cli\b/ }));
     expect(cells(/^— 프로그램 demo-cli\b/)[3]).toBe("—");
     expect(cli.getByText("demo", { selector: "code" })).toBeInTheDocument();
@@ -1134,7 +1140,7 @@ describe("ItemsSection", () => {
     expect(source()).not.toHaveAccessibleDescription();
   });
 
-  it("프로그램 줄에 의견과 바꾸는 명령을 복사 단추와 함께 보인다", () => {
+  it("프로그램 줄에 업데이트 방식과 바꾸는 명령을 복사 단추와 함께 보인다", () => {
     renderSettings(() =>
       configWith([
         OFF,
@@ -1144,27 +1150,28 @@ describe("ItemsSection", () => {
     );
     const off = rowOf("프로그램 demo-cli");
     expect([
-      off.getByText("봇에게 맡김"),
+      off.getByText("자동 업데이트"),
       off.getByText(TO_ALLOW),
       off.getByRole("button", { name: "복사" }),
     ]).toHaveLength(3);
     const on = rowOf("프로그램 demo-on");
-    expect([on.getByText("올려도 됨"), on.getByText(TO_NOTIFY)]).toHaveLength(2);
-    expect(
-      rowOf("스킬 demo-skill").queryByText(/봇에게 맡김|알리기만|올려도 됨/),
-    ).not.toBeInTheDocument();
+    expect([on.getByText("자동 업데이트 (올려도 됨)"), on.getByText(TO_AUTO)]).toHaveLength(2);
+    // 칸 이름은 업데이트 방식입니다.
+    expect(off.getByText(/^업데이트 방식/)).toHaveTextContent("업데이트 방식 자동 업데이트");
+    expect(off.queryByText(/의견/)).not.toBeInTheDocument();
+    expect(rowOf("스킬 demo-skill").queryByText(/자동 업데이트|안내만/)).not.toBeInTheDocument();
   });
 
-  it("바꾸는 명령이 없는 프로그램은 의견만 보인다", () => {
+  it("바꾸는 명령이 없는 프로그램은 업데이트 방식만 보인다", () => {
     renderSettings(() =>
       configWith([itemView({ name: "demo-cli", device: "demo-mac", update: "allow" })]),
     );
     const row = rowOf("프로그램 demo-cli");
-    expect(row.getByText("올려도 됨")).toBeInTheDocument();
+    expect(row.getByText("자동 업데이트 (올려도 됨)")).toBeInTheDocument();
     expect(row.queryByRole("button", { name: "복사" })).not.toBeInTheDocument();
   });
 
-  it("수정 창에 의견과 풀이 글과 바꾸는 명령을 보이고 의견을 보내지 않는다", async () => {
+  it("수정 창에 업데이트 방식과 풀이 글과 바꾸는 명령을 보이고 업데이트 방식을 보내지 않는다", async () => {
     const user = userEvent.setup();
     const { bodies } = renderSettings(
       () => configWith([OFF]),
@@ -1174,7 +1181,7 @@ describe("ItemsSection", () => {
     await user.click(screen.getByRole("button", { name: "demo-mac 프로그램 demo-cli 수정" }));
     const dialog = within(await screen.findByRole("dialog"));
     expect([
-      dialog.getByText("봇에게 맡김"),
+      dialog.getByText("자동 업데이트"),
       dialog.getByText(OPINION_TEXT),
       dialog.getByText(TO_ALLOW),
     ]).toHaveLength(3);
@@ -1202,22 +1209,24 @@ describe("ItemsSection", () => {
       await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     };
     await edit();
-    const note = within(itemsSection()).getByText(/^올려도 됨이던 의견 1개가 꺼졌습니다\./);
+    const note = within(itemsSection()).getByText(/^올려도 됨 1개가 꺼졌습니다\./);
     expect(note).toHaveAttribute("role", "status");
     reverted = 0;
     await edit();
-    expect(within(itemsSection()).queryByText(/^올려도 됨이던 의견/)).not.toBeInTheDocument();
+    expect(
+      within(itemsSection()).queryByText(/^올려도 됨 \d+개가 꺼졌습니다/),
+    ).not.toBeInTheDocument();
   });
 
-  it("수정 창의 의견 풀이 글은 정해진 글 그대로다", () => {
+  it("수정 창의 업데이트 방식 풀이 글은 정해진 글 그대로다", () => {
     expect(OPINION_TEXT).toBe(
-      "봇에게 맡김이면 봇이 급한지와 언제 올릴지를 정해 깝니다. 올려도 됨으로 두면 system-ops update --allowed와 프로그램 관리 화면의 올리기 단추가 이 항목을 올립니다. 손대지 않음으로 두면 봇은 알리기만 하고 프로그램의 명령도 올리지 않습니다. 의견은 터미널에서만 바꿉니다. 켤 때 터미널에 찍히는 장비와 들어가는 길이 맞는지 확인하세요. 터미널에서 직접 시킨 업데이트는 손대지 않음만 아니면 이 값과 상관없이 됩니다. 올려도 됨인 항목은 화면 토큰을 가진 쪽도 아무 때나 올리게 할 수 있습니다.",
+      "자동 업데이트면 봇이 급한지와 언제 올릴지를 정해 깝니다. 올려도 됨으로 두면 system-ops update --allowed와 프로그램 관리 화면의 올리기 단추도 이 항목을 올립니다. 안내만이면 봇은 알리기만 합니다. 언어 런타임은 적지 않으면 안내만이고, --update auto로 두면 봇이 올립니다. --update never로 잠그면 system-ops의 명령도 올리지 않습니다. 업데이트 방식은 터미널에서만 바꿉니다. 올려도 됨을 켤 때 터미널에 찍히는 장비와 들어가는 길이 맞는지 확인하세요. 터미널에서 직접 시킨 업데이트는 잠금만 아니면 이 값과 상관없이 됩니다. 올려도 됨인 항목은 화면 토큰을 가진 쪽도 아무 때나 올리게 할 수 있습니다.",
     );
   });
 
-  it("항목 구역의 다음 저장이 시작되면 돌아간 의견의 줄을 답이 오기 전에 지운다", async () => {
+  it("항목 구역의 다음 저장이 시작되면 꺼진 수의 줄을 답이 오기 전에 지운다", async () => {
     const user = userEvent.setup();
-    const line = /^올려도 됨이던 의견 1개가 꺼졌습니다\./;
+    const line = /^올려도 됨 1개가 꺼졌습니다\./;
     const server = holdReply(
       (method, path, body) => {
         if (method === "PUT") return { body: { ...ON, update: "notify", opinionsReverted: 1 } };
@@ -1247,9 +1256,9 @@ describe("ItemsSection", () => {
     await waitFor(() => expect(section.queryByLabelText("이름")).not.toBeInTheDocument());
   });
 
-  it("항목을 지우는 요청을 보낼 때 돌아간 의견의 줄을 지우고, 취소하면 남긴다", async () => {
+  it("항목을 지우는 요청을 보낼 때 꺼진 수의 줄을 지우고, 취소하면 남긴다", async () => {
     const user = userEvent.setup();
-    const line = /^올려도 됨이던 의견 1개가 꺼졌습니다\./;
+    const line = /^올려도 됨 1개가 꺼졌습니다\./;
     const server = holdReply(
       (method, path) => {
         if (method === "PUT") return { body: { ...ON, update: "notify", opinionsReverted: 1 } };

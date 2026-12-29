@@ -13,7 +13,6 @@ import type {
   InstallKind,
   ItemView,
   NoUpdateReason,
-  Opinion,
   OrderWhy,
   ProgramEnded,
   ProgramProblem,
@@ -152,7 +151,7 @@ export type ProgramRow = {
   status: ProgramStatus;
   // 배지에 보일 글입니다. 상태의 글이고, 최신을 얻지 못한 줄만 다릅니다.
   statusLabel: string;
-  // 업데이트 안내 명령(finding의 suggestion). 없거나, 손대지 않음인 항목이라 거절될 system-ops 명령이면 null입니다. 화면은 보여 주고 복사만 합니다.
+  // 업데이트 안내 명령(finding의 suggestion). 없거나, 잠근(never) 항목이라 거절될 system-ops 명령이면 null입니다. 화면은 보여 주고 복사만 합니다.
   suggestion: string | null;
   // 설치 방법 칸의 글입니다.
   installText: string;
@@ -166,9 +165,9 @@ export type ProgramRow = {
   vuln: VulnLine | null;
   // 취약점을 다 확인하지 못한 줄인지입니다. 취약점 줄과 함께 참일 수 있습니다.
   vulnMissed: boolean;
-  // 업데이트 방식 칸의 첫 줄(의견)입니다. 그 장비의 같은 이름 프로그램 항목이 없으면 null입니다.
+  // 업데이트 방식 칸의 첫 줄(업데이트 방식의 글)입니다. 그 장비의 같은 이름 프로그램 항목이 없으면 null입니다.
   opinionLine: string | null;
-  // 업데이트 방식 칸에서 의견과 올리기의 진행 아래의 줄(처리 봇에게 넘겨 기다리는 것)입니다. 없으면 null입니다.
+  // 업데이트 방식 칸에서 첫 줄과 올리기의 진행 아래의 줄(처리 봇에게 넘겨 기다리는 것)입니다. 없으면 null입니다.
   orderLine: string | null;
   // 업데이트 방식 칸의 넷째 줄(이름이 같은 가장 새 기록이나 봇이 한 일)입니다. 둘 다 없으면 null입니다.
   lastUpdate: string | null;
@@ -180,23 +179,13 @@ export type ProgramRow = {
   update: { device: string } | null;
 };
 
-// 의견마다 보일 글입니다. 등록 화면의 항목과 업데이트 방식 칸의 첫 줄이 함께 씁니다.
-export const OPINION_LABEL: Record<Opinion, string> = {
-  notify: "봇에게 맡김",
-  allow: "올려도 됨",
-  never: "손대지 않음",
-};
-
-// 봇에게 맡긴 항목인데 봇이 깔지 않는 장비(회사 서버, ssh 별칭 없음)의 것이거나 장비가 정해지지 않았을 때의 글입니다.
-export const TELL_ONLY_LABEL = "알리기만";
-
-// 프로그램 항목의 의견을 보이는 글입니다. update가 없으면 봇에게 맡김으로 봅니다.
-export function opinionLabel(item: ItemView): string {
-  if (item.update === "never" || item.update === "allow") return OPINION_LABEL[item.update];
-  return item.tellOnly === true || item.device === null ? TELL_ONLY_LABEL : OPINION_LABEL.notify;
+// 프로그램 항목의 업데이트 방식 글입니다. 서버가 준 글(updateText) 그대로이고 화면은 짓지 않습니다. 없으면 null입니다.
+// 등록 화면의 항목과 업데이트 방식 칸의 첫 줄이 함께 씁니다.
+export function opinionLabel(item: ItemView): string | null {
+  return item.updateText ?? null;
 }
 
-// 올려도 됨인데 system-ops가 올리지 못하는 줄의 까닭 낱말마다 의견 뒤에 붙이는 글입니다.
+// 올려도 됨인데 system-ops가 올리지 못하는 줄의 까닭 낱말마다 업데이트 방식의 글 뒤에 붙이는 글입니다.
 export const NO_UPDATE_TEXT: Record<Exclude<NoUpdateReason, "unknown">, string> = {
   method: "이 설치 방법은 system-ops가 올리지 못합니다",
   daemon: "데몬을 지닌 프로그램은 system-ops가 올리지 않습니다",
@@ -222,17 +211,21 @@ export const UPDATE_RESULT_LABEL: Record<UpdateResult, string> = {
   unknown: "알 수 없음",
 };
 
-// 봇이 새 버전을 72시간 기다리지 않는 항목의 글입니다. 의견 뒤에 붙고, 넘긴 까닭의 `3일이 지남`을 대신합니다.
+// 봇이 새 버전을 72시간 기다리지 않는 항목의 글입니다. 업데이트 방식의 글 뒤에 붙고, 넘긴 까닭의 `3일이 지남`을 대신합니다.
 export const NO_WAIT_LABEL = "기다리지 않음";
 
 // 업데이트 방식 칸의 첫 줄입니다. item은 그 장비의 같은 이름 프로그램 항목이고, 없으면 null입니다.
 // 글은 opinionLabel의 것이고, 기다리지 않음을 켠 항목이면 그 글을, 올려도 됨인데 줄의 updatable.ok가 거짓이면 까닭을 이어 붙입니다.
-// 칸이 없는 줄(읽지 못해 지난 값으로 채운 줄)은 까닭 없이 올려도 됨입니다.
+// 장비 탓(tellOnly)이면 글의 괄호 안에 까닭이 이미 있어 붙이지 않습니다.
+// 칸이 없는 줄(읽지 못해 지난 값으로 채운 줄)은 까닭 없이 그 글만입니다.
 export function opinionLine(item: ItemView | undefined, program: ProgramVersion): string | null {
   if (!item) return null;
-  const opinion = opinionLabel(item);
-  const label = item.noWait === true ? `${opinion} · ${NO_WAIT_LABEL}` : opinion;
-  if (item.update !== "allow" || program.updatable?.ok !== false) return label;
+  const text = opinionLabel(item);
+  if (text === null) return null;
+  const label = item.noWait === true ? `${text} · ${NO_WAIT_LABEL}` : text;
+  if (item.update !== "allow" || item.tellOnly === true || program.updatable?.ok !== false) {
+    return label;
+  }
   // 낱말로 글을 찾을 때는 제 열쇠만 봅니다. 이 화면이 모르는 낱말(constructor 같은 것도)은 대신하는 글입니다.
   const why = program.updatable.why;
   const reason =
@@ -479,7 +472,7 @@ export function programRows(
       (i) => i.kind === "program" && i.device === device.name && i.name === program.name,
     );
     const command = finding?.suggestion ?? null;
-    // 손대지 않음인 항목은 system-ops의 명령이 거절하므로 그 명령은 안내하지 않습니다. 다른 안내(brew upgrade 같은 것)는 둡니다.
+    // 잠근(never) 항목은 system-ops의 명령이 거절하므로 그 명령은 안내하지 않습니다. 다른 안내(brew upgrade 같은 것)는 둡니다.
     const refused = item?.update === "never" && command?.startsWith("system-ops ") === true;
     const suggestion = refused ? null : command;
     const lastUpdate = lastUpdateLine(section, program.name, now);
@@ -506,7 +499,7 @@ export function programRows(
         logIsPast(section.updateLog),
       // 표가 안내 줄을 그리는 때(suggestion이 있을 때)만 앞 글을 고릅니다.
       guidePlace: suggestion ? guidePlace(suggestion, device.name) : null,
-      // 그 장비의 항목의 의견이 올려도 됨이고, 줄이 올릴 수 있고, 뒤처짐이나 지원 종료 결과가 있을 때입니다.
+      // 그 장비의 항목이 올려도 됨이고, 줄이 올릴 수 있고, 뒤처짐이나 지원 종료 결과가 있을 때입니다.
       update:
         item?.update === "allow" && program.updatable?.ok === true && finding !== undefined
           ? { device: device.name }
@@ -595,7 +588,7 @@ export const UPDATES_UNREAD_MESSAGE = "이번 점검에서 기록을 읽지 못�
 // 기록의 길 낱말마다 보일 글입니다. 이 화면이 모르는 낱말은 "—"입니다.
 export const UPDATE_ROUTE_LABEL: Record<UpdateRoute, string> = {
   direct: "직접",
-  allowed: "의견대로",
+  allowed: "올려도 됨",
   screen: "화면",
   unknown: "—",
 };

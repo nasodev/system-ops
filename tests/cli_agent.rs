@@ -275,8 +275,8 @@ fn a_binary_started_through_a_link_uses_the_resolved_path() {
     let (e, exe) = (TestEnv::new(), exe());
     let link = e.path("demo-link");
     std::os::unix::fs::symlink(assert_cmd::cargo::cargo_bin("system-ops"), &link).unwrap();
-    // 링크로 띄워도 지침 글의 system-ops 명령은 풀어 쓴 경로로 시작한다(처리 봇의 글에는 ssh의 꼴이 하나 더 있다)
-    for (role, all) in [("watch", 3), ("work", 4)] {
+    // 링크로 띄워도 지침 글의 system-ops 명령은 풀어 쓴 경로로 시작한다(처리 봇의 글에는 ssh와 Claude 설치의 꼴이 하나씩 더 있다)
+    for (role, all, own) in [("watch", 3, 3), ("work", 4, 2)] {
         let mut through_link = Command::new(&link);
         e.hermetic_env(&mut through_link);
         through_link.args(["agent", "prompt", "--role", role]);
@@ -288,7 +288,7 @@ fn a_binary_started_through_a_link_uses_the_resolved_path() {
                 .iter()
                 .filter(|command| command.starts_with(&format!("{exe} ")))
                 .count(),
-            3,
+            own,
             "{ticked:?}"
         );
     }
@@ -885,6 +885,13 @@ fn a_no_wait_program_is_handed_over_fresh_and_says_so() {
         out.contains(r#""to":"1.3.0","why":"settled","waitHours":0,"early":true"#),
         "{out}"
     );
+    // 내주는 줄에는 method가 없고, 저장된 줄에는 남는다
+    assert!(
+        out.contains(r#""install":"npm-global","daemon":false"#) && !out.contains("method"),
+        "{out}"
+    );
+    let saved = std::fs::read_to_string(e.data().join("agent-orders.json")).unwrap();
+    assert!(saved.contains(r#""method":"run""#), "{saved}");
     std::fs::write(&config, off).unwrap();
     assert_eq!(
         triple(agent(&e, &order)),

@@ -18,8 +18,10 @@ pub mod orders;
 pub mod prompt;
 pub mod quiet;
 pub mod rows;
+pub mod runs;
 pub mod state;
 pub mod told;
+pub mod unattended;
 pub mod wake;
 
 use std::io::{Read, Write};
@@ -94,22 +96,31 @@ pub fn run(cmd: AgentCmd) -> i32 {
     match done {
         Ok(code) => code,
         Err(text) => {
-            // 표준 오류의 한 줄은 훅이 이미 썼습니다. 패닉의 글은 기록에만 남깁니다(쓰지 못하면 넘어갑니다).
-            // HOME이 없으면 데이터 폴더를 정하다 다시 패닉하므로 그것도 받아 내어 종료 코드를 지킵니다.
-            // quiet::caught는 시험의 패닉 스위치를 다시 당기므로 쓰지 않습니다.
             if is_wake {
-                let _ = std::panic::catch_unwind(|| {
-                    log::append(
-                        &crate::paths::data_dir(),
-                        log::WAKE_LOG,
-                        chrono::Utc::now(),
-                        &text,
-                    )
-                });
+                keep_panic(log::WAKE_LOG, &text);
             }
             on_panic
         }
     }
+}
+
+// 사람 없이 도는 점검(check --unattended)을 돌리고 종료 코드를 돌려줍니다. 패닉이면 표준 오류는 패닉 훅이 쓴 한 줄뿐이고,
+// 글은 unattended.log에 남기며, 종료 코드는 1입니다.
+pub fn check_alone() -> i32 {
+    quiet::install();
+    quiet::caught(unattended::run).unwrap_or_else(|text| {
+        keep_panic(unattended::LOG, &text);
+        1
+    })
+}
+
+// 표준 오류의 한 줄은 훅이 이미 썼습니다. 패닉의 글은 그 기록에만 남깁니다(쓰지 못하면 넘어갑니다).
+// HOME이 없으면 데이터 폴더를 정하다 다시 패닉하므로 그것도 받아 내어 종료 코드를 지킵니다.
+// quiet::caught는 시험의 패닉 스위치를 다시 당기므로 쓰지 않습니다.
+fn keep_panic(file: &str, text: &str) {
+    let _ = std::panic::catch_unwind(|| {
+        log::append(&crate::paths::data_dir(), file, chrono::Utc::now(), text)
+    });
 }
 
 // 진짜 폴더로 봇 폴더의 설정을 쓰고 두 줄을 찍습니다. 종료 코드: 0 썼거나 이미 같음, 1 거절이나 쓰지 못함, 2 역할이 없음.

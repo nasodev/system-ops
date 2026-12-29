@@ -1,4 +1,4 @@
-// 복사본을 받아 오는 한 바퀴(`project sync`와 `agent wake`의 3번)입니다. 지우는 판단(쓸기, git 오류 두 번, 등록을 고칠 때)이 여기 있습니다.
+// 복사본을 받아 오는 한 바퀴(`project sync`와, `agent wake`와 `check --unattended`의 맞추기)입니다. 지우는 판단(쓸기, git 오류 두 번, 등록을 고칠 때)이 여기 있습니다.
 // 바깥의 PATH와 프록시 변수는 여기서 읽지 않고 값(Run.outer)으로 받습니다.
 // 사용자가 돌리는 길(`human`)만 설정 파일, 데이터 폴더, 홈의 자리를 paths로 찾고, 그 함수들이 HOME, SYSTEM_OPS_CONFIG_DIR, SYSTEM_OPS_DATA_DIR을 읽습니다.
 // 복사본, 지울 것을 옮겨 두는 폴더, 임시 HOME, 상태 파일을 고치는 일은 모두 점검 잠금을 쥔 `locked` 안에서 합니다.
@@ -24,7 +24,7 @@ use crate::update::line::shown_name;
 
 // 사용자가 돌린 한 번 전체의 몫입니다(8.4).
 pub const HUMAN_TOTAL: Duration = Duration::from_secs(900);
-// agent wake 안의 몫입니다(8.5). 프로젝트 하나의 명령을 모두 합친 것과, 한 바퀴 전체의 것입니다.
+// 사람 없는 실행(agent wake, check --unattended) 안의 몫입니다(8.5). 프로젝트 하나의 명령을 모두 합친 것과, 한 바퀴 전체의 것입니다.
 pub const WAKE_PROJECT: Duration = Duration::from_secs(60);
 pub const WAKE_TOTAL: Duration = Duration::from_secs(120);
 pub const FOREIGN_TEXT: &str = "이 데이터 폴더의 복사본은 다른 설정의 것입니다. 그 설정으로 돌리거나, 버리려면 copy-status.json 과 copies 폴더를 지웁니다";
@@ -61,7 +61,7 @@ impl Rules {
         }
     }
 
-    // agent wake의 3번의 규칙입니다(8.5). 처음 받기, 새로 만들기, 남은 것 치우기는 하지 않습니다.
+    // agent wake와 check --unattended의 맞추기의 규칙입니다(8.5). 처음 받기, 새로 만들기, 남은 것 치우기는 하지 않습니다.
     pub fn wake() -> Rules {
         Rules {
             remake: false,
@@ -444,7 +444,7 @@ pub fn exit_code(end: &Result<Done, Stop>) -> i32 {
     }
 }
 
-// agent wake가 깨움 기록(agent-wake.log)에 적을, 맞추지 않은 까닭의 한 줄입니다(결정 30).
+// 사람 없는 실행이 자기 기록(agent-wake.log, unattended.log)에 적을, 맞추지 않은 까닭의 한 줄입니다(결정 30).
 // 설정의 오류 글은 싣지 않고, 다른 설정의 것이면 사람에게 하는 안내를 뺀 첫 문장만 싣습니다.
 pub fn wake_stop_line(stop: &Stop) -> String {
     let why = match stop {
@@ -455,7 +455,7 @@ pub fn wake_stop_line(stop: &Stop) -> String {
             .unwrap_or(FOREIGN_TEXT)
             .to_string(),
         Stop::Config(_) => "설정을 읽지 못함".to_string(),
-        // 이름을 주지 않는 agent wake에서는 나오지 않습니다.
+        // 이름을 주지 않는 사람 없는 실행에서는 나오지 않습니다.
         Stop::NotCopy(names) => {
             format!("{}: 복사본을 두는 프로젝트가 아닙니다", names.join(", "))
         }

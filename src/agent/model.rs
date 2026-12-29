@@ -98,7 +98,7 @@ impl Name {
 
 // opinion::shown이 남기는 보이지 않는 글자 가운데 앞 글자에 붙어 값 하나를 실을 수 있는 것입니다: 변형 고르개
 // (U+FE00~U+FE0F, U+E0100~U+E01EF, U+180B~U+180D, U+180F)와 이음 글자 U+034F. 목록의 이름에서만 풀어 적습니다.
-// opinion::shown 쪽에 넣으면 의견을 켜는 걸음이 그림 글자 뒤의 U+FE0F가 든 이름까지 거절하게 됩니다.
+// opinion::shown 쪽에 넣으면 올려도 됨을 켜는 걸음이 그림 글자 뒤의 U+FE0F가 든 이름까지 거절하게 됩니다.
 fn selector(c: char) -> bool {
     matches!(
         c,

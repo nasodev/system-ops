@@ -29,7 +29,7 @@ pub enum Told {
 pub struct Unsaved;
 
 // 새 버전 알림이 알리는 버전입니다. 다른 종류의 알림이나 버전을 읽지 못한 알림이면 None입니다.
-// 봇이 깔지 않는 항목의 것도 적습니다(뒤에 봇에게 맡겨도 이미 알린 버전으로 깨어나지 않게).
+// 봇이 깔지 않는 항목의 것도 적습니다(뒤에 봇이 올리게 바꿔도 이미 알린 버전으로 깨어나지 않게).
 fn told_version(notice: &Notice) -> Option<Ver> {
     (notice.kind == Kind::Newer && !notice.latest.as_str().is_empty())
         .then(|| notice.latest.clone())

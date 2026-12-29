@@ -34,7 +34,7 @@ const TONE_CLASS: Record<UpdateNote["tone"], string> = {
   error: ERROR_CLASS,
 };
 
-// 의견 줄 끝의 `올리기` 단추와 그 확인 창입니다. showsUpdateButton이 거짓이면 그리지 않습니다.
+// 업데이트 방식의 첫 줄 끝의 `올리기` 단추와 그 확인 창입니다. showsUpdateButton이 거짓이면 그리지 않습니다.
 export function UpdateButton({
   row,
   dimmed,
@@ -120,7 +120,7 @@ export function UpdateButton({
   );
 }
 
-// 의견 줄 아래의 한 줄입니다. 그 줄이 도는 중이면 진행 줄, 남은 결과·오류 글이 있으면 그 글, 없으면 그리지 않습니다.
+// 업데이트 방식의 첫 줄 아래의 한 줄입니다. 그 줄이 도는 중이면 진행 줄, 남은 결과·오류 글이 있으면 그 글, 없으면 그리지 않습니다.
 // 단추의 조건과 상관없이 그립니다(조건이 사라져도 도는 줄과 결과는 남습니다). 열쇠는 표의 장비 이름으로 짓습니다.
 export function UpdateLine({
   row,

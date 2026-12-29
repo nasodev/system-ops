@@ -147,7 +147,7 @@ const DONE_LINE = "2.1.97 → 2.1.98 올림 · 표와 업데이트 기록은 지
 const RUNNING_LINE =
   "올리는 중입니다. 몇 분 걸릴 수 있습니다. 이 탭을 닫아도 올리기는 계속 돕니다.";
 
-// 이 장비 demo-mac(회사 개발 PC)의 claude가 뒤처졌고 의견이 올려도 됨인 화면입니다. 방금 점검해 자동 점검은 돌지 않습니다.
+// 이 장비 demo-mac(회사 개발 PC)의 claude가 뒤처졌고 올려도 됨인 화면입니다. 방금 점검해 자동 점검은 돌지 않습니다.
 // demo-mini는 탭을 옮겨 보려고 둔 다른 장비입니다. update는 POST /api/update의 답이고, sent는 받은 몸을 쌓습니다.
 function updateReplies(update: FakeReply = { body: DONE }, sent: unknown[] = []): FakeHandler {
   return (method, path, body) => {

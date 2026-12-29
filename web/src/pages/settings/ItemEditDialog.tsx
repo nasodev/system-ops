@@ -32,7 +32,7 @@ import { useSubmit } from "./useSubmit";
 // 등록한 항목을 고치는 대화상자입니다. 그 종류가 고칠 수 있는 칸만 보입니다.
 // (프로그램: 명령·읽는 곳, 도구: 구분·폴더·원격 이름, 그 밖: 구분) 종류와 이름은 고치지 않습니다. (지우고 다시 등록합니다)
 // 장비도 고치지 않고 글로만 보입니다. (다른 장비로 옮기려면 지우고 다시 등록합니다)
-// 프로그램의 의견도 글로만 보이고 보내지 않습니다. (의견은 터미널에서만 바꾸므로, 그 명령을 복사 단추와 함께 둡니다)
+// 프로그램의 업데이트 방식도 글로만 보이고 보내지 않습니다. (업데이트 방식은 터미널에서만 바꾸므로, 그 명령을 복사 단추와 함께 둡니다)
 // 양식 값은 열릴 때의 값으로 한 번만 정합니다. (이 대화상자는 열릴 때마다 새로 그려집니다)
 export function ItemEditDialog({
   item,
@@ -50,7 +50,7 @@ export function ItemEditDialog({
   reportError: (e: unknown) => void;
   // 보내기를 시작하는 그때 부릅니다. 값 검사에 걸리거나 바뀐 것이 없어 보내지 않으면 부르지 않습니다.
   onSaving: () => void;
-  // 저장한 답의 돌린 수(올려도 됨이 꺼진 의견의 수)를 넘깁니다.
+  // 저장한 답의 돌린 수(꺼진 올려도 됨의 수)를 넘깁니다.
   onSaved: (count: number | undefined) => void;
   onClose: () => void;
 }) {
@@ -129,10 +129,10 @@ export function ItemEditDialog({
                 name="source"
               />
             </Field>
-            {item.update && (
+            {item.updateText && (
               <div className="flex flex-col gap-1 text-[13px]">
                 <div className="font-medium">
-                  의견 <span>{opinionLabel(item)}</span>
+                  업데이트 방식 <span>{opinionLabel(item)}</span>
                 </div>
                 <p className="text-[13px] text-muted-foreground">{OPINION_TEXT}</p>
                 {item.opinionCommand && <CopyCommand text={item.opinionCommand} />}

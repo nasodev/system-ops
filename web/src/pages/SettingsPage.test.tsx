@@ -298,10 +298,10 @@ describe("SettingsPage", () => {
     expect(screen.queryByText(/떠 있는 것을 등록하는 길은 둘입니다/)).not.toBeInTheDocument();
   });
 
-  it("돌아간 의견의 줄은 삭제 확인이 열려도 취소해도 남고, 지우는 요청을 보낼 때 사라진다", async () => {
+  it("꺼진 수의 줄은 삭제 확인이 열려도 취소해도 남고, 지우는 요청을 보낼 때 사라진다", async () => {
     const user = userEvent.setup();
     const free = deviceView({ name: "demo-free", kind: "server", scope: "company" });
-    const line = /^올려도 됨이던 의견 2개가 꺼졌습니다\./;
+    const line = /^올려도 됨 2개가 꺼졌습니다\./;
     const path = "/api/devices/demo-free";
     const hold = holdReply(
       (method, p) => {

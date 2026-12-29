@@ -115,7 +115,7 @@ impl DeviceEntry {
     }
 }
 
-// 종류 서버·구분 회사인 장비, 곧 회사 서버입니다. 의견을 켜는 걸음과 올리기의 거절이 같은 선을 보도록 여기 한 곳에만 적습니다.
+// 종류 서버·구분 회사인 장비, 곧 회사 서버입니다. 올려도 됨을 켜는 걸음과 올리기의 거절이 같은 선을 보도록 여기 한 곳에만 적습니다.
 // 두 칸의 사본만 지닌 쪽(opinion::Named)도 이것을 부릅니다.
 pub fn company_server(kind: DeviceKind, scope: Scope) -> bool {
     kind == DeviceKind::Server && scope == Scope::Company
@@ -152,8 +152,9 @@ impl SuggestConfig {
 
 // 설정 파일의 모양 번호입니다. 저장할 때 파일의 첫 줄(config_version)로 적습니다.
 // 파일의 모양이 바뀌어, 그 전의 system-ops가 읽고 저장하면 모르는 칸이 사라지게 될 때 올립니다.
-// 다만 장비 항목의 의견 키(update)는 사라져도 알리기만으로 돌아가 안전하므로 번호를 올리지 않습니다.
-// 그 키의 값 "never"(손대지 않음)는 이 값을 모르는 실행 파일이 설정 검사에서 거절하므로 조용히 사라지지 않습니다.
+// 다만 장비 항목의 업데이트 방식 키(update)는 "allow"가 사라져도 올려도 됨이 꺼질 뿐이라 번호를 올리지 않습니다.
+// 그 키의 값 "never"(잠금)는 이 값을 모르는 실행 파일이 설정 검사에서 거절하므로 조용히 사라지지 않습니다.
+// "auto"도 "never"처럼 옛 실행 파일이 읽지 못합니다. 말없이 다르게 읽히지 않게 일부러 그렇게 둡니다.
 // 장비 항목의 no_wait(기다리지 않음)도 사라지면 72시간을 기다리는 쪽으로 돌아가 안전하므로 번호를 올리지 않습니다.
 // 프로젝트의 auto_fix와 handoff, [defaults], [[handoffs]]도 사라지면 auto_fix는 pr로, handoff는 넘기지 않음으로 돌아가 안전하므로 번호를 올리지 않습니다. pr 말고 다른 값을 처음 더하는 단계에서 올립니다.
 // 프로젝트의 key도 사라지면 다음 받아 오기가 no-key로 끝나 받아 오지 않는 쪽이라 안전하므로 번호를 올리지 않습니다.
@@ -550,7 +551,7 @@ pub enum ConfigError {
     RelativeItemPath(String),
     #[error("프로그램 \"{name}\"의 source: {problem}")]
     BadItemSource { name: String, problem: &'static str },
-    #[error("프로그램 \"{name}\"의 update: allow, notify, never만 쓸 수 있습니다")]
+    #[error("프로그램 \"{name}\"의 update: auto, allow, notify, never만 쓸 수 있습니다")]
     BadItemUpdate { name: String },
     #[error("수용 목록의 id 가 비어 있습니다")]
     EmptyAcceptedId,
@@ -807,7 +808,7 @@ impl Config {
         self.devices.iter().find(|d| d.name == name)
     }
 
-    // 그 장비를 바로 다룰지 ssh로 다룰지를 정하는 함수는 이것 하나입니다. 읽는 길과 의견(켜는 걸음이 찍는 값, 저절로 알리기만으로 돌아가는 규칙의 바탕)이 함께 씁니다.
+    // 그 장비를 바로 다룰지 ssh로 다룰지를 정하는 함수는 이것 하나입니다. 읽는 길과 올려도 됨(켜는 걸음이 찍는 값, 저절로 꺼지는 규칙의 바탕)이 함께 씁니다.
     // 이 장비는 적힌 별칭이 있어도 This입니다. 다른 장비는 적힌 별칭이 있으면 Ssh, 없으면 NoAlias입니다.
     pub fn way_to<'a>(&self, device: &'a DeviceEntry) -> Way<'a> {
         if self.this_device.as_deref() == Some(device.name.as_str()) {
@@ -1128,7 +1129,7 @@ impl Config {
     // 적힌 장비(device)는 등록한 장비여야 합니다. 같은 장비(`item_device`)의 같은 종류 안에서 같은 이름은 겹치면 안 됩니다.
     // 장비가 정해지지 않은 항목끼리 겹치면 장비 이름 없이 알립니다(DuplicateItem). 도구에는 절대 경로나 `~/…`인 path가 있어야 하고,
     // 프로그램의 source는 정해진 모양이어야 합니다. (이름의 글자 규칙은 새로 등록할 때만 봅니다)
-    // 프로그램의 update(의견)는 "allow"와 "never"만 적을 수 있습니다. (읽을 때 "notify"는 이미 없는 것으로 바꿨습니다)
+    // 프로그램의 update(업데이트 방식)는 "allow", "never", "auto"만 적을 수 있습니다. (읽을 때 "notify"는 이미 없는 것으로 바꿨습니다)
     // 등록한 다른 장비에 있는 프로그램이 아닌 항목도 거절하지 않습니다. 이 장비 표시를 옮기면 그런 항목이 생기기 때문입니다.
     // 프로그램의 명령(command)은 보지 않습니다. 명령 규칙에 어긋난 명령 하나로 설정 전체를 거절하지 않게 하기 위해서입니다.
     fn validate_items(&self) -> Result<(), ConfigError> {
@@ -1180,7 +1181,7 @@ impl Config {
                     if item
                         .update
                         .as_deref()
-                        .is_some_and(|update| !matches!(update, "allow" | "never"))
+                        .is_some_and(|update| !matches!(update, "allow" | "never" | "auto"))
                     {
                         return Err(ConfigError::BadItemUpdate {
                             name: item.name.clone(),
@@ -1410,7 +1411,7 @@ mod tests {
             ]
         );
         assert_eq!(cfg.items[2].source.as_deref(), Some("endoflife:nodejs"));
-        // 의견이 올려도 됨인 프로그램 항목은 demo-cli 하나이고, 나머지 프로그램 항목은 알리기만입니다.
+        // 올려도 됨인 프로그램 항목은 demo-cli 하나이고, 나머지 프로그램 항목은 아닙니다.
         assert_eq!(cfg.items[1].opinion(), Opinion::Allow);
         for (at, item) in cfg.items.iter().enumerate() {
             if at != 1 && item.kind == ItemKind::Program {
@@ -3262,8 +3263,48 @@ source = "npm:demo-cli"
         let err = cfg.validate().unwrap_err();
         assert_eq!(
             err.to_string(),
-            "프로그램 \"demo-cli\"의 update: allow, notify, never만 쓸 수 있습니다"
+            "프로그램 \"demo-cli\"의 update: auto, allow, notify, never만 쓸 수 있습니다"
         );
+    }
+
+    #[test]
+    fn auto_is_kept_only_on_programs_and_reads_as_notify() {
+        let text = format!(
+            "{}\n[[items]]\nkind = \"skill\"\nname = \"demo-skill\"\nupdate = \"auto\"\n",
+            ALLOW_PROGRAM.replace("allow", "auto")
+        );
+        let cfg = load_str(&text);
+        cfg.validate().unwrap();
+        assert_eq!(
+            (cfg.items[0].update.as_deref(), cfg.items[0].opinion()),
+            (Some("auto"), Opinion::Notify)
+        );
+        assert_eq!(cfg.items[1].update, None);
+        let saved = save_to_string(&cfg);
+        assert_eq!(saved.matches("update = \"auto\"").count(), 1, "{saved}");
+        assert_eq!(load_str(&saved).items, cfg.items);
+    }
+
+    // 옛 값은 런타임 항목에서도 읽고 저장하는 것만으로 바뀌지 않는다.
+    #[test]
+    fn saving_does_not_write_auto_by_itself() {
+        let node = "[[items]]\nkind = \"program\"\nname = \"node\"\n";
+        for (line, want) in [
+            ("", None),
+            ("update = \"notify\"\n", None),
+            ("update = \"allow\"\n", Some("allow")),
+            ("update = \"never\"\n", Some("never")),
+        ] {
+            let cfg = load_str(&format!("{node}{line}"));
+            cfg.validate().unwrap();
+            let saved = save_to_string(&cfg);
+            assert!(!saved.contains("\"auto\""), "{saved}");
+            assert_eq!(
+                load_str(&saved).items[0].update.as_deref(),
+                want,
+                "{line:?}"
+            );
+        }
     }
 
     #[test]
@@ -3278,7 +3319,7 @@ source = "npm:demo-cli"
             (cfg.items[0].update.as_deref(), cfg.items[0].opinion()),
             (Some("never"), Opinion::Never)
         );
-        // 프로그램이 아닌 종류에는 의견이 없다.
+        // 프로그램이 아닌 종류에는 업데이트 방식이 없다.
         assert_eq!(
             (cfg.items[1].update.as_deref(), cfg.items[1].opinion()),
             (None, Opinion::Notify)
@@ -3314,7 +3355,7 @@ source = "npm:demo-cli"
         assert_eq!(saved.matches("no_wait = true").count(), 1, "{saved}");
         let off = load_str(&NO_WAIT_PROGRAM.replace("true", "false"));
         assert!(!off.items[0].skips_wait() && !save_to_string(&off).contains("no_wait"));
-        // 의견이 무엇이든 그대로 둔다
+        // 업데이트 방식이 무엇이든 그대로 둔다
         let held = load_str(&format!("{NO_WAIT_PROGRAM}update = \"never\"\n"));
         assert!(held.items[0].skips_wait());
     }

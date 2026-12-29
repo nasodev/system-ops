@@ -509,6 +509,22 @@ mod tests {
             ..said()
         };
         check(held, "봇이 까는 항목이 아닙니다");
+        // 업데이트 방식을 적지 않은 런타임도 같다(위의 demo-tool이 런타임 꼴이 된 설정)
+        let runtime = || {
+            let mut loaded = loaded(false);
+            loaded.cfg.items[1].command = Some("python3".into());
+            Ok(loaded)
+        };
+        let odd = Said {
+            to: "demo".into(),
+            ..said()
+        };
+        for said in [said(), odd] {
+            assert_eq!(
+                run_with(dir.path(), &said, &runtime),
+                refused("봇이 까는 항목이 아닙니다")
+            );
+        }
         // 5. 버전의 꼴
         let long = "1".repeat(33);
         for bad in [

@@ -2,11 +2,12 @@
 # 가짜 개인 서버(Ubuntu 24.04 + sshd 컨테이너)로 다른 장비 읽기를 끝까지 확인합니다.
 #   맥 실행 파일의 check → 컨테이너를 ssh로 다른 장비로 읽음(.bashrc의 PATH, perl 감춤, 멈춤, 호스트 키, ssh 죽임, docker가 없는 서버의 떠 있는 것, 가짜 docker와 저장소를 둔 서버의 떠 있는 것, 회사 서버와 ssh 별칭이 같은 개인 서버에는 떠 있는 것을 묻지 않음)
 #   맥 실행 파일의 update → 컨테이너의 가짜 Claude 설치 프로그램을 올림(dry-run, 3일, 기록과 잠금, 실패, 잠금에 막힘, 회사 서버, 다음 점검의 기록과 실패 결과, 취약점 조회(osv)가 닫힌 포트라 실패한 것이 두 보고서에 보임. 나온 날은 맥 쪽의 가짜 조회 fake-dates.pl)
-#   맥 실행 파일의 ui → 화면 서버의 POST /api/update(알리기만은 접속 없이 거절, 올려도 됨은 올림, 기록의 길 s, 다음 점검의 길 screen)
-#   맥 실행 파일의 agent → 이 장비를 이 맥에 묶고 깨움(0) → 목록(--json. 취약점 조회 실패의 알림도) → 올리기(--allowed) → 알렸음 → 다시 깨움(10). 릴리스 실행 파일에 시험이 쓰는 환경 변수 이름이 없음. 끝에서는 봇 둘의 길: 목록(ssh 별칭이 없음) → 넘기기(order) → 받기(orders) → 버전을 적은 올리기(--to) → 받을 것 없음(10), 조회 봇의 훅(guard)의 허용과 거절, 봇이 한 일(did)이 다음 점검의 보고서에 보임(29단계)
+#   맥 실행 파일의 ui → 화면 서버의 POST /api/update(올려도 됨이 아니면 접속 없이 올리지 않음, 올려도 됨은 올림, 기록의 길 s, 다음 점검의 길 screen)
+#   맥 실행 파일의 agent → 이 장비를 이 맥에 묶고 깨움(0) → 목록(--json. 취약점 조회 실패의 알림도) → 올리기(--allowed) → 알렸음 → 다시 깨움(10). 릴리스 실행 파일에 시험이 쓰는 환경 변수 이름이 없음. 끝에서는 봇 둘의 길: 목록(ssh 별칭이 없음) → 넘기기(order) → 받기(orders) → 사용자가 치는 버전을 적은 올리기(--to)가 넘긴 것을 닫음 → 받을 것 없음(10), 조회 봇의 훅(guard)의 허용과 거절, 봇이 한 일(did)이 다음 점검의 보고서에 보임(29단계)
 #   맥 실행 파일의 project sync → 컨테이너의 맨몸 저장소를 그 프로젝트만 읽는 임시 열쇠와 임시 홈의 known_hosts 로 받아 와 깨끗한 복사본으로 점검(받아 옴 → 원격에 커밋을 더해 다시 받아 옴 → 바뀐 것 없음 → 열쇠를 빼면 받아 오지 못함과 project.sync-failed)
 #   맥 실행 파일의 설정 폴더에 지어낸 GitHub 토큰 파일을 둠 → github_api 가 가짜 조회(api.github.com 이 아닌 주소)라 토큰을 싣지 않고 물음(요청은 받음, Authorization 머리 없음, 데이터 폴더와 남긴 출력에 토큰 없음)
 #   맥 실행 파일의 update → 3일 대기의 보안 예외: 취약점 조회(osv)가 닫혀 있어도 올리고 줄의 꼬리로 알림(13·14·17·18·21단계), 가짜 조회가 악성이라고 답한 버전은 깔리지 않음(26단계), 조회 주소가 기본값이 아니면 급한 취약점이 있어도 예외가 열리지 않고 깔린 버전은 묻지도 않음(27단계), 자기 조각이 있는 npm 전역 꾸러미도 그때는 평소대로 올리고 조각의 문서를 묻지 않음(28단계)
+#   맥 실행 파일의 item·check·agent → 업데이트 방식과 사람 없이 도는 점검(30단계): --update notify 는 거절, 업데이트 방식을 적지 않은 런타임 이름의 항목은 목록에서 안내만(why runtime)이고 넘기기가 거절되며 --update auto 를 적으면 봇이 까는 항목이 됨, check --unattended 의 결과를 바로 뒤의 agent wake 가 가짜 서버에 들어가지 않고 한 번 쓰고 그다음 agent wake 는 스스로 점검함. schedule 의 명령은 부르지 않음(진짜 launchd 에 닿음)
 # 사용법: scripts/e2e-fake-server.sh   (인자를 받지 않습니다)
 #
 # 안전 규칙: 진짜 서버·~/.ssh·진짜 설정/데이터 폴더를 건드리지 않습니다.
@@ -613,7 +614,7 @@ cp "$tmp/ssh-admin.conf" "$tmp/ssh-update.conf"
 sed 's/^Host sysops-e2e$/Host sysops-e2e-corp/' "$tmp/ssh-admin.conf" >> "$tmp/ssh-update.conf"
 [ "$(grep -cx 'Host sysops-e2e-corp' "$tmp/ssh-update.conf" || true)" = 1 ] || fail "올리기 걸음들의 ssh 설정에 별칭 sysops-e2e-corp 의 블록이 하나가 아닙니다: $(cat "$tmp/ssh-update.conf")"
 
-# 맥의 system-ops를 올리기 걸음들의 ssh 설정으로 한 번 돌립니다(인자는 그대로 넘김). 13~17단계와 19단계의 update, 21단계의 device·item·agent·update 명령, 22~24단계의 identity·project 명령, 26~28단계의 update, 29단계의 agent·update 명령이 이것으로 돕니다(받아 오는 ssh 는 이 ssh 설정을 읽지 않습니다).
+# 맥의 system-ops를 올리기 걸음들의 ssh 설정으로 한 번 돌립니다(인자는 그대로 넘김). 13~17단계와 19단계의 update, 21단계의 device·item·agent·update 명령, 22~24단계의 identity·project 명령, 26~28단계의 update, 29단계의 agent·update 명령, 30단계의 item·check·agent 명령이 이것으로 돕니다(받아 오는 ssh 는 이 ssh 설정을 읽지 않습니다).
 # 표준 입력은 그대로 물려줍니다. 줄 것이 있으면 <<< 로만 줍니다(파이프 뒤에 두면 서브셸에서 돌아 up_rc 가 사라집니다).
 # 출력은 $tmp/up.out·.err에 남기고 들여 보이며, 종료 코드는 up_rc에 둡니다. 모두 이어 붙인 것은 $tmp/up.all 입니다(25단계가 봅니다).
 mac_update() {
@@ -649,8 +650,8 @@ corp_login() {
   login_count="$(logins)"
 }
 
-# 의견: demo-server의 claude를 올려도 됨으로 켭니다. 표준 입력이 터미널이 아니라 --yes로 저장합니다.
-env -i "${mac_env[@]}" "$mac_bin" item edit program claude --device demo-server --update allow --yes > "$tmp/allow.out" 2> "$tmp/allow.err" || fail "의견을 올려도 됨으로 켜지 못했습니다: $(cat "$tmp/allow.out" "$tmp/allow.err")"
+# 업데이트 방식: demo-server의 claude를 올려도 됨으로 켭니다. 표준 입력이 터미널이 아니라 --yes로 저장합니다.
+env -i "${mac_env[@]}" "$mac_bin" item edit program claude --device demo-server --update allow --yes > "$tmp/allow.out" 2> "$tmp/allow.err" || fail "올려도 됨으로 켜지 못했습니다: $(cat "$tmp/allow.out" "$tmp/allow.err")"
 
 # ---------- 13. dry-run ----------
 step "13. dry-run은 아무것도 바꾸지 않음"
@@ -676,7 +677,7 @@ lines="$(wc -l < "$tmp/updates.log" | tr -d ' ')"
 [ "$lines" = 2 ] || fail "updates.log 가 두 줄이 아닙니다 (${lines}줄): $(cat "$tmp/updates.log")"
 [ "$(sed -n 1p "$tmp/updates.log" | cut -c 1-5)" = 'u1 s ' ] || fail "updates.log 의 첫 줄이 시작 줄(u1 s)이 아닙니다: $(cat "$tmp/updates.log")"
 [ "$(sed -n 2p "$tmp/updates.log" | cut -c 1-5)" = 'u1 e ' ] || fail "updates.log 의 둘째 줄이 끝 줄(u1 e)이 아닙니다: $(cat "$tmp/updates.log")"
-[ "$(awk 'NR == 1 { print $5 }' "$tmp/updates.log")" = a ] || fail "시작 줄의 길이 a(의견대로)가 아닙니다: $(cat "$tmp/updates.log")"
+[ "$(awk 'NR == 1 { print $5 }' "$tmp/updates.log")" = a ] || fail "시작 줄의 길이 a(올려도 됨)가 아닙니다: $(cat "$tmp/updates.log")"
 [ "$(awk 'NR == 2 { print $5 }' "$tmp/updates.log")" = 0 ] || fail "끝 줄의 종료 코드가 0 이 아닙니다: $(cat "$tmp/updates.log")"
 # 올리는 글이 장비에 남기는 것은 상태 폴더의 lock 과 updates.log 둘뿐입니다.
 names="$(admin 'ls -A "$HOME/.local/state/system-ops"')" || fail "가짜 서버의 상태 폴더를 나열하지 못했습니다"
@@ -776,7 +777,7 @@ if grep -qF 'program.update-failed' <<< "$compact"; then fail "다시 올린 뒤
 ok "다시 올린 뒤의 점검에서 실패 결과가 사라짐"
 
 # ---------- 18. 화면 서버의 올리기 길 ----------
-step "18. 화면 서버의 올리기 길: 알리기만은 접속 없이 거절, 올려도 됨은 올리고 기록의 길이 화면"
+step "18. 화면 서버의 올리기 길: 올려도 됨이 아니면 접속 없이 올리지 않음, 올려도 됨은 올리고 기록의 길이 화면"
 # 화면 서버는 위의 도우미 환경과 올리기 걸음들의 ssh 설정으로만, 빈 포트(--port 0)에 브라우저를 열지 않고 띄웁니다. SYSTEM_OPS_OFFLINE 은 주지 않습니다.
 # 표준 출력과 표준 오류는 임시 파일로만 받고 찍지 않습니다. 토큰은 머리글 파일에만 적고 셸 변수와 요청 도구의 인자에 두지 않습니다.
 # 실패 글에 출력을 붙일 때는 ui_shown 이 #token= 뒤를 가립니다.
@@ -805,20 +806,20 @@ ui_port="$(sed -n 's|^화면 주소: http://127\.0\.0\.1:\([0-9][0-9]*\)/#token=
 sed -n 's|^화면 주소: http://127\.0\.0\.1:[0-9][0-9]*/#token=\([0-9a-f]\{64\}\)$|X-System-Ops-Token: \1|p' "$tmp/ui.out" > "$tmp/ui.header"
 [ "$(wc -l < "$tmp/ui.header" | tr -d ' ')" = 1 ] || fail "화면 주소 줄에서 토큰을 꺼내지 못했습니다: $(ui_shown)"
 
-# 1) 의견이 알리기만이면 접속하지 않고 200 의 올리지 않음입니다. 키 로그인 줄은 19단계와 같은 꼴로 요청의 앞뒤에서 셉니다.
-env -i "${mac_env[@]}" "$mac_bin" item edit program claude --device demo-server --update notify > "$tmp/notify.out" 2> "$tmp/notify.err" || fail "의견을 알리기만으로 끄지 못했습니다: $(cat "$tmp/notify.out" "$tmp/notify.err")"
+# 1) 올려도 됨이 아니면 접속하지 않고 200 의 올리지 않음입니다. 키 로그인 줄은 19단계와 같은 꼴로 요청의 앞뒤에서 셉니다.
+env -i "${mac_env[@]}" "$mac_bin" item edit program claude --device demo-server --update auto > "$tmp/notify.out" 2> "$tmp/notify.err" || fail "올려도 됨을 --update auto 로 끄지 못했습니다: $(cat "$tmp/notify.out" "$tmp/notify.err")"
 corp_login
 before="$login_count"
 ui_post "$ui_body"
 corp_login
 after="$login_count"
-[ "$ui_code" = 200 ] || fail "알리기만인 항목의 요청이 200 이 아니라 $ui_code 입니다: $ui_text"
-[ "$ui_text" = '{"branch":"skipped","text":"올리지 않음 (의견이 알리기만)"}' ] || fail "알리기만인 항목의 답이 올리지 않음 (의견이 알리기만)이 아닙니다: $ui_text"
-[ "$after" -eq "$((before + 1))" ] || fail "알리기만인 항목을 화면 서버로 보냈는데 가짜 서버의 키 로그인 줄이 내 접속 하나보다 더 늘었습니다 ($before → $after)"
-ok "화면 서버의 POST /api/update: 의견이 알리기만이면 200 skipped, 올리지 않음 (의견이 알리기만), 키 로그인 줄은 내 접속 하나만 늘어남 ($before → $after)"
+[ "$ui_code" = 200 ] || fail "올려도 됨이 아닌 항목의 요청이 200 이 아니라 $ui_code 입니다: $ui_text"
+[ "$ui_text" = '{"branch":"skipped","text":"올리지 않음 (올려도 됨이 아님)"}' ] || fail "올려도 됨이 아닌 항목의 답이 올리지 않음 (올려도 됨이 아님)이 아닙니다: $ui_text"
+[ "$after" -eq "$((before + 1))" ] || fail "올려도 됨이 아닌 항목을 화면 서버로 보냈는데 가짜 서버의 키 로그인 줄이 내 접속 하나보다 더 늘었습니다 ($before → $after)"
+ok "화면 서버의 POST /api/update: 올려도 됨이 아니면 200 skipped, 올리지 않음 (올려도 됨이 아님), 키 로그인 줄은 내 접속 하나만 늘어남 ($before → $after)"
 
-# 2) 의견을 다시 올려도 됨으로 켜면 같은 요청이 그 프로그램을 올립니다.
-env -i "${mac_env[@]}" "$mac_bin" item edit program claude --device demo-server --update allow --yes > "$tmp/allow.out" 2> "$tmp/allow.err" || fail "의견을 다시 올려도 됨으로 켜지 못했습니다: $(cat "$tmp/allow.out" "$tmp/allow.err")"
+# 2) 다시 올려도 됨으로 켜면 같은 요청이 그 프로그램을 올립니다.
+env -i "${mac_env[@]}" "$mac_bin" item edit program claude --device demo-server --update allow --yes > "$tmp/allow.out" 2> "$tmp/allow.err" || fail "다시 올려도 됨으로 켜지 못했습니다: $(cat "$tmp/allow.out" "$tmp/allow.err")"
 installs_before="$(admin 'grep -cx "install 2.1.98" "$HOME/fq-claude.args"' || true)"
 log_before="$(admin 'wc -l < "$HOME/.local/state/system-ops/updates.log"' | tr -d ' ')" || fail "가짜 서버의 updates.log 를 세지 못했습니다"
 ui_post "$ui_body"
@@ -827,7 +828,7 @@ grep -Eq '^ *\{' "$tmp/ui.body" || fail "올린 답의 몸이 공백과 JSON 값
 [ "$ui_text" = '{"branch":"done","text":"2.1.97 → 2.1.98 올림 ('"$unverified"')"}' ] || fail "올려도 됨인 항목의 답이 꼬리(악성 여부 미확인)가 붙은 2.1.97 → 2.1.98 올림이 아닙니다: $ui_text"
 installs_after="$(admin 'grep -cx "install 2.1.98" "$HOME/fq-claude.args"' || true)"
 [ "$installs_after" -eq "$((installs_before + 1))" ] || fail "화면의 올리기 뒤 가짜 Claude 가 받은 install 2.1.98 이 한 번 늘지 않았습니다 ($installs_before → $installs_after)"
-ok "화면 서버의 POST /api/update: 의견이 올려도 됨이면 200 done, 2.1.97 → 2.1.98 올림(꼬리: 악성 여부는 확인하지 못함), 가짜 Claude 가 install 2.1.98 을 한 번 더 받음"
+ok "화면 서버의 POST /api/update: 올려도 됨이면 200 done, 2.1.97 → 2.1.98 올림(꼬리: 악성 여부는 확인하지 못함), 가짜 Claude 가 install 2.1.98 을 한 번 더 받음"
 
 # 화면 서버를 Ctrl-C 한 번(INT)으로 끝냅니다. 도는 올리기가 없으니 곧바로 0 으로 끝나야 합니다.
 kill -INT "$ui_pid" || fail "화면 서버가 이미 끝나 있습니다: $(ui_shown)"
@@ -924,9 +925,9 @@ mode="$(stat -f %Lp "$bound" 2> /dev/null || stat -c %a "$bound")"
 [ "$mode" = 600 ] || fail "this-device.bound 의 권한이 600 이 아닙니다 ($mode)"
 [ "$(grep -c '' "$bound")" = 1 ] && grep -Eqx 'machine [0-9a-f]{64}' "$bound" || fail "this-device.bound 가 machine <16진 64자> 한 줄이 아닙니다"
 ok "device add --this가 표시를 이 기계에 묶음"
-# 묶을 때 올려도 됨이 모두 알리기만으로 돌아가므로 그 뒤에 다시 켭니다.
+# 묶을 때 올려도 됨이 모두 꺼지므로 그 뒤에 다시 켭니다.
 mac_update item edit program claude --device demo-server --update allow --yes
-[ "$up_rc" -eq 0 ] || fail "묶은 뒤 의견을 다시 올려도 됨으로 켜지 못했습니다"
+[ "$up_rc" -eq 0 ] || fail "묶은 뒤 다시 올려도 됨으로 켜지 못했습니다"
 
 # 상태 파일(agent.json)이 없으니 첫 깨움은 주간 요약입니다. 올려도 됨인 demo-server 의 claude 는 5일 된 2.1.98 이 올릴 것입니다.
 mac_update agent wake
@@ -1122,7 +1123,7 @@ left_nowhere "$github_token" "GitHub 토큰의 글자가 남았습니다"
 ok "데이터 폴더와 남긴 출력에 GitHub 토큰의 글자가 없음"
 
 # ---------- 26·27단계의 준비 (확인 없음) ----------
-# 여기부터 설정의 osv 도 가짜 조회입니다. 앞의 걸음들은 osv 가 닫힌 포트인 것에 기대므로(14·21단계의 조회 실패, 올린 줄의 꼬리) 두 걸음과 28·29단계를 끝에 둡니다. kev 는 닫힌 채입니다.
+# 여기부터 설정의 osv 도 가짜 조회입니다. 앞의 걸음들은 osv 가 닫힌 포트인 것에 기대므로(14·21단계의 조회 실패, 올린 줄의 꼬리) 두 걸음과 28·29·30단계를 끝에 둡니다. kev 는 닫힌 채입니다.
 # 번호와 권고는 모두 지어낸 것입니다. 상세의 칸은 src/lookup/osv.rs 시험의 demo_detail 이 짓는 꼴입니다.
 sed "s|^osv = .*|osv = \"http://127.0.0.1:$dates_port\"|" "$mac/config/config.toml" > "$tmp/config.toml.new"
 mv "$tmp/config.toml.new" "$mac/config/config.toml"
@@ -1255,7 +1256,7 @@ if grep -qxF 'authorization yes' "$tmp/dates/requests.log"; then fail "가짜 �
 ok "npm 문서를 묻는 요청에도 Authorization 머리가 없음"
 
 # ---------- 29. 봇 둘 ----------
-step "29. 조회 봇이 넘긴 것만 처리 봇이 받아 깔고, 봇이 한 일이 다음 점검까지 이어진다"
+step "29. 조회 봇이 넘긴 것만 받는 쪽에 나가고 사용자가 친 올리기가 그것을 닫으며, 봇이 한 일이 다음 점검까지 이어진다"
 # 28단계가 남긴 자리입니다: demo-tool 은 3.1.1 이고 고친 버전 3.1.2 는 하루 된 버전, claude 는 2.1.98 이고 고친 버전 2.1.99 도 하루 된 버전입니다. kev 는 닫힌 채입니다.
 # (가) 목록. 깨움의 코드는 앞 단계들의 알림에 달려 있어 0·10·11 을 가리지 않고, 돌지 못함(1)만 아니면 됩니다. 28단계가 더한 demo-tool 은 이 깨움의 점검이 처음 읽습니다.
 # 목록은 만든 지 한 시간이 지나면 넘길 수 없으므로 (가)와 (나) 사이에 오래 걸리는 것을 두지 않습니다.
@@ -1277,14 +1278,14 @@ if grep -qF '"ssh":' "$tmp/up.out"; then fail "agent list --json 에 ssh 칸이 
 if grep -qF 'sysops-e2e' "$tmp/up.out"; then fail "agent list --json 에 ssh 별칭이 있습니다: $(cat "$tmp/up.out")"; fi
 ok "봇의 목록: demo-tool 의 사실(깔린 3.1.1, 하루 된 3.1.2, 악성 아님, 악용 여부는 모름)이 실리고 ssh 별칭이 없음, 깨움이 묻는 요청에도 Authorization 머리가 없음"
 
-# (나) 넘기기 → 받기 → 버전을 적은 올리기 → 받을 것 없음. 3일이 안 된 2.1.99 라 옵션 없는 올리기로는 깔리지 않던 버전입니다(15·27단계).
+# (나) 넘기기 → 받기 → 사용자가 치는 버전을 적은 올리기 → 받을 것 없음. 처리 봇은 이 올리기를 부르지 않고 자기 명령으로 깝니다((라)가 그 길입니다). 여기서는 사용자가 친 올리기도 넘긴 것을 닫는지 봅니다. 3일이 안 된 2.1.99 라 옵션 없는 올리기로는 깔리지 않던 버전입니다(15·27단계).
 mac_update agent order program claude --device demo-server --to 2.1.99 --why urgent
 [ "$up_rc" -eq 0 ] || fail "agent order 가 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.err")"
 [ "$(cat "$tmp/up.out")" = '넘겼습니다' ] || fail "agent order 의 표준 출력이 넘겼습니다 한 줄이 아닙니다: $(cat "$tmp/up.out")"
 mac_update agent orders --json
 [ "$up_rc" -eq 0 ] || fail "넘긴 것이 있는데 agent orders --json 이 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.err")"
-# 줄 전체를 견줍니다. 처리 봇에게 건너가는 칸은 이것뿐이고, 넘긴 것도 이 하나뿐이어야 합니다.
-handed='\{"schema":1,"orders":\[\{"device":"demo-server","item":"claude","deviceKind":"server","reach":"ssh","ssh":"sysops-e2e","install":"claude-native","method":"run","daemon":false,"version":"2\.1\.98","to":"2\.1\.99","why":"urgent","early":true,"at":"[0-9TZ:-]*"\}\],"cut":0\}'
+# 줄 전체를 견줍니다. 처리 봇에게 건너가는 칸은 이것뿐이고(method 칸은 없습니다), 넘긴 것도 이 하나뿐이어야 합니다.
+handed='\{"schema":1,"orders":\[\{"device":"demo-server","item":"claude","deviceKind":"server","reach":"ssh","ssh":"sysops-e2e","install":"claude-native","daemon":false,"version":"2\.1\.98","to":"2\.1\.99","why":"urgent","early":true,"at":"[0-9TZ:-]*"\}\],"cut":0\}'
 [ "$(grep -c '' "$tmp/up.out")" = 1 ] && grep -Eqx "$handed" "$tmp/up.out" || fail "agent orders --json 이 넘긴 claude 2.1.98 → 2.1.99 하나만 실은 한 줄이 아닙니다: $(cat "$tmp/up.out")"
 mac_update update program claude --device demo-server --to 2.1.99
 [ "$up_rc" -eq 0 ] || fail "버전을 적은 올리기가 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.err")"
@@ -1296,7 +1297,7 @@ mac_update agent orders
 [ "$up_rc" -eq 10 ] || fail "넘긴 것을 깐 뒤의 agent orders 가 10 이 아니라 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.out" "$tmp/up.err")"
 [ "$(cat "$tmp/up.out")" = '넘긴 것이 없습니다' ] || fail "agent orders 의 표준 출력이 넘긴 것이 없습니다 한 줄이 아닙니다: $(cat "$tmp/up.out")"
 grep -Eq '"device":"demo-server","name":"claude","to":"2\.1\.99",[^{}]*"end":"ok"' "$mac/data/agent-orders.json" || fail "agent-orders.json 의 claude 2.1.99 줄에 끝(end ok)이 적히지 않았습니다: $(cat "$mac/data/agent-orders.json" 2>&1 || true)"
-ok "넘긴 것을 받아 깔고 닫힘: 넘겼습니다 → 받은 줄 하나(claude 2.1.98 → 2.1.99, 급함) → 3일이 안 된 2.1.99 를 올림(install 은 한 번) → 넘긴 것이 없습니다(10), 넘긴 것의 끝은 ok"
+ok "넘긴 것이 받는 쪽에 나가고 사용자가 친 올리기가 닫음: 넘겼습니다 → 받은 줄 하나(method 칸 없음, claude 2.1.98 → 2.1.99, 급함) → 3일이 안 된 2.1.99 를 올림(install 은 한 번) → 넘긴 것이 없습니다(10), 넘긴 것의 끝은 ok"
 
 # (다) 조회 봇의 훅. 훅은 링크를 푼 실행 파일의 경로와 견주므로, 지침 글이 찍는 풀어 쓴 경로를 씁니다.
 mac_update agent prompt --role watch
@@ -1326,5 +1327,111 @@ section_read_ok
 grep -Eq '"name":"demo-tool","status":"[a-z-]+","problem":null,"version":"3\.1\.2"' <<< "$compact" || fail "다음 점검이 demo-tool 3.1.2 를 읽지 못했습니다: $compact"
 grep -Eq '"botLog":\[\{"at":"[^"]+","name":"demo-tool","from":"3\.1\.1","to":"3\.1\.2","result":"ok","mark":"confirmed"\}\]' <<< "$compact" || fail "다음 점검의 보고서에 봇이 한 일(demo-tool 3.1.1 → 3.1.2, ok, confirmed) 하나가 없습니다: $compact"
 ok "봇이 한 일: agent did 로 적은 demo-tool 3.1.1 → 3.1.2 가 다음 점검의 보고서(botLog)에 실리고, 읽은 버전과 맞아 confirmed"
+
+# ---------- 30. 업데이트 방식과 사람 없이 도는 점검 ----------
+step "30. 업데이트 방식의 낱말, 적지 않은 런타임, 사람 없이 도는 점검의 결과를 한 번 쓰는 깨움"
+# schedule 의 명령(on, run, status, off)은 이 스크립트에서 부르지 않습니다. 릴리스 실행 파일이라 진짜 launchd 와 홈의 Library 에 닿습니다. 그 명령은 지어낸 launchd 를 쓰는 시험이 봅니다.
+# 29단계가 남긴 자리입니다: demo-server 의 claude 는 올려도 됨이고 demo-tool 은 3.1.2 입니다. 가짜 npm 문서의 최신은 하루 된 3.1.2 입니다.
+
+# (가) --update notify 는 더 받지 않습니다. 정해진 글(src/cli.rs 의 NOTIFY_GONE)로 거절하고 설정 파일을 바꾸지 않습니다.
+notify_gone='--update notify는 더 받지 않습니다. 봇이 올리게 하려면 --update auto, 알리기만 하려면 --update never를 쓰세요'
+cp "$mac/config/config.toml" "$tmp/config.before"
+mac_update item edit program claude --device demo-server --update notify
+[ "$up_rc" -eq 1 ] || fail "--update notify 가 1 이 아니라 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.out" "$tmp/up.err")"
+[ "$(cat "$tmp/up.err")" = "오류: $notify_gone" ] || fail "--update notify 의 표준 오류가 정해진 글 한 줄이 아닙니다: $(cat "$tmp/up.err")"
+[ ! -s "$tmp/up.out" ] || fail "거절된 --update notify 가 표준 출력에 찍었습니다: $(cat "$tmp/up.out")"
+cmp -s "$tmp/config.before" "$mac/config/config.toml" || fail "거절된 --update notify 가 설정 파일을 바꿨습니다"
+ok "--update notify 는 거절: 종료 코드 1, 정해진 오류 글 한 줄, 표준 출력 없음, 설정 파일은 그대로"
+
+# 준비(확인 없음) 1: claude 의 올려도 됨을 --update auto 로 끕니다. 올려도 됨인 프로그램이 있으면 agent wake 의 마른 고르기가 그 장비의 버전을 ssh 로 읽어, (다)의 "새로 들어가지 않음"을 볼 수 없습니다.
+# claude 는 런타임 꼴이 아니라 칸이 지워지고 "auto"는 적히지 않습니다.
+mac_update item edit program claude --device demo-server --update auto
+[ "$up_rc" -eq 0 ] || fail "claude 의 올려도 됨을 --update auto 로 끄지 못했습니다: $(cat "$tmp/up.out" "$tmp/up.err")"
+if grep -qE '^update = "(allow|auto)"$' "$mac/config/config.toml"; then fail "런타임 꼴이 아닌 claude 에 --update auto 를 친 뒤에도 설정에 update 값이 있습니다: $(grep -n '^update = ' "$mac/config/config.toml")"; fi
+# 준비 2: 런타임 이름의 프로그램 항목 하나를 더합니다. 가짜 서버에는 런타임 꼴의 프로그램이 없어, 버전 3.1.1 만 찍는 가짜 프로그램 bun 을 ~/fq-bin 에 두고(4단계의 demo-ver 와 같은 꼴)
+# 설정의 끝에 항목을 붙입니다(28단계의 demo-tool 과 같은 꼴). 이름이 런타임 목록(src/mode.rs 의 RUNTIME_NAMES)에 있어 업데이트 방식을 적지 않으면 안내만입니다.
+# 읽는 곳은 demo-tool 과 같은 가짜 npm 문서라 더 높은 3.1.2 가 보이고, 그래서 봇의 목록에 줄이 생깁니다. 설치 방법은 알 수 없음이고 이 단계는 그 칸을 보지 않습니다.
+admin 'sh -s' << 'FAKE'
+set -eu
+printf '%s\n' '#!/bin/sh' 'echo "3.1.1"' > "$HOME/fq-bin/bun"
+chmod 755 "$HOME/fq-bin/bun"
+FAKE
+cat >> "$mac/config/config.toml" << 'MACCONF'
+
+[[items]]
+device = "demo-server"
+kind = "program"
+name = "bun"
+source = "npm:@demo/tool"
+MACCONF
+
+# (나) check --unattended 는 깨끗한 복사본을 맞추고 점검한 뒤 한 줄만 찍습니다. 그 끝은 데이터 폴더의 unattended.json 에 손으로 친 것(hand)의 줄로 남습니다.
+# 앞의 깨움 셋(21·29단계)은 이 파일 없이 돌았고 만들지도 않았어야 합니다(예약을 켜지 않은 설치는 전과 같습니다).
+runs_file="$mac/data/unattended.json"
+[ ! -e "$runs_file" ] || fail "check --unattended 를 돌리기 전인데 unattended.json 이 있습니다: $(cat "$runs_file")"
+mac_update check --unattended
+[ "$up_rc" -eq 0 ] || fail "check --unattended 가 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.err") / 기록: $(cat "$mac/data/unattended.log" 2>&1 || true)"
+[ "$(cat "$tmp/up.out")" = '점검을 마쳤습니다' ] || fail "check --unattended 의 표준 출력이 점검을 마쳤습니다 한 줄이 아닙니다: $(cat "$tmp/up.out")"
+[ ! -s "$tmp/up.err" ] || fail "잘 끝난 check --unattended 가 표준 오류에 찍었습니다: $(cat "$tmp/up.err")"
+mode="$(stat -f %Lp "$runs_file" 2> /dev/null || stat -c %a "$runs_file")"
+[ "$mode" = 600 ] || fail "unattended.json 의 권한이 600 이 아닙니다 ($mode)"
+# 줄 하나 안에서만 봅니다. 칸의 차례는 src/agent/runs.rs 의 Row 입니다.
+grep -Eq '"hand":\{[^{}]*"end":"good","offline":false,"used":false\}' <<< "$(tr -d ' \n' < "$runs_file")" || fail "unattended.json 의 손으로 친 줄이 잘 끝남(good), 오프라인 아님, 아직 쓰지 않음이 아닙니다: $(cat "$runs_file")"
+ok "check --unattended: 종료 코드 0, 점검을 마쳤습니다 한 줄, 표준 오류 없음, unattended.json(600)의 손으로 친 줄이 good 이고 아직 쓰지 않음(그 앞에는 이 파일이 없었음)"
+
+# (다) 바로 뒤의 agent wake 는 그 결과를 한 번 씁니다. 복사본을 맞추지도 점검하지도 않아 가짜 서버에 새로 들어가지 않습니다.
+# 키 로그인 줄은 19단계와 같은 꼴로 앞뒤에서 셉니다: 뒤의 수는 내 접속 하나만큼만 커야 합니다. 깨움의 코드는 알림에 달려 있어 0·10·11 을 가리지 않습니다.
+wake_log="$mac/data/agent-wake.log"
+# agent-wake.log 에서 결과를 쓴다는 줄의 수입니다. 파일이 없으면 0 입니다.
+used_lines() { cat "$wake_log" 2> /dev/null | grep -c '의 결과를 씁니다' || true; }
+[ "$(used_lines)" = 0 ] || fail "결과를 쓰기 전인데 agent-wake.log 에 결과를 쓴다는 줄이 있습니다: $(cat "$wake_log")"
+corp_login
+before="$login_count"
+mac_update agent wake
+corp_login
+after="$login_count"
+case "$up_rc" in
+  0 | 10 | 11) ;;
+  *) fail "agent wake 가 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.err")" ;;
+esac
+[ "$after" -eq "$((before + 1))" ] || fail "사람 없이 돈 점검의 결과를 써야 하는 agent wake 가 가짜 서버에 들어갔습니다 ($before → $after)"
+[ "$(used_lines)" = 1 ] || fail "agent-wake.log 에 결과를 쓴다는 줄이 꼭 한 줄이 아닙니다: $(cat "$wake_log" 2>&1 || true)"
+grep -Eq '"hand":\{[^{}]*"end":"good","offline":false,"used":true\}' <<< "$(tr -d ' \n' < "$runs_file")" || fail "agent wake 가 쓴 뒤인데 unattended.json 의 손으로 친 줄이 쓴 것(used true)이 아닙니다: $(cat "$runs_file")"
+ok "바로 뒤의 agent wake 는 그 결과를 씀: 키 로그인 줄은 내 접속 하나만 늘고($before → $after), agent-wake.log 에 결과를 쓴다는 한 줄, unattended.json 의 그 줄이 쓴 것으로 바뀜"
+
+# 그 깨움이 저장한 목록에서 bun 의 줄을 봅니다(건너뛴 실행의 목록에도 항목이 실립니다). 업데이트 방식을 적지 않은 런타임은 봇이 깔지 않고(hands notify) 까닭은 runtime 입니다.
+# 칸의 차례는 src/agent/model.rs 의 Item 입니다.
+mac_update agent list --json
+[ "$up_rc" -eq 0 ] || fail "agent list --json 이 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.err")"
+grep -qF '"device":"demo-server","item":"bun","deviceKind":"server","reach":"ssh","hands":"notify","why":"runtime",' "$tmp/up.out" || fail "agent list --json 의 bun 줄이 hands notify, why runtime 이 아닙니다: $(cat "$tmp/up.out")"
+# 넘기기는 거절되고 넘긴 것의 파일은 그대로입니다. 글은 src/agent/orders.rs 의 NOT_YOURS 입니다.
+cp "$mac/data/agent-orders.json" "$tmp/orders.before"
+mac_update agent order program bun --device demo-server --to 3.1.2 --why urgent
+[ "$up_rc" -eq 2 ] || fail "적지 않은 런타임의 agent order 가 거절(2)이 아니라 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.out" "$tmp/up.err")"
+[ "$(cat "$tmp/up.err")" = '오류: 봇이 까는 항목이 아닙니다' ] || fail "적지 않은 런타임의 agent order 의 표준 오류가 봇이 까는 항목이 아닙니다 한 줄이 아닙니다: $(cat "$tmp/up.err")"
+cmp -s "$tmp/orders.before" "$mac/data/agent-orders.json" || fail "거절된 agent order 가 넘긴 것의 파일(agent-orders.json)을 바꿨습니다"
+ok "업데이트 방식을 적지 않은 런타임 bun: 목록에서 hands notify, why runtime, agent order 는 2 와 봇이 까는 항목이 아닙니다, 넘긴 것의 파일은 그대로"
+
+# (라) --update auto 를 적으면 봇이 까는 항목이 됩니다. 런타임 꼴이라 설정에 "auto"가 적히고, 설정 전체에서 그 한 줄뿐입니다.
+mac_update item edit program bun --device demo-server --update auto
+[ "$up_rc" -eq 0 ] || fail "bun 에 --update auto 를 적지 못했습니다: $(cat "$tmp/up.out" "$tmp/up.err")"
+[ "$(grep -cxF 'update = "auto"' "$mac/config/config.toml" || true)" = 1 ] || fail "설정에 update = \"auto\" 가 꼭 한 줄이 아닙니다: $(grep -n '^update = ' "$mac/config/config.toml" || true)"
+# 다음 agent wake 는 쓸 결과가 없어(위에서 이미 썼습니다) 스스로 맞추고 점검합니다. 가짜 서버에 들어가므로 키 로그인 줄이 내 접속보다 더 늘고, 결과를 쓴다는 기록은 늘지 않습니다.
+corp_login
+before="$login_count"
+mac_update agent wake
+corp_login
+after="$login_count"
+case "$up_rc" in
+  0 | 10 | 11) ;;
+  *) fail "스스로 점검하는 agent wake 가 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.err")" ;;
+esac
+[ "$after" -gt "$((before + 1))" ] || fail "쓸 결과가 없는 agent wake 가 가짜 서버에 들어가지 않았습니다 ($before → $after). 같은 결과를 두 번 쓴 것입니다"
+[ "$(used_lines)" = 1 ] || fail "둘째 agent wake 뒤에 agent-wake.log 의 결과를 쓴다는 줄이 한 줄 그대로가 아닙니다: $(cat "$wake_log" 2>&1 || true)"
+ok "그다음 agent wake 는 스스로 점검함: 키 로그인 줄이 내 접속보다 더 늘고($before → $after), 결과를 쓴다는 기록은 한 줄 그대로"
+mac_update agent list --json
+[ "$up_rc" -eq 0 ] || fail "agent list --json 이 종료 코드 $up_rc 로 끝났습니다: $(cat "$tmp/up.err")"
+grep -qF '"device":"demo-server","item":"bun","deviceKind":"server","reach":"ssh","hands":"install","install":' "$tmp/up.out" || fail "--update auto 를 적은 bun 의 줄이 hands install(까닭 칸 없음)이 아닙니다: $(cat "$tmp/up.out")"
+ok "--update auto 를 적은 런타임 bun: 설정에 update = \"auto\" 한 줄, 스스로 점검한 깨움의 목록에서 hands install"
 
 printf '\nE2E 통과 (확인 %s개)\n' "$pass_count"

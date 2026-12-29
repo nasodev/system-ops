@@ -130,7 +130,7 @@ export function SettingsPage({
     const reload = kind === "device" ? refresh : refreshWithAllSuggestions;
     setDeleting(true);
     try {
-      // 돌아간 의견의 안내 줄과 구분을 바꿔 지운 칸의 줄은 그 구역의 다음 저장이 시작될 때 지우므로, 지우는 요청도 보내기 직전에 지웁니다.
+      // 꺼진 수의 안내 줄과 구분을 바꿔 지운 칸의 줄은 그 구역의 다음 저장이 시작될 때 지우므로, 지우는 요청도 보내기 직전에 지웁니다.
       pending.onSending();
       await apiSend("DELETE", deletePath(pending));
       setPending(null);

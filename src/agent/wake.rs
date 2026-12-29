@@ -1,5 +1,5 @@
 // agent wake: 오르카가 봇을 깨우기 전에 돌리는 먼저 확인입니다(설계 6.2). 실행 잠금 → 설정 → 표시 → 깨끗한 복사본 맞추기
-// → 점검(원격을 견주지 않음) → 시도 기록 치우기 → 항목마다의 사실 모으기와 마른 고르기 → 알림의 표 → 새 것 → 상태 파일 저장의 차례로 돌고, 종료 코드 0·10·11로 깨울지를 알립니다.
+// → 점검(원격을 견주지 않음) (이 둘은 잘 끝난 check --unattended를 처음 쓰는 실행이면 건너뜀) → 시도 기록 치우기 → 항목마다의 사실 모으기와 마른 고르기 → 알림의 표 → 새 것 → 상태 파일 저장의 차례로 돌고, 종료 코드 0·10·11로 깨울지를 알립니다.
 // 아무것도 올리지 않습니다. 고르기는 지금의 update 함수의 마른 실행 그대로이고 여기서 다시 짓지 않습니다.
 // 표준 출력과 표준 오류에는 고정된 글만 실립니다(이 파일의 글, quiet::UNEXPECTED, 수용 목록의 수를 세는 한 줄 accept::count_line). 점검의 경고, 설정의 안내, 오류 글, 맞지 않는 수용 항목의 id, 복사본을 맞춘 줄은 agent-wake.log에만 남깁니다.
 
@@ -17,11 +17,12 @@ use crate::agent::log::{self, WAKE_LOG};
 use crate::agent::model::{Handed, Kind, NoteWord, SavedList, Word};
 use crate::agent::notice::{self, Inputs, Note};
 use crate::agent::orders::{self, Look};
+use crate::agent::runs;
 use crate::agent::state::{self, Run, Was};
+use crate::agent::unattended::{Checked, NotReady, Real, Steps, Went, ready, two_steps};
 use crate::agent::{guard, list, quiet};
-use crate::check::{self, CheckError, CheckFailure, CheckOptions, CheckOutcome, run_check_with};
+use crate::check;
 use crate::config::{Config, ItemKind, Loaded, Opinion};
-use crate::devices::MarkState;
 use crate::flock::lock_within;
 use crate::net::cache::create_private_dir;
 use crate::net::token;
@@ -34,9 +35,6 @@ use crate::update::{self, line::Line};
 pub const LOCK: &str = "agent.lock";
 // 실행 잠금을 기다리는 윗값입니다.
 pub const LOCK_WAIT: Duration = Duration::from_secs(3);
-// 다른 점검이 돌고 있을 때 기다리는 윗값과, 다시 해 보는 간격입니다(다시 해 보기는 18번까지).
-pub const BUSY_WAIT: Duration = Duration::from_secs(90);
-pub const BUSY_RETRY: Duration = Duration::from_secs(5);
 // 시작한 지 이만큼 지났으면 더 묻지도 고르지도 않고 쪽지 late를 싣습니다.
 pub const LATE_AFTER: Duration = Duration::from_secs(420);
 // 저장하는 때에 시작한 지 이만큼 지났으면 "끝남"을 적지 않습니다(다음 실행이 wake-cut을 싣습니다).
@@ -50,19 +48,6 @@ pub const NOTHING_LINE: &str = "건너뜀: 할 일이 없습니다";
 
 // 상태 파일이 깨져 빈 것으로 시작할 때 기록에 남기는 글입니다.
 const BROKEN_TEXT: &str = "상태 파일(agent.json)을 읽지 못해 빈 것으로 시작합니다";
-
-// 점검의 결과입니다. 글은 기록에만 보냅니다.
-#[derive(Clone, Debug)]
-pub enum Checked {
-    Good {
-        warnings: Vec<String>,
-    },
-    Busy,
-    Failed {
-        error: String,
-        warnings: Vec<String>,
-    },
-}
 
 // 사실 모으기와 마른 고르기의 결과입니다. lines가 None이면 시간이 지나 고르지 않은 것이고, error는 줄과 함께 온 안쪽 오류의 글입니다.
 // answers는 물은 차례의 답입니다.
@@ -84,7 +69,7 @@ pub struct Parts<'a> {
     pub elapsed: &'a dyn Fn() -> Duration,
     // 겹친 점검을 다시 해 보기 전의 기다림입니다.
     pub sleep: &'a dyn Fn(Duration),
-    // 실행 잠금과 짧은 잠금 둘을 기다리는 윗값입니다.
+    // 실행 잠금과 짧은 잠금 셋(상태 파일, 시도 기록, 사람 없이 돈 점검의 기록)을 기다리는 윗값입니다.
     pub lock_wait: Duration,
     pub offline: bool,
     pub load: &'a dyn Fn() -> anyhow::Result<Loaded>,
@@ -178,42 +163,18 @@ pub fn wake(parts: &Parts) -> Woke {
         });
     }
 
-    // 1. 설정을 읽고 검사합니다. 안내와 오류 글은 기록에만 보냅니다.
-    let loaded = match (parts.load)() {
-        Ok(loaded) => {
-            for line in &loaded.cfg.notices {
-                log(line);
-            }
-            Some(loaded)
-        }
-        Err(e) => {
-            log(&format!("설정을 읽지 못했습니다: {e:#}"));
-            notes.push(note(NoteWord::Config));
+    // 1·2. 설정을 읽고 검사합니다. 이 장비 표시는 이 기계에 묶였고 등록한 장비를 가리켜야 합니다.
+    // 안내와 오류 글은 기록에만 보냅니다.
+    let loaded = match ready(parts.load, parts.log) {
+        Ok(loaded) => Some(loaded),
+        Err(why) => {
+            notes.push(note(match why {
+                NotReady::Config => NoteWord::Config,
+                NotReady::Marker => NoteWord::Marker,
+            }));
             None
         }
     };
-    // 2. 이 장비 표시가 이 기계에 묶였고 등록한 장비를 가리켜야 합니다.
-    let loaded = match loaded {
-        Some(loaded)
-            if !loaded.marker_unreadable
-                && loaded.mark == MarkState::Bound
-                && loaded.cfg.this_device().is_some() =>
-        {
-            Some(loaded)
-        }
-        Some(_) => {
-            notes.push(note(NoteWord::Marker));
-            None
-        }
-        None => None,
-    };
-    // 3. 깨끗한 복사본 맞추기(8.5). 설정과 표시가 맞고, 끊긴 실행을 잇는 길이 아니고, 오프라인이 아닐 때만 합니다.
-    // 부품이 돌려준 줄은 깨움 기록에만 적습니다. 받아 오지 못해도 쪽지를 싣지 않고 아래의 흐름은 그대로입니다.
-    if loaded.is_some() && !cut && !parts.offline {
-        for line in (parts.sync)() {
-            log(&line);
-        }
-    }
 
     let mut facts = RunFacts {
         good_check: false,
@@ -231,36 +192,29 @@ pub fn wake(parts: &Parts) -> Woke {
         Some(loaded) => {
             let cfg = &loaded.cfg;
             let mut plan_lines: Option<Vec<Line>> = None;
-            // 지난번이 끊겼으면 4~6을 하지 않고 지난 보고서로 목록을 만듭니다.
+            // 지난번이 끊겼으면 3~6을 하지 않고 지난 보고서로 목록을 만듭니다.
             if !cut {
-                // 4. 점검. 다른 점검이 돌고 있으면 5초마다 다시 해 보되 18번(90초)까지입니다.
-                // 기다림은 sleep을 부른 횟수로 셉니다(흐른 시간은 보지 않습니다).
-                let retries = BUSY_WAIT.as_secs() / BUSY_RETRY.as_secs();
-                let mut checked = (parts.check)();
-                let mut tried = 0;
-                while matches!(checked, Checked::Busy) && tried < retries {
-                    (parts.sleep)(BUSY_RETRY);
-                    tried += 1;
-                    checked = (parts.check)();
-                }
-                match checked {
-                    Checked::Good { warnings } => {
-                        for warning in &warnings {
-                            log(warning);
+                // 3·4. 깨끗한 복사본 맞추기(8.5, 오프라인이면 하지 않음)와 점검. 줄과 경고와 오류 글은 깨움 기록에만 적습니다.
+                // 복사본을 받아 오지 못해도 쪽지를 싣지 않고 아래의 흐름은 그대로입니다.
+                // 잘 끝난 check --unattended를 처음 쓰는 실행이면(보고서와 봇의 기록이 그 뒤로 바뀌지 않았을 때만) 둘 다 하지 않고,
+                // 그 점검이 끝난 때를 잘 끝난 점검의 때로 남깁니다.
+                if let Some(ended) = take_run(parts, cfg, now()) {
+                    facts.good_check = true;
+                    good_at = Some(ended);
+                } else {
+                    match two_steps(&Steps {
+                        offline: parts.offline,
+                        sleep: parts.sleep,
+                        sync: parts.sync,
+                        check: parts.check,
+                        log: parts.log,
+                    }) {
+                        Went::Good => {
+                            facts.good_check = true;
+                            good_at = Some(now());
                         }
-                        facts.good_check = true;
-                        good_at = Some(now());
-                    }
-                    Checked::Busy => {
-                        log("다른 점검이 돌고 있어 이번 점검을 하지 못했습니다");
-                        notes.push(note(NoteWord::Busy));
-                    }
-                    Checked::Failed { error, warnings } => {
-                        for warning in &warnings {
-                            log(warning);
-                        }
-                        log(&format!("점검이 실패했습니다: {error}"));
-                        notes.push(note(NoteWord::Check));
+                        Went::Busy => notes.push(note(NoteWord::Busy)),
+                        Went::Failed => notes.push(note(NoteWord::Check)),
                     }
                 }
             }
@@ -439,12 +393,67 @@ pub fn wake(parts: &Parts) -> Woke {
     woke
 }
 
+// 사람 없이 돈 점검의 결과를 이번에 쓰면 그 점검이 끝난 때입니다. None이면 스스로 맞추고 점검합니다.
+// 쓸 것이 없으면 기록에 아무것도 적지 않습니다. 오프라인이면 보지 않습니다.
+// 쓸 만한 줄이 있어도 보고서나 봇의 기록이 그 점검이 끝난 뒤에 바뀌었거나 읽히지 않으면, 줄은 그대로 두고 그렇다고 기록에 적습니다.
+fn take_run(parts: &Parts, cfg: &Config, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    if parts.offline {
+        return None;
+    }
+    let unchanged = |ended: DateTime<Utc>| {
+        let same = reports_unchanged_since(parts, cfg, ended) && bot_idle_since(parts, ended);
+        if !same {
+            let stamp = (parts.stamp)(ended);
+            (parts.log)(&format!(
+                "사람 없이 돈 점검({stamp}에 끝남) 뒤에 보고서나 봇의 기록이 바뀌었거나 읽히지 않아 스스로 점검합니다"
+            ));
+        }
+        same
+    };
+    match runs::take(parts.data_dir, now, parts.lock_wait, &unchanged) {
+        Ok(Some(ended)) => {
+            let stamp = (parts.stamp)(ended);
+            (parts.log)(&format!(
+                "사람 없이 돈 점검({stamp}에 끝남)의 결과를 씁니다"
+            ));
+            Some(ended)
+        }
+        Ok(None) => None,
+        Err(e) => {
+            (parts.log)(&format!(
+                "사람 없이 돈 점검을 쓴 것으로 적지 못해 스스로 점검합니다: {e:#}"
+            ));
+            None
+        }
+    }
+}
+
+// 읽힌 보고서가 하나는 있고, 그 가운데 ended보다 뒤에 바뀐 것이 없는지입니다. 두 때를 초까지로 잘라 견줍니다.
+fn reports_unchanged_since(parts: &Parts, cfg: &Config, ended: DateTime<Utc>) -> bool {
+    let (personal, local) = notice::read_reports(parts.data_dir, parts.config_file, cfg);
+    let last = [personal, local]
+        .iter()
+        .flatten()
+        .map(|report| state::secs(report.generated_at))
+        .max();
+    last.is_some_and(|last| last <= state::secs(ended))
+}
+
+// 봇의 기록에 ended보다 뒤의 줄이 없는지입니다(결과는 가리지 않음). 깔기는 보고서를 다시 쓰지 않아 보고서의 때로는 가려지지 않습니다.
+// 두 때를 초까지로 잘라 견줍니다. 파일이 없으면 참이고, 있는데 읽지 못하면 거짓입니다.
+fn bot_idle_since(parts: &Parts, ended: DateTime<Utc>) -> bool {
+    did::read(parts.data_dir).is_ok_and(|all| {
+        all.iter()
+            .all(|did| state::secs(did.at) <= state::secs(ended))
+    })
+}
+
 // 쪽지 하나입니다. since는 지난 목록의 같은 낱말의 것이거나 지금입니다.
 fn note(word: NoteWord) -> Note {
     Note { word, since: None }
 }
 
-// 의견이 올려도 됨인 프로그램 항목이 하나라도 있는지입니다.
+// 올려도 됨인 프로그램 항목이 하나라도 있는지입니다.
 fn has_allowed_program(cfg: &Config) -> bool {
     cfg.items
         .iter()
@@ -606,81 +615,17 @@ fn decide(list: &SavedList, stamp: &dyn Fn(DateTime<Utc>) -> String) -> Woke {
     }
 }
 
-// 점검이 돌려준 것을 Checked로 바꿉니다. 다른 점검이 돌고 있었으면(CheckError::Busy) Busy, 그 밖의 오류는 Failed입니다.
-fn checked_of(result: Result<CheckOutcome, CheckFailure>) -> Checked {
-    match result {
-        Ok(outcome) => Checked::Good {
-            warnings: outcome.warnings,
-        },
-        Err(failure) => match failure.error.downcast_ref::<CheckError>() {
-            Some(CheckError::Busy) => Checked::Busy,
-            _ => Checked::Failed {
-                error: format!("{:#}", failure.error),
-                warnings: failure.warnings,
-            },
-        },
-    }
-}
-
 // 진짜 부품을 지어 wake를 부르고, out은 표준 출력에 err는 표준 오류에 한 줄씩 씁니다.
 pub fn run() -> i32 {
     let clock = Instant::now();
+    // 1~4의 진짜 부품은 check --unattended와 같은 것입니다.
+    let real = Real::new();
     let (home, cfg_path, data_dir) = (
-        crate::paths::home_dir(),
-        crate::paths::config_file(),
-        crate::paths::data_dir(),
+        real.home.clone(),
+        real.cfg_path.clone(),
+        real.data_dir.clone(),
     );
-    let offline = update::offline_from(false, |key| std::env::var_os(key));
-    let load = || Config::load_telling(&cfg_path);
-    // 3번의 진짜 부품: 사람 없는 실행의 규칙으로 한 바퀴 돌고 말한 줄을 모읍니다. 멈춘 까닭도 줄 하나로 더합니다.
-    let outer = crate::copy::env::outer(|name| std::env::var_os(name));
-    let sync_copies = || {
-        let (lines, origin) = (std::cell::RefCell::new(Vec::new()), Instant::now());
-        let ended = crate::copy::sync::sync(
-            &crate::copy::sync::Run {
-                data_dir: &data_dir,
-                config_file: &cfg_path,
-                home: &home,
-                load: &load,
-                now: &Utc::now,
-                clock: &|| origin.elapsed(),
-                grace: crate::copy::run::GRACE,
-                outer: &outer,
-                resolve: &crate::copy::address::parse,
-                say: &|line: &str| lines.borrow_mut().push(line.to_string()),
-            },
-            &[],
-            &crate::copy::sync::Rules::wake(),
-        );
-        if let Err(stop) = &ended {
-            lines
-                .borrow_mut()
-                .push(crate::copy::sync::wake_stop_line(stop));
-        }
-        lines.into_inner()
-    };
-    // 점검은 check 명령과 같게 부르되, 조회 시한 180초와 원격을 견주지 않는 옵션입니다.
-    let run_check = || {
-        let options = CheckOptions {
-            offline,
-            claude_config_env: std::env::var_os("CLAUDE_CONFIG_DIR"),
-            ..CheckOptions::unattended()
-        }
-        .with_reach_env(std::env::var_os);
-        let load = || {
-            let cfg = Config::load(&cfg_path)?;
-            cfg.validate()?;
-            Ok(cfg)
-        };
-        checked_of(run_check_with(
-            load,
-            &cfg_path,
-            &data_dir,
-            &home,
-            &options,
-            Utc::now(),
-        ))
-    };
+    let load = || real.load();
     // 사실 모으기와 고르기는 마른 실행 하나입니다. 장비에 올리는 글은 보내지 않습니다.
     let edge = check::edge_from_env(&home, std::env::var_os);
     let token_file = token::beside(&cfg_path);
@@ -721,15 +666,15 @@ pub fn run() -> i32 {
         elapsed: &elapsed,
         sleep: &sleep,
         lock_wait: LOCK_WAIT,
-        offline,
+        offline: real.offline,
         load: &load,
-        check: &run_check,
+        check: &|| real.check(),
         plan: &plan,
         private: &private,
         stamp: &stamp,
         day: &day,
         log: &write_log,
-        sync: &sync_copies,
+        sync: &|| real.sync(),
     });
     if let Some(out) = &woke.out {
         let _ = writeln!(std::io::stdout(), "{out}");
@@ -748,6 +693,7 @@ mod tests {
     use crate::agent::list;
     use crate::agent::model::{Kind, Notice, SavedList, Ver};
     use crate::agent::orders::{Order, Why};
+    use crate::agent::runs::{By, End, Row};
     use crate::agent::state::{self, Read, Run, State, ToldEntry};
     use crate::collect::device::{ProgramStatus, ProgramVersion};
     use crate::config::{Config, Loaded};
@@ -1855,9 +1801,9 @@ mod tests {
     fn the_real_parts_ask_for_the_unattended_check_and_the_dry_run_plan() {
         let own = |text: &str| text.split("mod tests {").next().unwrap().to_string();
         let wake = own(include_str!("wake.rs"));
+        assert!(own(include_str!("unattended.rs")).contains("CheckOptions::unattended()"));
         assert!(
-            wake.contains("CheckOptions::unattended()")
-                && wake.contains("Request::allowed(None, false, true)")
+            wake.contains("Request::allowed(None, false, true)")
                 && wake.contains("gather_and_finish(asks, &|| clock.elapsed() >= LATE_AFTER)")
                 // 사설 무늬는 점검과 같은 것(설정의 무늬와 홈의 .npmrc)이다. 설정의 무늬만 넘기면 사설 꾸러미의 이름이 바깥으로 나간다.
                 && wake.contains("|cfg: &Config| check::private_patterns(cfg, &home)")
@@ -1887,10 +1833,15 @@ mod tests {
 
     #[test]
     fn the_real_parts_build_the_wake_rules() {
-        let own = include_str!("wake.rs").split("mod tests {").next().unwrap();
+        let own = |text: &'static str| text.split("mod tests {").next().unwrap();
+        let (wake, unattended) = (
+            own(include_str!("wake.rs")),
+            own(include_str!("unattended.rs")),
+        );
         assert!(
-            own.contains(concat!("Rules::", "wake()"))
-                && !own.contains(concat!("Rules::", "human"))
+            unattended.contains(concat!("Rules::", "wake()"))
+                && !wake.contains(concat!("Rules::", "human"))
+                && !unattended.contains(concat!("Rules::", "human"))
         ); // 사람이 돌릴 때의 규칙을 짓지 않는다
         for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/agent")).unwrap() {
             let entry = entry.unwrap();
@@ -1929,43 +1880,6 @@ mod tests {
                 vec!["check", "check", "check", "plan"],
                 Vec::<String>::new()
             )
-        );
-    }
-
-    #[test]
-    fn what_the_check_returned_becomes_good_busy_or_failed() {
-        let empty = |file: ReportFile| Report {
-            schema_version: SCHEMA_VERSION,
-            file,
-            generated_at: now(),
-            projects: vec![],
-            devices: vec![],
-            findings: vec![],
-            plugins: vec![],
-            lookups: vec![],
-        };
-        let good = checked_of(Ok(CheckOutcome {
-            personal: empty(ReportFile::Personal),
-            local: empty(ReportFile::Local),
-            warnings: vec!["demo-warning".into()],
-        }));
-        assert!(
-            matches!(&good, Checked::Good { warnings } if warnings == &["demo-warning"]),
-            "{good:?}"
-        );
-        let busy = checked_of(Err(CheckFailure {
-            error: CheckError::Busy.into(),
-            warnings: vec!["demo-warning".into()],
-        }));
-        assert!(matches!(busy, Checked::Busy), "{busy:?}");
-        let failed = checked_of(Err(CheckFailure {
-            error: anyhow::anyhow!("demo-error"),
-            warnings: vec!["demo-warning".into()],
-        }));
-        assert!(
-            matches!(&failed, Checked::Failed { error, warnings }
-                if error == "demo-error" && warnings == &["demo-warning"]),
-            "{failed:?}"
         );
     }
 
@@ -2407,7 +2321,7 @@ mod tests {
         let lines = told.iter().filter(|l| l.contains("봇의 기록")).count();
         assert_eq!(lines, 1, "{told:?}");
 
-        // 의견대로의 시도가 가장 늦으면 그것이다(끝의 낱말이 없으니 끝을 모른다)
+        // `--allowed`의 시도가 가장 늦으면 그것이다(끝의 낱말이 없으니 끝을 모른다)
         f.attempt("demo-book", "demo-cli", "1.3.0");
         f.wake();
         assert_eq!(last(&f), (words("unknown", "program"), now(), true));
@@ -2493,6 +2407,7 @@ mod tests {
 
     #[test]
     fn the_time_constants_are_3_90_5_420_590() {
+        use crate::agent::unattended::{BUSY_RETRY, BUSY_WAIT};
         let s = Duration::from_secs;
         assert_eq!(
             [LOCK_WAIT, BUSY_WAIT, BUSY_RETRY, LATE_AFTER, LONG_AFTER],
@@ -3898,7 +3813,7 @@ mod tests {
             assert_eq!(notes, ["check", word]);
             f.check_with(vec![Checked::Good { warnings: vec![] }]);
 
-            // 손대지 않음이 되면 없다
+            // 잠그면 없다
             opinion(&f, "update = \"never\"\n");
             assert_eq!(f.run_at(next + second * 2, &day), nothing(), "{word}");
             assert_eq!(f.notes(), Vec::<String>::new());
@@ -4202,5 +4117,366 @@ mod tests {
         // 답에도 더 높은 버전이 없으면 없다
         let f = Fake::cli_only("");
         assert_eq!(f.run_row(21, latest(), &[]), nothing());
+    }
+
+    // 여기부터 사람 없이 돈 점검(check --unattended)의 결과를 쓰는 실행입니다.
+
+    // 그만큼 전에 잘 끝난 줄입니다. 시작은 그 2분 전입니다.
+    fn ran(ago: chrono::Duration) -> Row {
+        let ended = now() - ago;
+        Row {
+            started: ended - chrono::Duration::minutes(2),
+            ended: Some(ended),
+            end: Some(End::Good),
+            offline: false,
+            used: false,
+        }
+    }
+
+    // 쓸 만한 줄이지만 보고서나 봇의 기록 때문에 쓰지 않을 때 깨움 기록에 남는 글입니다(1시간 전에 끝난 줄).
+    const CHANGED_AFTER: &str = "사람 없이 돈 점검(12월 21일 15:00에 끝남) 뒤에 보고서나 봇의 기록이 바뀌었거나 읽히지 않아 스스로 점검합니다";
+
+    impl Fake {
+        // 줄과 그 점검이 남긴 개인 보고서입니다. 보고서의 때는 진짜 점검처럼 시작한 때입니다.
+        fn ran(&self, by: By, row: Row) {
+            self.report_at(ReportFile::Personal, row.started);
+            runs::put(&self.data(), by, row, ZERO).unwrap();
+        }
+
+        // 써 둔 보고서(없으면 빈 것)의 바뀐 때만 옮깁니다.
+        fn report_at(&self, file: ReportFile, when: DateTime<Utc>) {
+            let old = crate::report::read_report(&self.data(), file).unwrap();
+            let report = Report {
+                generated_at: when,
+                ..old.unwrap_or(Report {
+                    schema_version: SCHEMA_VERSION,
+                    file,
+                    generated_at: when,
+                    projects: vec![],
+                    devices: vec![],
+                    findings: vec![],
+                    plugins: vec![],
+                    lookups: vec![],
+                })
+            };
+            write_report(&self.data(), &report).unwrap();
+        }
+
+        fn personal_path(&self) -> PathBuf {
+            self.data().join("reports/personal.json")
+        }
+
+        fn ran_bytes(&self) -> Vec<u8> {
+            std::fs::read(self.data().join(runs::FILE)).unwrap()
+        }
+    }
+
+    #[test]
+    fn without_a_record_the_wake_syncs_and_checks_itself_and_makes_no_record() {
+        let f = Fake::new();
+        f.sync_with(&[]);
+        f.wake();
+        assert_eq!(f.calls(), ["sync", "check", "plan"]);
+        assert_eq!(f.state().last_good_check, Some(now()));
+        assert!(
+            !f.logged()
+                .iter()
+                .any(|line| line.contains("사람 없이 돈 점검"))
+        );
+        for file in [runs::FILE, runs::LOCK] {
+            assert!(!f.data().join(file).exists(), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_good_record_is_used_once_and_the_items_are_still_there() {
+        for by in [By::Schedule, By::Hand] {
+            let ended = now() - chrono::Duration::hours(1);
+            let (own, f) = (Fake::new(), Fake::new());
+            for one in [&own, &f] {
+                one.sync_with(&[]);
+                one.one_cli(true); // demo-cli 1.2.3과 그 답
+            }
+            f.ran(by, ran(chrono::Duration::hours(1)));
+            assert_eq!(f.wake(), own.wake());
+            assert_eq!(
+                (f.calls(), own.calls()),
+                (vec!["plan"], vec!["sync", "check", "plan"])
+            );
+            assert_eq!(f.list().items.len(), 1);
+            assert_eq!(
+                (f.list().items, f.list().notices),
+                (own.list().items, own.list().notices)
+            );
+            assert_eq!(f.state().last_good_check, Some(ended));
+            assert!(f.notes().is_empty());
+            // 도우미의 stamp는 +9시간입니다(now는 07:00Z)
+            assert!(f.logged().contains(
+                &"사람 없이 돈 점검(12월 21일 15:00에 끝남)의 결과를 씁니다".to_string()
+            ));
+            // 둘째 wake는 스스로 점검합니다
+            f.wake();
+            assert_eq!(f.calls(), ["plan", "sync", "check", "plan"]);
+            assert_eq!(f.state().last_good_check, Some(now()));
+        }
+    }
+
+    #[test]
+    fn a_record_that_does_not_count_is_left_as_it_was() {
+        let hour = chrono::Duration::hours(1);
+        let second = chrono::Duration::seconds(1);
+        let cases = [
+            (
+                "실패",
+                Row {
+                    end: Some(End::Failed),
+                    ..ran(hour)
+                },
+            ),
+            (
+                "이미 씀",
+                Row {
+                    used: true,
+                    ..ran(hour)
+                },
+            ),
+            ("3시간이 넘음", ran(hour * 3 + second)),
+            ("끝난 때가 앞날", ran(-second)),
+            (
+                "오프라인으로 돎",
+                Row {
+                    offline: true,
+                    ..ran(hour)
+                },
+            ),
+            (
+                "끝이 없음",
+                Row {
+                    ended: None,
+                    end: None,
+                    ..ran(hour)
+                },
+            ),
+        ];
+        for (name, row) in cases {
+            let f = Fake::new();
+            f.sync_with(&[]);
+            f.ran(By::Schedule, row);
+            let before = f.ran_bytes();
+            f.wake();
+            assert_eq!(f.calls(), ["sync", "check", "plan"], "{name}");
+            assert_eq!(f.ran_bytes(), before, "{name}");
+            assert_eq!(f.state().last_good_check, Some(now()), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_offline_wake_checks_itself_and_leaves_the_record() {
+        let f = Fake::new();
+        f.sync_with(&[]);
+        f.ran(By::Schedule, ran(chrono::Duration::hours(1)));
+        let before = f.ran_bytes();
+        f.set_offline(true);
+        f.wake();
+        assert_eq!((f.calls(), f.ran_bytes()), (vec!["check"], before));
+    }
+
+    #[test]
+    fn a_wake_after_a_cut_one_leaves_the_record_for_the_next() {
+        let f = Fake::new();
+        f.sync_with(&[]);
+        f.ran(By::Schedule, ran(chrono::Duration::hours(1)));
+        f.seed(|s| {
+            s.run = Run {
+                started: Some(now() - day()),
+                ended: None,
+            }
+        });
+        let before = f.ran_bytes();
+        f.wake();
+        assert_eq!((f.calls(), f.ran_bytes()), (vec![], before));
+        f.wake();
+        assert_eq!(f.calls(), ["plan"]);
+    }
+
+    #[test]
+    fn a_wake_that_cannot_mark_the_record_checks_itself() {
+        let f = Fake::new();
+        f.sync_with(&[]);
+        f.ran(By::Schedule, ran(chrono::Duration::hours(1)));
+        let _held = lock_within(&f.data().join(runs::LOCK), ZERO)
+            .unwrap()
+            .unwrap();
+        f.wake();
+        assert_eq!(f.calls(), ["sync", "check", "plan"]);
+        assert_eq!(f.state().last_good_check, Some(now()));
+        assert!(f.logged().iter().any(|line| {
+            line.starts_with("사람 없이 돈 점검을 쓴 것으로 적지 못해 스스로 점검합니다: ")
+        }));
+    }
+
+    #[test]
+    fn the_record_is_marked_before_the_list_is_saved() {
+        let f = Fake::new();
+        f.ran(By::Schedule, ran(chrono::Duration::hours(1)));
+        f.hold_on_plan(); // 고르기 뒤로 목록을 저장하지 못합니다
+        f.wake();
+        assert!(runs::read(&f.data()).schedule.unwrap().used);
+    }
+
+    #[test]
+    fn a_wrong_config_or_marker_leaves_the_record() {
+        let cases: [Prepare; 2] = [|f| f.write_config("demo = ["), |f| f.remove_marker()];
+        for prepare in cases {
+            let f = Fake::new();
+            f.ran(By::Schedule, ran(chrono::Duration::hours(1)));
+            prepare(&f);
+            let before = f.ran_bytes();
+            f.wake();
+            assert_eq!((f.calls(), f.ran_bytes()), (vec![], before));
+        }
+    }
+
+    // 쓸 만한 줄을 두고 한 번 깨웠을 때, 줄을 쓰지 않고 스스로 점검했는지 봅니다.
+    fn assert_checked_itself(f: &Fake, name: &str) {
+        let before = f.ran_bytes();
+        f.wake();
+        assert_eq!(f.calls(), ["sync", "check", "plan"], "{name}");
+        assert_eq!(f.ran_bytes(), before, "{name}");
+        assert!(!runs::read(&f.data()).schedule.unwrap().used, "{name}");
+        assert_eq!(f.logged(), [CHANGED_AFTER], "{name}");
+        assert_eq!(f.state().last_good_check, Some(now()), "{name}");
+    }
+
+    #[test]
+    fn a_record_is_not_used_when_the_reports_changed_after_the_run() {
+        let ended = now() - chrono::Duration::hours(1);
+        for file in [ReportFile::Personal, ReportFile::Local] {
+            for later in [chrono::Duration::seconds(1), chrono::Duration::minutes(30)] {
+                let f = Fake::new();
+                f.sync_with(&[]);
+                f.ran(By::Schedule, ran(chrono::Duration::hours(1)));
+                f.report_at(file, ended + later); // 다른 쪽 보고서는 그 점검의 것 그대로입니다
+                assert_checked_itself(&f, &format!("{file:?} {later}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_is_not_used_when_no_report_is_read() {
+        let cases: [(&str, Prepare); 2] = [
+            ("없음", |f| {
+                std::fs::remove_file(f.personal_path()).unwrap()
+            }),
+            ("깨짐", |f| {
+                std::fs::write(f.personal_path(), "demo {").unwrap()
+            }),
+        ];
+        for (name, spoil) in cases {
+            let f = Fake::new();
+            f.sync_with(&[]);
+            f.ran(By::Schedule, ran(chrono::Duration::hours(1)));
+            spoil(&f);
+            assert_checked_itself(&f, name);
+        }
+    }
+
+    #[test]
+    fn times_within_the_same_second_still_use_the_record() {
+        let ended = now() - chrono::Duration::hours(1);
+        let f = Fake::new();
+        f.sync_with(&[]);
+        f.ran(By::Schedule, ran(chrono::Duration::hours(1)));
+        for file in [ReportFile::Personal, ReportFile::Local] {
+            f.report_at(file, ended + chrono::Duration::milliseconds(400));
+        }
+        f.wake();
+        assert_eq!(f.calls(), ["plan"]);
+        assert!(runs::read(&f.data()).schedule.unwrap().used);
+        assert_eq!(f.state().last_good_check, Some(ended));
+    }
+
+    // 봇의 기록에 그때의 줄 하나를 적습니다.
+    fn bot_did(f: &Fake, result: DidResult, at: DateTime<Utc>) {
+        let did = Did {
+            device: "demo-book".into(),
+            name: "claude".into(),
+            from: None,
+            to: "1.2.4".into(),
+            result,
+            at,
+            early: false,
+        };
+        did::add(&f.data(), ZERO, did).unwrap();
+    }
+
+    // 깔기는 보고서를 다시 쓰지 않으므로 봇의 기록으로 가립니다. 결과의 낱말과 적힌 차례는 가리지 않습니다.
+    #[test]
+    fn a_record_is_not_used_when_the_bot_installed_after_the_run() {
+        let ended = now() - chrono::Duration::hours(1);
+        for result in [
+            DidResult::Ok,
+            DidResult::Failed,
+            DidResult::Skipped,
+            DidResult::Unknown,
+        ] {
+            let f = Fake::new();
+            f.sync_with(&[]);
+            f.ran(By::Schedule, ran(chrono::Duration::hours(1)));
+            bot_did(&f, result, ended + chrono::Duration::seconds(1));
+            bot_did(&f, DidResult::Ok, ended - day());
+            assert_checked_itself(&f, &format!("{result:?}"));
+        }
+    }
+
+    #[test]
+    fn a_bot_row_from_before_the_run_does_not_block_the_use() {
+        let ended = now() - chrono::Duration::hours(1);
+        let f = Fake::new();
+        f.sync_with(&[]);
+        f.ran(By::Schedule, ran(chrono::Duration::hours(1)));
+        bot_did(&f, DidResult::Ok, ended - day());
+        bot_did(&f, DidResult::Ok, ended);
+        // 같은 초는 뒤가 아닙니다
+        let same_second = ended + chrono::Duration::milliseconds(400);
+        bot_did(&f, DidResult::Ok, same_second);
+        f.wake();
+        assert_eq!(f.calls(), ["plan"]);
+        assert!(runs::read(&f.data()).schedule.unwrap().used);
+        assert_eq!(f.state().last_good_check, Some(ended));
+    }
+
+    // 뒤의 걸음도 읽지 못한 것을 적으므로 깨움 기록의 줄은 첫 줄만 봅니다.
+    #[test]
+    fn an_unreadable_bot_record_blocks_the_use() {
+        let f = Fake::new();
+        f.sync_with(&[]);
+        f.ran(By::Schedule, ran(chrono::Duration::hours(1)));
+        std::fs::write(f.data().join(did::FILE), "demo {").unwrap();
+        let before = f.ran_bytes();
+        f.wake();
+        assert_eq!(f.calls(), ["sync", "check", "plan"]);
+        assert_eq!(f.ran_bytes(), before);
+        assert_eq!(f.logged()[0], CHANGED_AFTER);
+        assert_eq!(f.state().last_good_check, Some(now()));
+    }
+
+    // 보고서를 읽은 횟수는 runs.rs의 take_asks_about_the_reports_only_for_a_usable_row가 붙잡습니다.
+    #[test]
+    fn an_install_without_a_record_reads_the_reports_as_before() {
+        for with_report in [true, false] {
+            let f = Fake::new();
+            f.sync_with(&[]);
+            if with_report {
+                f.report_at(ReportFile::Personal, now());
+            }
+            f.wake();
+            assert_eq!(f.calls(), ["sync", "check", "plan"]);
+            assert_eq!(f.state().last_good_check, Some(now()));
+            assert!(f.logged().is_empty(), "{:?}", f.logged());
+            for file in [runs::FILE, runs::LOCK] {
+                assert!(!f.data().join(file).exists(), "{file}");
+            }
+        }
     }
 }

@@ -345,7 +345,7 @@ describe("ProgramsPage", () => {
       devices: [MAC],
       thisDevice: "demo-mac",
       items: [
-        itemView({ name: "rustc", device: "demo-mac" }),
+        itemView({ name: "rustc", device: "demo-mac", updateText: "안내만 (런타임 기본)" }),
         itemView({ name: "demo-cli", command: "~/bin/demo-cli", device: "demo-mac" }),
         // 다른 장비의 같은 이름 항목은 보지 않습니다.
         itemView({ name: "rustc", command: "/opt/demo/bin/rustc", device: "demo-mini" }),
@@ -360,13 +360,13 @@ describe("ProgramsPage", () => {
       cfg,
     );
     const rustc = within(rowOf("rustc"));
-    // 이 장비의 rustc 항목이 있어 업데이트 방식 칸은 의견(update가 없으면 봇에게 맡김)입니다.
+    // 이 장비의 rustc 항목이 있어 업데이트 방식 칸은 서버가 준 글입니다.
     expect(
       rustc
         .getAllByRole("cell")
         .slice(1)
         .map((cell) => cell.textContent),
-    ).toEqual(["—", "—", "없음", "—", "봇에게 맡김"]);
+    ).toEqual(["—", "—", "없음", "—", "안내만 (런타임 기본)"]);
     expect(
       rustc.getByText("셸의 PATH에서 찾지 못했습니다. 설치돼 있다면 항목의 명령에 경로를 적으세요"),
     ).toBeVisible();
@@ -445,7 +445,7 @@ describe("ProgramsPage", () => {
     expect(within(rowOf("gh")).queryByRole("button", { name: "복사" })).not.toBeInTheDocument();
   });
 
-  it("does not offer a system-ops command or the button on a 손대지 않음 row", () => {
+  it("does not offer a system-ops command or the button on a locked row", () => {
     const command = (name: string) => `system-ops update program '${name}' --device 'demo-mac'`;
     const behind = { version: "1.0.0", latest: "1.1.0", status: "behind" } as const;
     renderPage(
@@ -474,13 +474,13 @@ describe("ProgramsPage", () => {
     );
     // 올리기가 거절할 명령이라 앞 글까지 보이지 않습니다.
     const claude = within(rowOf("claude"));
-    expect(claude.getAllByRole("cell").at(-1)?.textContent).toBe("손대지 않음");
+    expect(claude.getAllByRole("cell").at(-1)?.textContent).toBe("안내만 (잠금)");
     expect(claude.queryByRole("button")).not.toBeInTheDocument();
-    // 의견만 다른 줄에는 있습니다.
+    // 업데이트 방식만 다른 줄에는 있습니다.
     const codex = within(rowOf("codex"));
     expect(codex.getByText(command("codex"))).toBeInTheDocument();
     expect(codex.getByRole("button", { name: "복사" })).toBeInTheDocument();
-    // 손으로 치는 다른 명령은 손대지 않음이어도 그대로 안내합니다.
+    // 손으로 치는 다른 명령은 잠근 줄이어도 그대로 안내합니다.
     const gh = within(rowOf("gh"));
     expect(gh.getByText("brew upgrade gh")).toBeInTheDocument();
     expect(gh.getByRole("button", { name: "복사" })).toBeInTheDocument();
@@ -718,7 +718,7 @@ describe("ProgramsPage", () => {
     renderPage(reportsWith([program()]));
     expect(
       screen.getByText(
-        "등록한 장비에 깔린 프로그램의 버전을 확인하고 업데이트 명령을 안내합니다. 개인 서버의 탭에는 그 서버에 떠 있는 프로젝트도 보입니다. 의견이 올려도 됨인 프로그램은 올리기 단추로 올립니다. 그 밖은 안내의 명령을 그 앞에 적힌 장비의 터미널에서 칩니다.",
+        "등록한 장비에 깔린 프로그램의 버전을 확인하고 업데이트 명령을 안내합니다. 개인 서버의 탭에는 그 서버에 떠 있는 프로젝트도 보입니다. 올려도 됨인 프로그램은 올리기 단추로 올립니다. 그 밖은 안내의 명령을 그 앞에 적힌 장비의 터미널에서 칩니다.",
       ),
     ).toBeInTheDocument();
   });
@@ -1288,7 +1288,7 @@ describe("ProgramsPage", () => {
     await user.click(screen.getByRole("tab", { name: /^demo-home/ }));
     expect(
       within(rowOf("node")).getByText(
-        "올려도 됨 · 회사 서버와 ssh 별칭이 같아 system-ops가 올리지 않습니다",
+        "자동 업데이트 (올려도 됨) · 회사 서버와 ssh 별칭이 같아 system-ops가 올리지 않습니다",
       ),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "node 올리기" })).not.toBeInTheDocument();
@@ -1444,7 +1444,7 @@ describe("update log group", () => {
     renderPage(sectionReports([section]));
     const group = screen.getByRole("region", { name: "업데이트 기록" });
     expect(within(group).getByText("2.1.97 → 2.1.98")).toBeInTheDocument();
-    expect(within(group).getByText("의견대로")).toBeInTheDocument();
+    expect(within(group).getByText("올려도 됨")).toBeInTheDocument();
     const [table] = screen.getAllByRole("table");
     expect(table.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     cleanup();

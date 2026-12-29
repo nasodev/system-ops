@@ -4,4 +4,4 @@ import type { ItemOrder } from "./ItemOrder";
 import type { Opinion } from "./Opinion";
 import type { Scope } from "./Scope";
 
-export type ItemView = { kind: ItemKind, name: string, scope?: Scope, scopeLocked: boolean, path?: string, remote?: string, command?: string, source?: string, update?: Opinion, opinionCommand?: string, tellOnly?: boolean, noWait?: boolean, skills: number, device: string | null, order?: ItemOrder, };
+export type ItemView = { kind: ItemKind, name: string, scope?: Scope, scopeLocked: boolean, path?: string, remote?: string, command?: string, source?: string, update?: Opinion, updateText?: string, opinionCommand?: string, tellOnly?: boolean, noWait?: boolean, skills: number, device: string | null, order?: ItemOrder, };

@@ -533,35 +533,42 @@ describe("update column", () => {
     );
   });
 
-  it("opinionLine says who installs it and adds a reason only to 올려도 됨", () => {
+  it("opinionLine shows the server's text and adds a reason only to 올려도 됨", () => {
     const ok = program({ name: "claude", updatable: { ok: true } });
     const brew = program({ name: "claude", updatable: { ok: false, why: "method" } });
     expect(opinionLine(undefined, ok)).toBeNull();
-    expect(opinionLine(itemView({ name: "claude", device: "demo-mini" }), brew)).toBe(
-      "봇에게 맡김",
-    );
-    expect(opinionLine({ ...ALLOW, update: "notify" }, brew)).toBe("봇에게 맡김");
-    // 봇이 깔지 않는 장비(회사 서버, 별칭 없음)의 것은 알리기만이고, 여기에도 까닭은 붙지 않습니다.
-    expect(opinionLine({ ...ALLOW, update: "notify", tellOnly: true }, brew)).toBe("알리기만");
-    expect(opinionLine({ ...ALLOW, update: undefined, tellOnly: true }, brew)).toBe("알리기만");
-    expect(opinionLine({ ...ALLOW, update: "never" }, brew)).toBe("손대지 않음");
-    expect(opinionLine({ ...ALLOW, update: "never", tellOnly: true }, ok)).toBe("손대지 않음");
-    expect(opinionLine(ALLOW, ok)).toBe("올려도 됨");
-    // 읽지 못해 칸이 없는 줄은 까닭 없이 올려도 됨입니다.
-    expect(opinionLine(ALLOW, program({ name: "claude" }))).toBe("올려도 됨");
+    expect(opinionLine({ ...ALLOW, updateText: undefined }, brew)).toBeNull();
+    for (const [update, updateText] of [
+      ["notify", "자동 업데이트"],
+      ["notify", "안내만 (런타임 기본)"],
+      ["never", "안내만 (잠금)"],
+    ] as const) {
+      expect(opinionLine({ ...ALLOW, update, updateText }, brew)).toBe(updateText);
+    }
+    expect(opinionLine(ALLOW, ok)).toBe("자동 업데이트 (올려도 됨)");
+    // 읽지 못해 칸이 없는 줄은 까닭 없이 그 글만입니다.
+    expect(opinionLine(ALLOW, program({ name: "claude" }))).toBe("자동 업데이트 (올려도 됨)");
     expect(opinionLine(ALLOW, brew)).toBe(
-      "올려도 됨 · 이 설치 방법은 system-ops가 올리지 못합니다",
+      "자동 업데이트 (올려도 됨) · 이 설치 방법은 system-ops가 올리지 못합니다",
     );
+    // 장비 탓이면 글에 까닭이 이미 있어 한 번만 보입니다.
+    const told = { ...ALLOW, tellOnly: true, updateText: "안내만 (회사 서버, 올려도 됨 켜짐)" };
+    const corp = program({ name: "claude", updatable: { ok: false, why: "company-server" } });
+    expect(opinionLine(told, corp)).toBe("안내만 (회사 서버, 올려도 됨 켜짐)");
   });
 
   it("opinionLine and orderLine say 기다리지 않음 only for an item that turned it on", () => {
     const ok = program({ name: "claude", updatable: { ok: true } });
     const brew = program({ name: "claude", updatable: { ok: false, why: "method" } });
     const on = itemView({ name: "claude", device: "demo-mini", noWait: true });
-    expect(opinionLine(on, ok)).toBe("봇에게 맡김 · 기다리지 않음");
-    expect(opinionLine({ ...on, update: "never" }, ok)).toBe("손대지 않음 · 기다리지 않음");
-    expect(opinionLine({ ...on, update: "allow" }, brew)).toBe(
-      "올려도 됨 · 기다리지 않음 · 이 설치 방법은 system-ops가 올리지 못합니다",
+    expect(opinionLine(on, ok)).toBe("자동 업데이트 · 기다리지 않음");
+    expect(opinionLine({ ...on, update: "never", updateText: "안내만 (잠금)" }, ok)).toBe(
+      "안내만 (잠금) · 기다리지 않음",
+    );
+    expect(
+      opinionLine({ ...on, update: "allow", updateText: "자동 업데이트 (올려도 됨)" }, brew),
+    ).toBe(
+      "자동 업데이트 (올려도 됨) · 기다리지 않음 · 이 설치 방법은 system-ops가 올리지 못합니다",
     );
     const at = new Date(2027, 0, 5, 7, 10).toISOString();
     const waiting = (why: OrderWhy) => ({ ...on, order: { to: "1.2.4", why, at } });
@@ -583,10 +590,10 @@ describe("update column", () => {
     ];
     for (const [why, text] of texts) {
       expect(opinionLine(ALLOW, program({ updatable: { ok: false, why } }))).toBe(
-        `올려도 됨 · ${text}`,
+        `자동 업데이트 (올려도 됨) · ${text}`,
       );
     }
-    const fallback = "올려도 됨 · system-ops가 올리지 못합니다";
+    const fallback = "자동 업데이트 (올려도 됨) · system-ops가 올리지 못합니다";
     expect(opinionLine(ALLOW, program({ updatable: { ok: false } }))).toBe(fallback);
     for (const odd of ["unknown", "constructor", "toString", "brand-new"]) {
       const row = program({ updatable: { ok: false, why: odd as NoUpdateReason } });
@@ -808,8 +815,14 @@ describe("update column", () => {
     expect(
       rows.map((r) => [r.name, r.opinionLine, r.lastUpdate, r.suggestion, r.guidePlace]),
     ).toEqual([
-      ["claude", "올려도 됨", `${WHEN}   2.1.97 → 2.1.98   올림`, CMD, "system-ops를 켠 장비에서"],
-      ["codex", "봇에게 맡김", null, null, null],
+      [
+        "claude",
+        "자동 업데이트 (올려도 됨)",
+        `${WHEN}   2.1.97 → 2.1.98   올림`,
+        CMD,
+        "system-ops를 켠 장비에서",
+      ],
+      ["codex", "자동 업데이트", null, null, null],
       ["gh", null, null, null, null],
     ]);
   });
@@ -851,7 +864,7 @@ describe("update log", () => {
       name: "claude",
       versions: "2.1.98 → 2.1.100",
       result: "실패 (올린 뒤 버전이 2.1.98입니다)",
-      route: "의견대로",
+      route: "올려도 됨",
     });
     expect(look).toMatchObject({ readText: "12월 17일 09:02에 읽음", note: null, dimmed: false });
   });
@@ -931,7 +944,7 @@ describe("update log", () => {
       updateRecord({ route: route as UpdateRoute }),
     );
     const look = updateLogLook(deviceSection({ updateLog: updateLog({ records: routes }) }));
-    expect(look?.rows.map((r) => r.route)).toEqual(["직접", "의견대로", "화면", "—", "—"]);
+    expect(look?.rows.map((r) => r.route)).toEqual(["직접", "올려도 됨", "화면", "—", "—"]);
   });
 
   it("mixes what the bot did itself into the update log, newest first", () => {
@@ -954,7 +967,7 @@ describe("update log", () => {
     );
     expect(look?.rows.map((row) => [row.name, row.route, row.result])).toEqual([
       ["demo-cli", "봇이 직접", "실패 · 깔리지 않음"],
-      ["claude", "의견대로", "올림"],
+      ["claude", "올려도 됨", "올림"],
     ]);
   });
 
@@ -1091,7 +1104,7 @@ describe("update button condition", () => {
     expect(updateOf(claude({ status: "eol" }), [found("eol")], [ALLOW])).toEqual({
       device: "demo-mini",
     });
-    // 1: 의견이 올려도 됨
+    // 1: 올려도 됨
     expect(updateOf(claude(), [found("outdated")], [{ ...ALLOW, update: "notify" }])).toBeNull();
     expect(updateOf(claude(), [found("outdated")], [{ ...ALLOW, update: undefined }])).toBeNull();
     expect(updateOf(claude(), [found("outdated")], [{ ...ALLOW, update: "never" }])).toBeNull();

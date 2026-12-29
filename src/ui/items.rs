@@ -4,7 +4,7 @@
 // 점검이 돌고 있으면 409입니다. 조사(item-suggestions)는 읽기만 하므로 자물쇠를 잡지 않고 별도 스레드에서 돕니다.
 // 항목 하나는 `?device=…&kind=…&name=…` 쿼리로 가리킵니다. device를 적지 않았거나 비었으면 이 장비의 항목이고, 이 장비도 없으면
 // 장비가 정해지지 않은 항목입니다. (이름에 `@`, `/`, 빈칸이 있어도 axum이 퍼센트 부호를 풀어 줍니다)
-// 항목을 고친 답(ItemSaved)에는 그 저장이 알리기만으로 돌린 의견의 수(opinionsReverted)가 실립니다.
+// 항목을 고친 답(ItemSaved)에는 그 저장이 끈 올려도 됨의 수(opinionsReverted)가 실립니다.
 
 use std::collections::HashMap;
 use std::path::Path as FsPath;
@@ -26,6 +26,7 @@ use super::registration::{
 use crate::agent::orders::{self, Look, Why};
 use crate::config::{Config, ItemConfig, ItemKind, Opinion};
 use crate::manage::{self, AddItem, EditItem, ItemRef};
+use crate::mode::{self, Mode};
 use crate::model::Scope;
 use crate::survey::{ItemCandidate, SurveyEnv, linked_skill_counts, survey};
 
@@ -70,16 +71,21 @@ pub struct ItemView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub source: Option<String>,
-    // 프로그램의 의견입니다. (ItemConfig::opinion) 프로그램에만 있습니다.
+    // 프로그램에 적힌 업데이트 방식의 값입니다. (ItemConfig::opinion) 프로그램에만 있습니다.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub update: Option<Opinion>,
-    // 지금 의견의 반대쪽(손대지 않음이면 알리기만)으로 바꾸는 터미널 명령입니다. 장비가 정해진 프로그램에만 있고, 이름을 감쌀 수 없으면 없습니다.
+    // 보이는 업데이트 방식의 글입니다. (mode::mode_text) 프로그램에만 있습니다. 화면은 이 글을 그대로 보이고 스스로 짓지 않습니다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub update_text: Option<String>,
+    // 업데이트 방식을 바꾸는 터미널 명령입니다. 자동 업데이트면 올려도 됨(allow)으로, 그 밖(올려도 됨, 잠금, 런타임 기본)이면
+    // 자동 업데이트(auto)로 바꿉니다. 장비가 정해진 프로그램에만 있고, 이름을 감쌀 수 없으면 없습니다.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub opinion_command: Option<String>,
-    // 봇도 올리지 못해 알리기만 하는 장비(회사 서버, 회사 서버와 같은 ssh 별칭, ssh 별칭 없음)의 프로그램이면 true입니다.
-    // 의견과 상관없이 장비만 봅니다. 그 밖에는 칸째 없습니다. (update::target::refuse_device)
+    // 봇도 올리지 않는 장비(회사 서버, 회사 서버와 같은 ssh 별칭, ssh 별칭 없음)의 프로그램이면 true입니다.
+    // 업데이트 방식과 상관없이 장비만 봅니다. 그 밖에는 칸째 없습니다. (update::target::refuse_device)
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub tell_only: Option<bool>,
@@ -173,18 +179,14 @@ impl ItemView {
             command: item.command.clone(),
             source: item.source.clone(),
             update: (item.kind == ItemKind::Program).then(|| item.opinion()),
-            opinion_command: if item.kind == ItemKind::Program {
-                cfg.item_device(item).and_then(|device| {
-                    let to = match item.opinion() {
-                        Opinion::Allow => Opinion::Notify,
-                        Opinion::Notify => Opinion::Allow,
-                        Opinion::Never => Opinion::Notify,
-                    };
-                    crate::guide::opinion_command(&item.name, device, to)
-                })
-            } else {
-                None
-            },
+            update_text: mode::mode_text(cfg, item),
+            opinion_command: mode::mode_of(item).and_then(|mode| {
+                let to = match mode {
+                    Mode::Auto => Opinion::Allow,
+                    Mode::AutoAllowed | Mode::Locked | Mode::RuntimeDefault => Opinion::Notify,
+                };
+                crate::guide::opinion_command(&item.name, cfg.item_device(item)?, to)
+            }),
             tell_only: tell_only(cfg, item).then_some(true),
             no_wait: item.skips_wait().then_some(true),
             skills: if counted {
@@ -214,7 +216,7 @@ fn tell_only(cfg: &Config, item: &ItemConfig) -> bool {
 pub struct ItemSaved {
     #[serde(flatten)]
     pub item: ItemView,
-    // 이 저장이 알리기만으로 돌린 의견의 수입니다.
+    // 이 저장이 끈 올려도 됨의 수입니다.
     pub opinions_reverted: u32,
 }
 
@@ -369,7 +371,7 @@ async fn edit_item(
             update: None,
             no_wait: None,
         };
-        let (item, reverted) = manage::edit_item(
+        let (item, reverted) = manage::edit_item_from_screen(
             &state.config_path,
             &state.data_dir,
             &state.home,
@@ -721,7 +723,7 @@ mod tests {
             body["items"],
             json!([
                 { "kind": "program", "name": "demo-cli", "scopeLocked": false,
-                  "command": "democli", "source": "npm:demo-cli", "update": "notify", "opinionCommand": "system-ops item edit program 'demo-cli' --device 'demo-mac' --update allow", "skills": 0, "device": "demo-mac" },
+                  "command": "democli", "source": "npm:demo-cli", "update": "notify", "updateText": "자동 업데이트", "opinionCommand": "system-ops item edit program 'demo-cli' --device 'demo-mac' --update allow", "skills": 0, "device": "demo-mac" },
                 { "kind": "claude-plugin", "name": "a@demo-market", "scope": "company",
                   "scopeLocked": true, "skills": 0, "device": "demo-mac" },
                 { "kind": "tool", "name": "demo-tools", "scope": "personal", "scopeLocked": false,
@@ -817,13 +819,13 @@ mod tests {
             items[1]["opinionCommand"]
                 .as_str()
                 .unwrap()
-                .ends_with("'demo-on' --device 'demo-mac' --update notify")
+                .ends_with("'demo-on' --device 'demo-mac' --update auto")
         );
         assert!(items[2].get("opinionCommand").is_none(), "{items}");
     }
 
     #[tokio::test]
-    async fn a_never_program_offers_the_notify_command() {
+    async fn a_locked_program_offers_the_auto_command() {
         let mut cfg = base_config();
         let mut held = item(ItemKind::Program, "demo-cli");
         held.update = Some("never".into());
@@ -834,7 +836,7 @@ mod tests {
         assert_eq!(items[0]["update"], json!("never"));
         assert_eq!(
             items[0]["opinionCommand"],
-            json!("system-ops item edit program 'demo-cli' --device 'demo-mac' --update notify")
+            json!("system-ops item edit program 'demo-cli' --device 'demo-mac' --update auto")
         );
     }
 
@@ -875,7 +877,7 @@ mod tests {
             update: update.map(str::to_string),
             ..item(kind, "demo-cli")
         };
-        // 의견과 상관없이 장비만 본다. 끝의 둘은 장비 칸이 빈 프로그램과 프로그램이 아닌 항목이다.
+        // 업데이트 방식과 상관없이 장비만 본다. 끝의 둘은 장비 칸이 빈 프로그램과 프로그램이 아닌 항목이다.
         cfg.items = vec![
             on(Some("demo-corp"), ItemKind::Program, None),
             on(Some("demo-old"), ItemKind::Program, Some("allow")),
@@ -944,7 +946,7 @@ mod tests {
         assert_eq!(
             body,
             json!({ "kind": "program", "name": "demo-cli", "scopeLocked": false,
-                    "command": "democli", "source": "npm:demo-cli", "update": "notify", "opinionCommand": "system-ops item edit program 'demo-cli' --device 'demo-mac' --update allow", "skills": 0, "device": "demo-mac" })
+                    "command": "democli", "source": "npm:demo-cli", "update": "notify", "updateText": "자동 업데이트", "opinionCommand": "system-ops item edit program 'demo-cli' --device 'demo-mac' --update allow", "skills": 0, "device": "demo-mac" })
         );
         assert_eq!(config_items(&env).await, json!([body]));
 
@@ -959,7 +961,7 @@ mod tests {
         assert_eq!(
             body,
             json!({ "kind": "program", "name": "demo-cli", "scopeLocked": false,
-                    "command": "other", "update": "notify", "opinionCommand": "system-ops item edit program 'demo-cli' --device 'demo-mac' --update allow", "skills": 0, "device": "demo-mac", "opinionsReverted": 0 })
+                    "command": "other", "update": "notify", "updateText": "자동 업데이트", "opinionCommand": "system-ops item edit program 'demo-cli' --device 'demo-mac' --update allow", "skills": 0, "device": "demo-mac", "opinionsReverted": 0 })
         );
         let (status, body) = put(
             &env,
@@ -1302,7 +1304,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{view}");
         assert_eq!(view["remote"], "backup");
         assert_eq!(view["path"], "~/tools/demo-kit");
-        // 고친 답은 보이는 모양에 돌린 의견의 수(opinionsReverted)를 더한 꼴입니다.
+        // 고친 답은 보이는 모양에 끈 올려도 됨의 수(opinionsReverted)를 더한 꼴입니다.
         let mut listed = view.clone();
         let reverted = listed.as_object_mut().unwrap().remove("opinionsReverted");
         assert_eq!(reverted, Some(json!(0)), "{view}");
@@ -1648,7 +1650,7 @@ mod tests {
             (status, body),
             (
                 StatusCode::CREATED,
-                json!({ "kind": "program", "name": "node", "scopeLocked": false, "update": "notify", "opinionCommand": "system-ops item edit program 'node' --device 'demo-mini' --update allow", "tellOnly": true, "skills": 0, "device": "demo-mini" })
+                json!({ "kind": "program", "name": "node", "scopeLocked": false, "update": "notify", "updateText": "안내만 (ssh 별칭 없음)", "opinionCommand": "system-ops item edit program 'node' --device 'demo-mini' --update auto", "tellOnly": true, "skills": 0, "device": "demo-mini" })
             )
         );
         let items = config_items(&env).await;
@@ -1898,18 +1900,25 @@ mod tests {
     async fn the_screen_api_takes_no_opinion_on_add_or_edit() {
         let env = env_with(base_config());
         let before = config_text(&env);
-        let add = r#"{"kind":"program","name":"demo-cli","update":"allow"}"#;
-        let (status, body) = call(&env, Method::POST, "/api/items", Some(add)).await;
-        assert_eq!(
-            (status, body),
-            (
-                StatusCode::BAD_REQUEST,
-                json!({ "error": "요청 형식이 맞지 않습니다" })
-            )
-        );
+        for add in [
+            r#"{"kind":"program","name":"demo-cli","update":"allow"}"#,
+            r#"{"kind":"program","name":"demo-cli","update":"auto"}"#,
+        ] {
+            let (status, body) = call(&env, Method::POST, "/api/items", Some(add)).await;
+            assert_eq!(
+                (status, body),
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "요청 형식이 맞지 않습니다" })
+                ),
+                "{add}"
+            );
+        }
         for request in [
             r#"{"update":"allow"}"#,
             r#"{"update":"notify"}"#,
+            r#"{"update":"auto"}"#,
+            r#"{"updateText":"자동 업데이트"}"#,
             r#"{"allow":true}"#,
         ] {
             let (status, body) = call(
@@ -1928,7 +1937,57 @@ mod tests {
                 "{request}"
             );
         }
+        // 업데이트 방식이 있는 종류(프로그램)를 가리켜도 같다.
+        for request in [
+            r#"{"update":"allow"}"#,
+            r#"{"update":"notify"}"#,
+            r#"{"update":"auto"}"#,
+            r#"{"update":"never"}"#,
+            r#"{"noWait":true}"#,
+        ] {
+            let (status, body) = call(
+                &env,
+                Method::PUT,
+                "/api/items?kind=program&name=demo-cli",
+                Some(request),
+            )
+            .await;
+            assert_eq!(
+                (status, body),
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "요청 형식이 맞지 않습니다" })
+                ),
+                "{request}"
+            );
+        }
         assert_eq!(config_text(&env), before);
+    }
+
+    // 화면의 고치기는 안내만 (런타임 기본)을 자동 업데이트로 바꾸지 못한다. 그 바뀜이 아닌 고치기는 받는다.
+    #[tokio::test]
+    async fn the_screen_api_refuses_an_edit_that_leaves_the_runtime_default() {
+        let mut cfg = base_config();
+        cfg.items = vec![item(ItemKind::Program, "docker")];
+        let env = env_with(cfg);
+        register_company_device(&env);
+        let before = config_text(&env);
+        let path = "/api/items?kind=program&name=docker";
+        let (status, body) = put(&env, path, r#"{"source":"github:demo/docker"}"#).await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "화면에서는 이 고치기를 하지 못합니다. 이 항목이 언어 런타임이 아니게 되어 업데이트 방식이 안내만 (런타임 기본)에서 자동 업데이트로 바뀌기 때문입니다. 터미널에서 system-ops item edit program <이름> --device <장비> 로 고치세요" })
+            )
+        );
+        assert_eq!(config_text(&env), before);
+        let (status, body) = put(&env, path, r#"{"command":"node"}"#).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            (&body["command"], &body["updateText"]),
+            (&json!("node"), &json!("안내만 (런타임 기본)"))
+        );
     }
 
     #[tokio::test]
@@ -1950,6 +2009,57 @@ mod tests {
             (&body["name"], &body["update"], &body["opinionsReverted"]),
             (&json!("demo-cli"), &json!("notify"), &json!(1))
         );
+        assert_eq!(body["updateText"], json!("자동 업데이트"));
+    }
+
+    // 화면은 런타임인지 스스로 따지지 않는다. 글과 명령의 방향을 서버가 정해 준다.
+    #[tokio::test]
+    async fn the_view_carries_the_text_and_the_command_of_the_mode() {
+        let mut cfg = base_config();
+        let with = |name: &str, update: Option<&str>| ItemConfig {
+            update: update.map(str::to_string),
+            ..item(ItemKind::Program, name)
+        };
+        cfg.items = vec![
+            with("demo-cli", None),
+            with("demo-on", Some("allow")),
+            with("demo-held", Some("never")),
+            with("node", None),
+            with("python3", Some("auto")),
+        ];
+        let env = env_with(cfg);
+        register_company_device(&env);
+        let items = config_items(&env).await;
+        for (at, (update, text, word)) in [
+            ("notify", "자동 업데이트", "allow"),
+            ("allow", "자동 업데이트 (올려도 됨)", "auto"),
+            ("never", "안내만 (잠금)", "auto"),
+            ("notify", "안내만 (런타임 기본)", "auto"),
+            ("notify", "자동 업데이트", "allow"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = &items[at];
+            assert_eq!(
+                (&row["update"], &row["updateText"]),
+                (&json!(update), &json!(text)),
+                "{row}"
+            );
+            let command = row["opinionCommand"].as_str().unwrap();
+            assert!(command.ends_with(&format!(" --update {word}")), "{command}");
+        }
+    }
+
+    // 화면에서 더한 런타임은 칸이 없어 안내만이다.
+    #[tokio::test]
+    async fn a_runtime_added_on_the_screen_is_only_told() {
+        let env = env_with(base_config());
+        register_company_device(&env);
+        let (status, body) = post(&env, "/api/items", r#"{"kind":"program","name":"node"}"#).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(body["updateText"], json!("안내만 (런타임 기본)"));
+        assert!(!config_text(&env).contains("update ="));
     }
 
     // 넘겨 기다리는 것만, 그 장비의 그 이름 항목에 붙습니다. 끝난 것, 버린 것, 봇이 깔 수 없게 된 것, 다른 장비의 같은 이름,
